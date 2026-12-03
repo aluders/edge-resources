@@ -1,6 +1,5 @@
-#requires -Version 5.1
 # ============================================================================
-# Backup-GYBMailboxes.ps1 v2.6
+# Backup-GYBMailboxes.ps1 v2.7
 # ----------------------------------------------------------------------------
 # All-in-one setup + runner for GYB (Got Your Back) Gmail backups against a
 # Google Workspace domain, using a domain-wide-delegated service account so
@@ -48,7 +47,25 @@
 #   .\Backup-GYBMailboxes.ps1 -Help
 #       Show this usage block and exit.
 #
+# REMOTE USE (no saved copy needed)
+#   irm gyb.vcc.net | iex
+#       Fully interactive run, same as the first example above.
+#
+#   & ([scriptblock]::Create((irm gyb.vcc.net))) -PullFromDirectory -DirectoryAdmin admin@domain.com
+#       Same as running the saved file with parameters.
+#
+#   Either way it never closes your PowerShell window, and everything it
+#   keeps (GYB, key, logs, scratch files) lives under %LOCALAPPDATA%\EdgeTools.
+#
 # CHANGELOG (newest first)
+#   2.7  Runs remotely via "irm gyb.vcc.net | iex" or with parameters via
+#        "& ([scriptblock]::Create((irm gyb.vcc.net))) -Param ...", as well
+#        as from a saved file. No more "exit" calls outside file mode, so
+#        it can't close the console. Session logs moved to -LogDir
+#        (default %LOCALAPPDATA%\EdgeTools\logs) since remote runs have no
+#        script folder. Service account JSON auto-detect now checks the
+#        current folder as well as the script's folder. Replaced
+#        "#requires" with an explicit PowerShell version check.
 #   2.6  Install/update scratch files (downloaded zip, extraction staging,
 #        key-preservation backup) now go under a new -TempDir, defaulting
 #        to %LOCALAPPDATA%\EdgeTools\temp, instead of the system %TEMP%.
@@ -135,6 +152,7 @@ param(
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'EdgeTools'),
     [string]$BackupRoot = (Join-Path $env:USERPROFILE 'GYB-Backups'),
     [string]$TempDir = (Join-Path $env:LOCALAPPDATA 'EdgeTools\temp'),
+    [string]$LogDir = (Join-Path $env:LOCALAPPDATA 'EdgeTools\logs'),
     [string]$TestMailbox,
     [string]$DirectoryAdmin,
     [switch]$PullFromDirectory,
@@ -144,8 +162,16 @@ param(
     [switch]$Help
 )
 
-$ScriptVersion = '2.6'
+$ScriptVersion = '2.7'
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+
+# How we were launched decides how we finish. A saved .ps1 can safely "exit" with a code
+# (useful for scheduled tasks); "irm | iex" and the scriptblock form must never call exit,
+# because that would close the caller's PowerShell window.
+$RunningAsFile       = ($MyInvocation.MyCommand.CommandType -eq 'ExternalScript')
+$ScriptFolder        = if ($RunningAsFile) { $PSScriptRoot } else { $null }
+$BackupRootWasPassed = $PSBoundParameters.ContainsKey('BackupRoot')
+$script:GybExitCode  = 0
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -180,6 +206,10 @@ GYB installer + service account wizard + mailbox backup runner
   .\Backup-GYBMailboxes.ps1 -Reauthorize
   .\Backup-GYBMailboxes.ps1 -Help
 
+Remote (no saved copy):
+  irm gyb.vcc.net | iex
+  & ([scriptblock]::Create((irm gyb.vcc.net))) -PullFromDirectory -DirectoryAdmin admin@domain.com
+
 Parameters:
   -Mailboxes          One or more addresses to back up
   -MailboxListPath    Text file, one address per line (# comments ok) -
@@ -190,17 +220,13 @@ Parameters:
                        (remembered next to the key after first use)
   -InstallDir       Where GYB gets installed  (default: %LOCALAPPDATA%\EdgeTools)
   -TempDir          Scratch space for downloads/extraction (default: %LOCALAPPDATA%\EdgeTools\temp)
+  -LogDir           Where session logs go (default: %LOCALAPPDATA%\EdgeTools\logs)
   -BackupRoot       Where backups get written (default: %USERPROFILE%\GYB-Backups)
   -TestMailbox      Address to use for the pre-flight auth check
   -Reauthorize      Force the service account wizard even if a key exists
   -SkipBackup       Run setup only, skip the backup loop
   -SkipUpdateCheck  Don't check GitHub for a newer GYB release
 "@
-}
-
-if ($Help) {
-    Show-Usage
-    exit 0
 }
 
 function Get-GYBExecutable {
@@ -300,13 +326,20 @@ function Test-ServiceAccountKeyFile {
 }
 
 function Find-ServiceAccountKeyCandidates {
-    # Any *.json file sitting next to the script that looks like a service account key.
-    param([string]$Directory)
-    if (-not $Directory -or -not (Test-Path $Directory)) { return @() }
+    # Any *.json file in the given folders that looks like a service account key.
+    # Folders are de-duplicated so the script folder and current folder aren't scanned twice.
+    param([string[]]$Directories)
     $candidates = @()
-    foreach ($file in Get-ChildItem -Path $Directory -Filter '*.json' -File -ErrorAction SilentlyContinue) {
-        $parsed = Test-ServiceAccountKeyFile -Path $file.FullName
-        if ($parsed) { $candidates += [PSCustomObject]@{ Path = $file.FullName; Json = $parsed } }
+    $seen = @{}
+    foreach ($dir in $Directories) {
+        if (-not $dir -or -not (Test-Path $dir)) { continue }
+        $full = (Resolve-Path $dir).Path.TrimEnd('\', '/')
+        if ($seen.ContainsKey($full)) { continue }
+        $seen[$full] = $true
+        foreach ($file in Get-ChildItem -Path $full -Filter '*.json' -File -ErrorAction SilentlyContinue) {
+            $parsed = Test-ServiceAccountKeyFile -Path $file.FullName
+            if ($parsed) { $candidates += [PSCustomObject]@{ Path = $file.FullName; Json = $parsed } }
+        }
     }
     return $candidates
 }
@@ -347,14 +380,14 @@ function Invoke-CreateServiceAccountFlow {
 }
 
 function Get-ServiceAccountKey {
-    # Figures out where the service account key comes from: a JSON already sitting next to
-    # the script, one the person already has saved elsewhere, or a brand new one via the
-    # full Cloud Console walkthrough. Returns @{ Path; Json }.
-    param([string]$ScriptDir)
+    # Figures out where the service account key comes from: a JSON already sitting in the
+    # script's folder or the current folder, one the person already has saved elsewhere,
+    # or a brand new one via the full Cloud Console walkthrough. Returns @{ Path; Json }.
+    param([string[]]$SearchDirs)
 
-    $candidates = Find-ServiceAccountKeyCandidates -Directory $ScriptDir
+    $candidates = Find-ServiceAccountKeyCandidates -Directories $SearchDirs
     foreach ($candidate in $candidates) {
-        Write-Status "Found a service account key next to the script: $(Split-Path $candidate.Path -Leaf) ($($candidate.Json.client_email))" Info
+        Write-Status "Found a service account key: $($candidate.Path) ($($candidate.Json.client_email))" Info
         $use = Read-Host '  Use this key? (y/n)'
         if ($use -eq 'y') { return $candidate }
     }
@@ -786,143 +819,173 @@ function Invoke-GYBBackups {
     Write-Status "Full log: $logFile" Info
 }
 
+
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
-$sessionLog = Join-Path $PSScriptRoot "session-log-$(Get-Date -Format 'yyyyMMdd-HHmmss').log"
-try {
-    Start-Transcript -Path $sessionLog -Append -ErrorAction Stop | Out-Null
-    $transcriptStarted = $true
-} catch {
+function Invoke-GYBBackupMain {
+    # The whole run lives in a function so its working variables stay local (nothing left
+    # behind in the caller's session under "irm | iex"), and so every early stop is a plain
+    # "return" instead of "exit". The result code goes in $script:GybExitCode.
+
+    if ($PSVersionTable.PSVersion.Major -lt 5) {
+        Write-Status "PowerShell 5.1 or newer is required (this is $($PSVersionTable.PSVersion))" Error
+        $script:GybExitCode = 1; return
+    }
+
+    New-Item -ItemType Directory -Path $LogDir -Force -ErrorAction SilentlyContinue | Out-Null
+    $sessionLog = Join-Path $LogDir "gyb-session-$(Get-Date -Format 'yyyyMMdd-HHmmss').log"
     $transcriptStarted = $false
-    Write-Status "Could not start session log: $($_.Exception.Message)" Warn
-}
+    try {
+        Start-Transcript -Path $sessionLog -Append -ErrorAction Stop | Out-Null
+        $transcriptStarted = $true
+    } catch {
+        Write-Status "Could not start session log: $($_.Exception.Message)" Warn
+    }
 
-Write-Host "Backup-GYBMailboxes.ps1 v$ScriptVersion" -ForegroundColor DarkGray
-if ($transcriptStarted) { Write-Status "Session log: $sessionLog" Info }
-Write-Host ''
+    Write-Host "Backup-GYBMailboxes.ps1 v$ScriptVersion" -ForegroundColor DarkGray
+    if ($transcriptStarted) { Write-Status "Session log: $sessionLog" Info }
+    Write-Host ''
 
-try {
-    # Phase 1: GYB binary
-    $gybExe = Get-GYBExecutable -InstallDir $InstallDir
-    if ($gybExe) {
-        $ver = & $gybExe --version 2>&1
-        Write-Status "GYB already installed ($ver)" Success
+    try {
+        # Phase 1: GYB binary
+        $gybExe = Get-GYBExecutable -InstallDir $InstallDir
+        if ($gybExe) {
+            $ver = & $gybExe --version 2>&1
+            Write-Status "GYB already installed ($ver)" Success
 
-        if (-not $SkipUpdateCheck) {
-            $installedVersion = $null
-            if ($ver -match 'Got Your Back (\d+(\.\d+)+)') {
-                try { $installedVersion = [version]$matches[1] } catch {}
-            }
-            try {
-                $latestRelease = Get-LatestGYBRelease
-                $latestVersion = $null
-                try { $latestVersion = [version]($latestRelease.tag_name.TrimStart('v')) } catch {}
-
-                if ($installedVersion -and $latestVersion -and $latestVersion -gt $installedVersion) {
-                    Write-Status "A newer GYB is available: $latestVersion (you have $installedVersion)" Warn
-                    $doUpdate = Read-Host '  Update now? (y/n)'
-                    if ($doUpdate -eq 'y') {
-                        $gybExe = Install-GYB -InstallDir $InstallDir -Release $latestRelease -TempDir $TempDir
-                        $ver = & $gybExe --version 2>&1
-                        Write-Status "Updated to $ver" Success
-                    }
+            if (-not $SkipUpdateCheck) {
+                $installedVersion = $null
+                if ($ver -match 'Got Your Back (\d+(\.\d+)+)') {
+                    try { $installedVersion = [version]$matches[1] } catch {}
                 }
-            } catch {
-                Write-Status 'Could not check GitHub for a newer GYB release - continuing with the installed version' Warn
+                try {
+                    $latestRelease = Get-LatestGYBRelease
+                    $latestVersion = $null
+                    try { $latestVersion = [version]($latestRelease.tag_name.TrimStart('v')) } catch {}
+
+                    if ($installedVersion -and $latestVersion -and $latestVersion -gt $installedVersion) {
+                        Write-Status "A newer GYB is available: $latestVersion (you have $installedVersion)" Warn
+                        $doUpdate = Read-Host '  Update now? (y/n)'
+                        if ($doUpdate -eq 'y') {
+                            $gybExe = Install-GYB -InstallDir $InstallDir -Release $latestRelease -TempDir $TempDir
+                            $ver = & $gybExe --version 2>&1
+                            Write-Status "Updated to $ver" Success
+                        }
+                    }
+                } catch {
+                    Write-Status 'Could not check GitHub for a newer GYB release - continuing with the installed version' Warn
+                }
             }
-        }
-    } else {
-        $gybExe = Install-GYB -InstallDir $InstallDir -TempDir $TempDir
-    }
-
-    # Phase 2: service account
-    $gybFolder = Split-Path $gybExe -Parent
-    $keyFile = Join-Path $gybFolder 'oauth2service.json'
-
-    if ((Test-Path $keyFile) -and (-not $Reauthorize)) {
-        $existingKey = Test-ServiceAccountKeyFile -Path $keyFile
-        if ($existingKey) {
-            Write-Status "Service account already configured ($($existingKey.client_email)) - skipping wizard" Success
-            $saJson = $existingKey
         } else {
-            Write-Status 'oauth2service.json exists but is not valid JSON - re-run with -Reauthorize' Error
-            throw 'Invalid oauth2service.json'
+            $gybExe = Install-GYB -InstallDir $InstallDir -TempDir $TempDir
         }
-    } else {
-        $keyResult = Get-ServiceAccountKey -ScriptDir $PSScriptRoot
-        $sourceFull = (Resolve-Path $keyResult.Path).Path
-        if (-not (Test-Path $keyFile) -or $sourceFull -ne (Resolve-Path $keyFile).Path) {
-            Copy-Item -Path $keyResult.Path -Destination $keyFile -Force
-        }
-        Write-Status "Key saved as $keyFile" Success
-        Invoke-DelegationStep -KeyJson $keyResult.Json
-        $saJson = $keyResult.Json
-    }
 
-    if ($SkipBackup) {
-        # No mailbox list needed for a setup-only run - test whatever address is given/typed.
-        if (-not $TestMailbox) {
-            $TestMailbox = Read-Host "`nEnter one mailbox address to test the connection with"
+        # Phase 2: service account
+        $gybFolder = Split-Path $gybExe -Parent
+        $keyFile = Join-Path $gybFolder 'oauth2service.json'
+
+        if ((Test-Path $keyFile) -and (-not $Reauthorize)) {
+            $existingKey = Test-ServiceAccountKeyFile -Path $keyFile
+            if ($existingKey) {
+                Write-Status "Service account already configured ($($existingKey.client_email)) - skipping wizard" Success
+                $saJson = $existingKey
+            } else {
+                Write-Status 'oauth2service.json exists but is not valid JSON - re-run with -Reauthorize' Error
+                throw 'Invalid oauth2service.json'
+            }
+        } else {
+            # Remote runs have no script folder, so the current folder is always searched too.
+            $keyResult = Get-ServiceAccountKey -SearchDirs @($ScriptFolder, (Get-Location).Path)
+            $sourceFull = (Resolve-Path $keyResult.Path).Path
+            if (-not (Test-Path $keyFile) -or $sourceFull -ne (Resolve-Path $keyFile).Path) {
+                Copy-Item -Path $keyResult.Path -Destination $keyFile -Force
+            }
+            Write-Status "Key saved as $keyFile" Success
+            Invoke-DelegationStep -KeyJson $keyResult.Json
+            $saJson = $keyResult.Json
         }
-        $testResult = Test-GYBAuth -GybExe $gybExe -TestEmail $TestMailbox
+
+        if ($SkipBackup) {
+            # No mailbox list needed for a setup-only run - test whatever address is given/typed.
+            $setupTest = $TestMailbox
+            if (-not $setupTest) {
+                $setupTest = Read-Host "`nEnter one mailbox address to test the connection with"
+            }
+            $testResult = Test-GYBAuth -GybExe $gybExe -TestEmail $setupTest
+            if ($testResult -ne 0) {
+                Write-Status "Test failed (exit code $testResult)." Error
+                Write-Host '  Common causes: Client ID/scope mismatch, Gmail API not enabled yet, or delegation still propagating (wait 5-10 min).'
+                $script:GybExitCode = 1; return
+            }
+            Write-Status "Service account confirmed working (tested against $setupTest)" Success
+            Write-Status '-SkipBackup set - setup complete, no backups run' Info
+            return
+        }
+
+        # Phase 3: gather mailboxes (may pull from -MailboxListPath, the Workspace directory, or typing)
+        $mailboxList = @(Get-MailboxList -Mailboxes $Mailboxes -MailboxListPath $MailboxListPath `
+            -PullFromDirectory:$PullFromDirectory -DirectoryAdmin $DirectoryAdmin `
+            -ClientEmail $saJson.client_email -PrivateKeyPem $saJson.private_key -KeyFolder $gybFolder)
+
+        if ($mailboxList.Count -eq 0) {
+            Write-Status 'No mailboxes selected - nothing to do' Warn
+            return
+        }
+
+        # Confirm where backups get saved now that we know what's being backed up (skipped if
+        # -BackupRoot was passed explicitly, so scheduled/automated runs stay non-interactive).
+        $destination = $BackupRoot
+        if (-not $BackupRootWasPassed) {
+            Write-Host ''
+            $customRoot = Read-Host "Where should backups be saved? [$destination]"
+            if (-not [string]::IsNullOrWhiteSpace($customRoot)) { $destination = $customRoot.Trim('"') }
+        }
+        Write-Status "Backups will be saved under: $destination" Info
+
+        # Phase 4: pre-flight auth check - reuses a mailbox from the list above instead of asking again
+        $effectiveTest = if ($TestMailbox) { $TestMailbox } else { $mailboxList[0] }
+        $attempt = 0
+        do {
+            $attempt++
+            $testResult = Test-GYBAuth -GybExe $gybExe -TestEmail $effectiveTest
+            if ($testResult -ne 0 -and $attempt -eq 1) {
+                Write-Status "Test failed (exit code $testResult)." Error
+                Write-Host '  Common causes: Client ID/scope mismatch, Gmail API not enabled yet, or delegation still propagating (wait 5-10 min).'
+                $retry = Read-Host '  Retry now? (y/n)'
+                if ($retry -ne 'y') { $script:GybExitCode = 1; return }
+            }
+        } while ($testResult -ne 0 -and $attempt -eq 1)
+
         if ($testResult -ne 0) {
-            Write-Status "Test failed (exit code $testResult)." Error
-            Write-Host '  Common causes: Client ID/scope mismatch, Gmail API not enabled yet, or delegation still propagating (wait 5-10 min).'
-            exit 1
+            Write-Status "Still failing after retry (exit code $testResult) - fix the setup above and re-run." Error
+            $script:GybExitCode = 1; return
         }
-        Write-Status "Service account confirmed working (tested against $TestMailbox)" Success
-        Write-Status '-SkipBackup set - setup complete, no backups run' Info
-        exit 0
+        Write-Status "Service account confirmed working (tested against $effectiveTest)" Success
+
+        # Phase 5: run backups
+        Invoke-GYBBackups -GybExe $gybExe -MailboxList $mailboxList -BackupRoot $destination
     }
-
-    # Phase 3: gather mailboxes (may pull from -MailboxListPath, the Workspace directory, or typing)
-    $mailboxList = Get-MailboxList -Mailboxes $Mailboxes -MailboxListPath $MailboxListPath `
-        -PullFromDirectory:$PullFromDirectory -DirectoryAdmin $DirectoryAdmin `
-        -ClientEmail $saJson.client_email -PrivateKeyPem $saJson.private_key -KeyFolder $gybFolder
-
-    if ($mailboxList.Count -eq 0) {
-        Write-Status 'No mailboxes selected - nothing to do' Warn
-        exit 0
+    catch {
+        Write-Status "Fatal error: $($_.Exception.Message)" Error
+        $script:GybExitCode = 1
     }
-
-    # Confirm where backups get saved now that we know what's being backed up (skipped if
-    # -BackupRoot was passed explicitly, so scheduled/automated runs stay non-interactive).
-    if (-not $PSBoundParameters.ContainsKey('BackupRoot')) {
-        Write-Host ''
-        $customRoot = Read-Host "Where should backups be saved? [$BackupRoot]"
-        if (-not [string]::IsNullOrWhiteSpace($customRoot)) { $BackupRoot = $customRoot.Trim('"') }
+    finally {
+        if ($transcriptStarted) { try { Stop-Transcript | Out-Null } catch {} }
     }
-    Write-Status "Backups will be saved under: $BackupRoot" Info
-
-    # Phase 4: pre-flight auth check - reuses a mailbox from the list above instead of asking again
-    $effectiveTest = if ($TestMailbox) { $TestMailbox } else { $mailboxList[0] }
-    $attempt = 0
-    do {
-        $attempt++
-        $testResult = Test-GYBAuth -GybExe $gybExe -TestEmail $effectiveTest
-        if ($testResult -ne 0 -and $attempt -eq 1) {
-            Write-Status "Test failed (exit code $testResult)." Error
-            Write-Host '  Common causes: Client ID/scope mismatch, Gmail API not enabled yet, or delegation still propagating (wait 5-10 min).'
-            $retry = Read-Host '  Retry now? (y/n)'
-            if ($retry -ne 'y') { exit 1 }
-        }
-    } while ($testResult -ne 0 -and $attempt -eq 1)
-
-    if ($testResult -ne 0) {
-        Write-Status "Still failing after retry (exit code $testResult) - fix the setup above and re-run." Error
-        exit 1
-    }
-    Write-Status "Service account confirmed working (tested against $effectiveTest)" Success
-
-    # Phase 5: run backups
-    Invoke-GYBBackups -GybExe $gybExe -MailboxList $mailboxList -BackupRoot $BackupRoot
 }
-catch {
-    Write-Status "Fatal error: $($_.Exception.Message)" Error
-    exit 1
+
+if ($Help) {
+    Show-Usage
+} else {
+    Invoke-GYBBackupMain
 }
-finally {
-    if ($transcriptStarted) { try { Stop-Transcript | Out-Null } catch {} }
+
+# Only a saved .ps1 hands back a real exit code; remote runs just set $LASTEXITCODE so the
+# console stays open.
+if ($RunningAsFile) {
+    exit $script:GybExitCode
+} else {
+    $global:LASTEXITCODE = $script:GybExitCode
 }
