@@ -1,5 +1,5 @@
 # ============================================================================
-# Backup-GYBMailboxes.ps1 v2.7
+# Backup-GYBMailboxes.ps1 v2.8
 # ----------------------------------------------------------------------------
 # All-in-one setup + runner for GYB (Got Your Back) Gmail backups against a
 # Google Workspace domain, using a domain-wide-delegated service account so
@@ -38,6 +38,11 @@
 #       One address per line in the file. Blank lines and lines starting
 #       with # are ignored.
 #
+#   .\Backup-GYBMailboxes.ps1 -Domain example.com -PullFromDirectory
+#       Use (or set up) the example.com domain without the domain prompt.
+#       Each Workspace domain keeps its own key and saved admin under
+#       %LOCALAPPDATA%\EdgeTools\gyb-domains\<domain>.
+#
 #   .\Backup-GYBMailboxes.ps1 -SkipBackup
 #       Only run prerequisite / service account setup, no backups.
 #
@@ -58,6 +63,17 @@
 #   keeps (GYB, key, logs, scratch files) lives under %LOCALAPPDATA%\EdgeTools.
 #
 # CHANGELOG (newest first)
+#   2.8  Multiple Workspace domains: each gets its own folder under
+#        EdgeTools\gyb-domains (key + saved directory admin), chosen from a
+#        numbered list at start or with -Domain, and passed to GYB with
+#        --config-folder. A new domain can reuse an existing service
+#        account and only needs delegation authorized in its own Admin
+#        console. The pre-2.8 key next to gyb.exe is moved into a folder
+#        named after its saved admin's domain. Startup output is now a
+#        short aligned checklist. Fixed the GYB update check never firing:
+#        GYB's own update nag was mixed into its version output so the
+#        version couldn't be read; the nag is now switched off with
+#        noupdatecheck.txt (also removes its 15-second wait).
 #   2.7  Runs remotely via "irm gyb.vcc.net | iex" or with parameters via
 #        "& ([scriptblock]::Create((irm gyb.vcc.net))) -Param ...", as well
 #        as from a saved file. No more "exit" calls outside file mode, so
@@ -153,6 +169,7 @@ param(
     [string]$BackupRoot = (Join-Path $env:USERPROFILE 'GYB-Backups'),
     [string]$TempDir = (Join-Path $env:LOCALAPPDATA 'EdgeTools\temp'),
     [string]$LogDir = (Join-Path $env:LOCALAPPDATA 'EdgeTools\logs'),
+    [string]$Domain,
     [string]$TestMailbox,
     [string]$DirectoryAdmin,
     [switch]$PullFromDirectory,
@@ -162,7 +179,7 @@ param(
     [switch]$Help
 )
 
-$ScriptVersion = '2.7'
+$ScriptVersion = '2.8'
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 # How we were launched decides how we finish. A saved .ps1 can safely "exit" with a code
@@ -190,6 +207,12 @@ function Write-Status {
     }
 }
 
+function Write-Check {
+    # One aligned checklist line, e.g. "[+] GYB            1.97 at C:\...\gyb".
+    param([string]$Label, [string]$Value, [ValidateSet('Success', 'Info', 'Warn', 'Error')][string]$Type = 'Success')
+    Write-Status ('{0,-15}{1}' -f $Label, $Value) $Type
+}
+
 function Show-Usage {
     Write-Host @"
 Backup-GYBMailboxes.ps1 v$ScriptVersion
@@ -202,6 +225,7 @@ GYB installer + service account wizard + mailbox backup runner
   .\Backup-GYBMailboxes.ps1 -Mailboxes user1@domain.com,user2@domain.com
   .\Backup-GYBMailboxes.ps1 -MailboxListPath C:\lists\mailboxes.txt
   .\Backup-GYBMailboxes.ps1 -PullFromDirectory -DirectoryAdmin admin@domain.com
+  .\Backup-GYBMailboxes.ps1 -Domain example.com -PullFromDirectory
   .\Backup-GYBMailboxes.ps1 -SkipBackup
   .\Backup-GYBMailboxes.ps1 -Reauthorize
   .\Backup-GYBMailboxes.ps1 -Help
@@ -211,19 +235,21 @@ Remote (no saved copy):
   & ([scriptblock]::Create((irm gyb.vcc.net))) -PullFromDirectory -DirectoryAdmin admin@domain.com
 
 Parameters:
+  -Domain             Workspace domain to use (picks or creates its folder
+                       under %LOCALAPPDATA%\EdgeTools\gyb-domains without asking)
   -Mailboxes          One or more addresses to back up
   -MailboxListPath    Text file, one address per line (# comments ok) -
                        shown as a numbered pick list, e.g. "2,5,8-10"
   -PullFromDirectory  Pull the mailbox list from the Workspace directory
                        instead of a file/typed list, same numbered picker
   -DirectoryAdmin     Admin email to impersonate for the directory lookup
-                       (remembered next to the key after first use)
+                       (remembered per domain after first use)
   -InstallDir       Where GYB gets installed  (default: %LOCALAPPDATA%\EdgeTools)
   -TempDir          Scratch space for downloads/extraction (default: %LOCALAPPDATA%\EdgeTools\temp)
   -LogDir           Where session logs go (default: %LOCALAPPDATA%\EdgeTools\logs)
   -BackupRoot       Where backups get written (default: %USERPROFILE%\GYB-Backups)
   -TestMailbox      Address to use for the pre-flight auth check
-  -Reauthorize      Force the service account wizard even if a key exists
+  -Reauthorize      Redo the service account setup for the chosen domain
   -SkipBackup       Run setup only, skip the backup loop
   -SkipUpdateCheck  Don't check GitHub for a newer GYB release
 "@
@@ -234,6 +260,27 @@ function Get-GYBExecutable {
     if (-not (Test-Path $InstallDir)) { return $null }
     $found = Get-ChildItem -Path $InstallDir -Filter 'gyb.exe' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($found) { return $found.FullName }
+    return $null
+}
+
+function Set-GYBNoUpdateCheck {
+    # GYB has its own update nag that dumps release notes and waits 15 seconds. A file named
+    # noupdatecheck.txt next to gyb.exe turns it off; this script does its own update check.
+    param([string]$GybExe)
+    $flag = Join-Path (Split-Path $GybExe -Parent) 'noupdatecheck.txt'
+    if (-not (Test-Path $flag)) {
+        Set-Content -Path $flag -Value 'Created by Backup-GYBMailboxes.ps1, which checks for updates itself.' -ErrorAction SilentlyContinue
+    }
+}
+
+function Get-GYBVersion {
+    # Returns just the version (e.g. 1.97) as a [version], or $null. GYB's --version output is
+    # many lines, and stderr lines come back as ErrorRecords, so flatten everything to text first.
+    param([string]$GybExe)
+    $text = (& $GybExe --version 2>&1 | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { "$_" } }) -join "`n"
+    if ($text -match 'Got Your Back (\d+(?:\.\d+)+)') {
+        try { return [version]$matches[1] } catch {}
+    }
     return $null
 }
 
@@ -380,10 +427,20 @@ function Invoke-CreateServiceAccountFlow {
 }
 
 function Get-ServiceAccountKey {
-    # Figures out where the service account key comes from: a JSON already sitting in the
-    # script's folder or the current folder, one the person already has saved elsewhere,
-    # or a brand new one via the full Cloud Console walkthrough. Returns @{ Path; Json }.
-    param([string[]]$SearchDirs)
+    # Figures out where the service account key comes from: the key another domain already
+    # uses (one service account can be authorized in several Workspace tenants), a JSON in
+    # the script's folder or the current folder, one saved elsewhere, or a brand new one via
+    # the full Cloud Console walkthrough. Returns @{ Path; Json }.
+    param([string[]]$SearchDirs, [object[]]$ReuseFrom)
+
+    foreach ($other in $ReuseFrom) {
+        Write-Status "Reuse the service account from $($other.Name)? ($($other.ClientEmail))" Info
+        Write-Host '  Saves the Google Cloud setup - you only authorize its Client ID in this domain''s Admin console.'
+        $reuse = Read-Host '  Reuse it? (y/n)'
+        if ($reuse -eq 'y') {
+            return [PSCustomObject]@{ Path = $other.KeyFile; Json = (Test-ServiceAccountKeyFile -Path $other.KeyFile) }
+        }
+    }
 
     $candidates = Find-ServiceAccountKeyCandidates -Directories $SearchDirs
     foreach ($candidate in $candidates) {
@@ -410,20 +467,19 @@ function Get-ServiceAccountKey {
 function Invoke-DelegationStep {
     # Domain-wide delegation authorization is a separate yes/no since someone reusing an
     # existing key has usually already done this.
-    param($KeyJson)
+    param($KeyJson, [string]$DomainName)
 
-    $already = Read-Host "`nHas domain-wide delegation already been authorized for this service account in the Admin console? (y/n)"
+    $already = Read-Host "`nHas domain-wide delegation already been authorized for this service account in the $DomainName Admin console? (y/n)"
     if ($already -eq 'y') {
         Write-Status 'Skipping delegation step' Success
         return
     }
 
-    Write-Status 'Authorize domain-wide delegation' Info
+    Write-Status "Authorize domain-wide delegation in the $DomainName Admin console" Info
+    Write-Host "  Sign in to the browser as a $DomainName super admin first."
     Write-Host "  Client ID:  $($KeyJson.client_id)"
     Write-Host '  Scopes (paste as one comma-separated line):'
-    Write-Host '    https://mail.google.com/,https://www.googleapis.com/auth/apps.groups.migration,https://www.googleapis.com/auth/drive.appdata'
-    Write-Host '  Add this one too if you want the directory auto-pull mailbox picker:'
-    Write-Host '    https://www.googleapis.com/auth/admin.directory.user.readonly'
+    Write-Host '    https://mail.google.com/,https://www.googleapis.com/auth/apps.groups.migration,https://www.googleapis.com/auth/drive.appdata,https://www.googleapis.com/auth/admin.directory.user.readonly'
     Write-Host '  Opening: https://admin.google.com/ac/owl/domainwidedelegation'
     Start-Process 'https://admin.google.com/ac/owl/domainwidedelegation'
     Read-Host "  Press Enter once you've added the Client ID + scopes and clicked Authorize" | Out-Null
@@ -432,10 +488,120 @@ function Invoke-DelegationStep {
     Write-Status 'Can take a few minutes to propagate - if the test below fails, wait and retry' Warn
 }
 
+function ConvertTo-DomainName {
+    # Normalizes what someone types into a folder-safe domain: "Admin@Example.com " -> "example.com".
+    param([string]$Text)
+    if (-not $Text) { return $null }
+    $d = $Text.Trim().ToLowerInvariant()
+    if ($d.Contains('@')) { $d = $d.Substring($d.LastIndexOf('@') + 1) }
+    if ($d -match '^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$') { return $d }
+    return $null
+}
+
+function Get-DomainProfiles {
+    # Each Workspace domain gets its own folder holding its oauth2service.json and saved
+    # directory admin. GYB is pointed at that folder with --config-folder.
+    param([string]$DomainsRoot)
+    if (-not (Test-Path $DomainsRoot)) { return @() }
+    $profiles = @()
+    foreach ($dir in Get-ChildItem -Path $DomainsRoot -Directory -ErrorAction SilentlyContinue | Sort-Object Name) {
+        $keyFile = Join-Path $dir.FullName 'oauth2service.json'
+        $key = Test-ServiceAccountKeyFile -Path $keyFile
+        if (-not $key) { continue }
+        $adminFile = Join-Path $dir.FullName 'directory-admin.txt'
+        $admin = if (Test-Path $adminFile) { (Get-Content $adminFile -Raw).Trim() } else { $null }
+        $profiles += [PSCustomObject]@{
+            Name        = $dir.Name
+            Dir         = $dir.FullName
+            KeyFile     = $keyFile
+            ClientEmail = $key.client_email
+            Admin       = $admin
+        }
+    }
+    return $profiles
+}
+
+function Move-LegacyGYBKey {
+    # Before v2.8 the key lived next to gyb.exe. Move it (and the saved directory admin) into
+    # its own domain folder, named from the saved admin's domain when there is one.
+    param([string]$GybFolder, [string]$DomainsRoot)
+    $legacyKey = Join-Path $GybFolder 'oauth2service.json'
+    if (-not (Test-Path $legacyKey)) { return }
+
+    $legacyAdmin = Join-Path $GybFolder 'directory-admin.txt'
+    $name = $null
+    if (Test-Path $legacyAdmin) { $name = ConvertTo-DomainName ((Get-Content $legacyAdmin -Raw).Trim()) }
+    if (-not $name) { $name = 'previous-domain' }
+
+    $target = Join-Path $DomainsRoot $name
+    if (Test-Path (Join-Path $target 'oauth2service.json')) {
+        Write-Status "Found an old key next to gyb.exe, but $name already has one - leaving the old key where it is" Warn
+        return
+    }
+    New-Item -ItemType Directory -Path $target -Force | Out-Null
+    Move-Item -Path $legacyKey -Destination $target -Force
+    if (Test-Path $legacyAdmin) { Move-Item -Path $legacyAdmin -Destination $target -Force }
+    Write-Check 'Moved key' "existing setup is now the '$name' domain" 'Info'
+}
+
+function Select-DomainProfile {
+    # Picks which Workspace domain this run is for: -Domain if given, otherwise a numbered
+    # list of domains already set up plus a "new domain" choice. Returns @{ Name; Dir; IsNew }.
+    param([string]$DomainsRoot, [string]$Domain)
+
+    $profiles = @(Get-DomainProfiles -DomainsRoot $DomainsRoot)
+
+    if ($Domain) {
+        $name = ConvertTo-DomainName $Domain
+        if (-not $name) { throw "'$Domain' doesn't look like a domain name (e.g. example.com)" }
+        $match = $profiles | Where-Object { $_.Name -eq $name } | Select-Object -First 1
+        if ($match) { return [PSCustomObject]@{ Name = $match.Name; Dir = $match.Dir; IsNew = $false } }
+        return [PSCustomObject]@{ Name = $name; Dir = (Join-Path $DomainsRoot $name); IsNew = $true }
+    }
+
+    if ($profiles.Count -gt 0) {
+        Write-Host ''
+        Write-Status 'Workspace domains already set up:' Info
+        for ($i = 0; $i -lt $profiles.Count; $i++) {
+            $p = $profiles[$i]
+            $adminNote = if ($p.Admin) { "admin $($p.Admin)" } else { 'no directory admin saved yet' }
+            Write-Host ('  {0,3}) {1,-28} {2}' -f ($i + 1), $p.Name, $adminNote)
+        }
+        Write-Host '    N) Set up a new domain'
+        while ($true) {
+            $choice = (Read-Host 'Which domain? [1]').Trim()
+            if (-not $choice) { $choice = '1' }
+            if ($choice -match '^[nN]') { break }
+            if ($choice -match '^\d+$' -and [int]$choice -ge 1 -and [int]$choice -le $profiles.Count) {
+                $p = $profiles[[int]$choice - 1]
+                return [PSCustomObject]@{ Name = $p.Name; Dir = $p.Dir; IsNew = $false }
+            }
+            Write-Status "Enter a number from 1 to $($profiles.Count), or N for a new domain" Warn
+        }
+    }
+
+    while ($true) {
+        $name = ConvertTo-DomainName (Read-Host "`nNew Workspace domain (e.g. example.com)")
+        if ($name) { break }
+        Write-Status "That doesn't look like a domain name - try something like example.com" Warn
+    }
+    $existing = $profiles | Where-Object { $_.Name -eq $name } | Select-Object -First 1
+    if ($existing) {
+        Write-Status "$name is already set up - using it" Info
+        return [PSCustomObject]@{ Name = $existing.Name; Dir = $existing.Dir; IsNew = $false }
+    }
+    return [PSCustomObject]@{ Name = $name; Dir = (Join-Path $DomainsRoot $name); IsNew = $true }
+}
+
 function Test-GYBAuth {
-    param([string]$GybExe, [string]$TestEmail)
+    param([string]$GybExe, [string]$TestEmail, [string]$ConfigFolder)
     Write-Status "Testing service account access for $TestEmail ..." Info
-    & $GybExe --email $TestEmail --service-account --action count 2>&1 | Out-Host
+    & $GybExe --email $TestEmail --service-account --config-folder $ConfigFolder --action count 2>&1 |
+        ForEach-Object {
+            # Blank stderr lines come back as empty ErrorRecords - same noise as in the backup loop.
+            $text = if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { "$_" }
+            if (-not [string]::IsNullOrWhiteSpace($text)) { Write-Host "    $text" }
+        }
     return $LASTEXITCODE
 }
 
@@ -667,7 +833,8 @@ function Get-MailboxList {
         [string]$DirectoryAdmin,
         [string]$ClientEmail,
         [string]$PrivateKeyPem,
-        [string]$KeyFolder
+        [string]$KeyFolder,
+        [string]$DomainName
     )
 
     # An explicit -Mailboxes list from the caller is already a final selection
@@ -696,10 +863,10 @@ function Get-MailboxList {
             $adminFile = Join-Path $KeyFolder 'directory-admin.txt'
             if (-not $DirectoryAdmin -and (Test-Path $adminFile)) {
                 $DirectoryAdmin = (Get-Content $adminFile -Raw).Trim()
-                Write-Status "Using saved directory admin: $DirectoryAdmin" Info
+                Write-Check 'Dir. admin' "$DirectoryAdmin (saved)"
             }
             if (-not $DirectoryAdmin) {
-                $DirectoryAdmin = Read-Host '  Workspace admin email to use for the directory lookup'
+                $DirectoryAdmin = Read-Host "  $DomainName super admin email to use for the directory lookup"
             }
 
             Write-Status "Pulling mailbox list from the Workspace directory (as $DirectoryAdmin)..." Info
@@ -755,7 +922,7 @@ function Write-GYBOutputLine {
 }
 
 function Invoke-GYBBackups {
-    param([string]$GybExe, [string[]]$MailboxList, [string]$BackupRoot)
+    param([string]$GybExe, [string[]]$MailboxList, [string]$BackupRoot, [string]$ConfigFolder)
 
     New-Item -ItemType Directory -Path $BackupRoot -Force | Out-Null
     $logDir = Join-Path $BackupRoot '_logs'
@@ -772,7 +939,7 @@ function Invoke-GYBBackups {
         $folder = Join-Path $BackupRoot "GYB-GMail-Backup-$mailbox"
         $start = Get-Date
         $inProgress = $false
-        & $GybExe --email $mailbox --service-account --action backup --local-folder $folder 2>&1 |
+        & $GybExe --email $mailbox --service-account --config-folder $ConfigFolder --action backup --local-folder $folder 2>&1 |
             Tee-Object -FilePath $logFile -Append |
             ForEach-Object {
                 $item = $_
@@ -808,7 +975,15 @@ function Invoke-GYBBackups {
 
     Write-Host ''
     Write-Status '=== Summary ===' Info
-    $results | Format-Table -AutoSize | Out-String | Write-Host
+    # Printed row by row rather than via Format-Table, which can come out blank when the
+    # console width can't be detected (seen when output is redirected or run remotely).
+    $width = [Math]::Max(7, ($results | ForEach-Object { $_.Mailbox.Length } | Measure-Object -Maximum).Maximum)
+    Write-Host ("  {0,-$width}  {1,-6}  {2}" -f 'Mailbox', 'Status', 'Elapsed')
+    foreach ($r in $results) {
+        $color = if ($r.Status -eq 'OK') { 'Green' } else { 'Red' }
+        Write-Host ("  {0,-$width}  {1,-6}  {2}" -f $r.Mailbox, $r.Status, $r.Elapsed) -ForegroundColor $color
+    }
+    Write-Host ''
 
     $failCount = ($results | Where-Object { $_.Status -eq 'FAILED' }).Count
     if ($failCount -gt 0) {
@@ -845,66 +1020,77 @@ function Invoke-GYBBackupMain {
     }
 
     Write-Host "Backup-GYBMailboxes.ps1 v$ScriptVersion" -ForegroundColor DarkGray
-    if ($transcriptStarted) { Write-Status "Session log: $sessionLog" Info }
     Write-Host ''
+    if ($transcriptStarted) { Write-Check 'Session log' $sessionLog 'Info' }
 
     try {
         # Phase 1: GYB binary
         $gybExe = Get-GYBExecutable -InstallDir $InstallDir
         if ($gybExe) {
-            $ver = & $gybExe --version 2>&1
-            Write-Status "GYB already installed ($ver)" Success
+            Set-GYBNoUpdateCheck -GybExe $gybExe
+            $installedVersion = Get-GYBVersion -GybExe $gybExe
+            $shownVersion = if ($installedVersion) { "$installedVersion" } else { 'installed (version unknown)' }
+            Write-Check 'GYB' "$shownVersion  ($(Split-Path $gybExe -Parent))"
 
             if (-not $SkipUpdateCheck) {
-                $installedVersion = $null
-                if ($ver -match 'Got Your Back (\d+(\.\d+)+)') {
-                    try { $installedVersion = [version]$matches[1] } catch {}
-                }
                 try {
                     $latestRelease = Get-LatestGYBRelease
                     $latestVersion = $null
                     try { $latestVersion = [version]($latestRelease.tag_name.TrimStart('v')) } catch {}
 
                     if ($installedVersion -and $latestVersion -and $latestVersion -gt $installedVersion) {
-                        Write-Status "A newer GYB is available: $latestVersion (you have $installedVersion)" Warn
+                        Write-Check 'GYB update' "$latestVersion is available" 'Warn'
                         $doUpdate = Read-Host '  Update now? (y/n)'
                         if ($doUpdate -eq 'y') {
                             $gybExe = Install-GYB -InstallDir $InstallDir -Release $latestRelease -TempDir $TempDir
-                            $ver = & $gybExe --version 2>&1
-                            Write-Status "Updated to $ver" Success
+                            Set-GYBNoUpdateCheck -GybExe $gybExe
+                            Write-Check 'GYB' "updated to $(Get-GYBVersion -GybExe $gybExe)"
                         }
+                    } elseif ($latestVersion) {
+                        Write-Check 'GYB update' 'already on the latest release'
                     }
                 } catch {
-                    Write-Status 'Could not check GitHub for a newer GYB release - continuing with the installed version' Warn
+                    Write-Check 'GYB update' "couldn't reach GitHub - keeping the installed version" 'Warn'
                 }
             }
         } else {
             $gybExe = Install-GYB -InstallDir $InstallDir -TempDir $TempDir
+            Set-GYBNoUpdateCheck -GybExe $gybExe
         }
 
-        # Phase 2: service account
+        # Phase 2: which Workspace domain, and its service account key
         $gybFolder = Split-Path $gybExe -Parent
-        $keyFile = Join-Path $gybFolder 'oauth2service.json'
+        $domainsRoot = Join-Path $InstallDir 'gyb-domains'
+        Move-LegacyGYBKey -GybFolder $gybFolder -DomainsRoot $domainsRoot
+
+        $domainProfile = Select-DomainProfile -DomainsRoot $domainsRoot -Domain $Domain
+        $configFolder = $domainProfile.Dir
+        $keyFile = Join-Path $configFolder 'oauth2service.json'
+        Write-Check 'Domain' $domainProfile.Name
 
         if ((Test-Path $keyFile) -and (-not $Reauthorize)) {
             $existingKey = Test-ServiceAccountKeyFile -Path $keyFile
-            if ($existingKey) {
-                Write-Status "Service account already configured ($($existingKey.client_email)) - skipping wizard" Success
-                $saJson = $existingKey
-            } else {
-                Write-Status 'oauth2service.json exists but is not valid JSON - re-run with -Reauthorize' Error
+            if (-not $existingKey) {
+                Write-Check 'Service acct' "oauth2service.json for $($domainProfile.Name) isn't valid - re-run with -Reauthorize" 'Error'
                 throw 'Invalid oauth2service.json'
             }
+            Write-Check 'Service acct' $existingKey.client_email
+            $saJson = $existingKey
         } else {
-            # Remote runs have no script folder, so the current folder is always searched too.
-            $keyResult = Get-ServiceAccountKey -SearchDirs @($ScriptFolder, (Get-Location).Path)
+            Write-Host ''
+            Write-Status "Setting up the service account for $($domainProfile.Name)" Info
+            New-Item -ItemType Directory -Path $configFolder -Force | Out-Null
+            # Other domains' keys can be reused; remote runs have no script folder, so the
+            # current folder is always searched too.
+            $otherDomains = @(Get-DomainProfiles -DomainsRoot $domainsRoot | Where-Object { $_.Name -ne $domainProfile.Name })
+            $keyResult = Get-ServiceAccountKey -SearchDirs @($ScriptFolder, (Get-Location).Path) -ReuseFrom $otherDomains
             $sourceFull = (Resolve-Path $keyResult.Path).Path
             if (-not (Test-Path $keyFile) -or $sourceFull -ne (Resolve-Path $keyFile).Path) {
                 Copy-Item -Path $keyResult.Path -Destination $keyFile -Force
             }
-            Write-Status "Key saved as $keyFile" Success
-            Invoke-DelegationStep -KeyJson $keyResult.Json
+            Invoke-DelegationStep -KeyJson $keyResult.Json -DomainName $domainProfile.Name
             $saJson = $keyResult.Json
+            Write-Check 'Service acct' "$($saJson.client_email)  (saved for $($domainProfile.Name))"
         }
 
         if ($SkipBackup) {
@@ -913,7 +1099,7 @@ function Invoke-GYBBackupMain {
             if (-not $setupTest) {
                 $setupTest = Read-Host "`nEnter one mailbox address to test the connection with"
             }
-            $testResult = Test-GYBAuth -GybExe $gybExe -TestEmail $setupTest
+            $testResult = Test-GYBAuth -GybExe $gybExe -TestEmail $setupTest -ConfigFolder $configFolder
             if ($testResult -ne 0) {
                 Write-Status "Test failed (exit code $testResult)." Error
                 Write-Host '  Common causes: Client ID/scope mismatch, Gmail API not enabled yet, or delegation still propagating (wait 5-10 min).'
@@ -927,7 +1113,7 @@ function Invoke-GYBBackupMain {
         # Phase 3: gather mailboxes (may pull from -MailboxListPath, the Workspace directory, or typing)
         $mailboxList = @(Get-MailboxList -Mailboxes $Mailboxes -MailboxListPath $MailboxListPath `
             -PullFromDirectory:$PullFromDirectory -DirectoryAdmin $DirectoryAdmin `
-            -ClientEmail $saJson.client_email -PrivateKeyPem $saJson.private_key -KeyFolder $gybFolder)
+            -ClientEmail $saJson.client_email -PrivateKeyPem $saJson.private_key -KeyFolder $configFolder -DomainName $domainProfile.Name)
 
         if ($mailboxList.Count -eq 0) {
             Write-Status 'No mailboxes selected - nothing to do' Warn
@@ -949,7 +1135,7 @@ function Invoke-GYBBackupMain {
         $attempt = 0
         do {
             $attempt++
-            $testResult = Test-GYBAuth -GybExe $gybExe -TestEmail $effectiveTest
+            $testResult = Test-GYBAuth -GybExe $gybExe -TestEmail $effectiveTest -ConfigFolder $configFolder
             if ($testResult -ne 0 -and $attempt -eq 1) {
                 Write-Status "Test failed (exit code $testResult)." Error
                 Write-Host '  Common causes: Client ID/scope mismatch, Gmail API not enabled yet, or delegation still propagating (wait 5-10 min).'
@@ -965,7 +1151,7 @@ function Invoke-GYBBackupMain {
         Write-Status "Service account confirmed working (tested against $effectiveTest)" Success
 
         # Phase 5: run backups
-        Invoke-GYBBackups -GybExe $gybExe -MailboxList $mailboxList -BackupRoot $destination
+        Invoke-GYBBackups -GybExe $gybExe -MailboxList $mailboxList -BackupRoot $destination -ConfigFolder $configFolder
     }
     catch {
         Write-Status "Fatal error: $($_.Exception.Message)" Error
