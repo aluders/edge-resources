@@ -1,9 +1,10 @@
 # ============================================================================
-# Backup-GYBMailboxes.ps1 v2.8
+# Backup-GYBMailboxes.ps1 v3.0
 # ----------------------------------------------------------------------------
-# All-in-one setup + runner for GYB (Got Your Back) Gmail backups against a
-# Google Workspace domain, using a domain-wide-delegated service account so
-# no per-mailbox password or user consent is needed.
+# All-in-one setup + runner for GYB (Got Your Back): backs up Google Workspace
+# mailboxes using a domain-wide-delegated service account (no per-mailbox
+# password or user consent needed), and restores those backups into personal
+# Gmail accounts.
 #
 # WHAT IT DOES
 #   1. Finds or installs a portable copy of GYB (pulls the latest Windows
@@ -14,6 +15,9 @@
 #   3. Test-authenticates against one mailbox before doing real work.
 #   4. Backs up each mailbox you give it, one GYB folder per user, with a
 #      log file and a pass/fail summary at the end.
+#   5. Restore mode: lists the backups you've made, lets you pair each one
+#      with a personal Gmail account (optionally adding a label), signs those
+#      accounts in up front, checks free space, then restores them in turn.
 #
 #   Re-running is safe: steps already done are skipped, and GYB's own
 #   incremental backup means an interrupted run just picks up where it left
@@ -52,6 +56,21 @@
 #   .\Backup-GYBMailboxes.ps1 -Help
 #       Show this usage block and exit.
 #
+# RESTORE TO PERSONAL GMAIL
+#   .\Backup-GYBMailboxes.ps1 -Mode Restore
+#       (or choose option 2 at the start of an interactive run)
+#       Lists backups from every folder you've backed up to, then for each one
+#       you pick asks which Gmail account to restore into and an optional label
+#       to add. Original labels (Inbox, Sent, etc.) are always kept. Accounts
+#       not yet signed in get a browser sign-in before anything uploads, so the
+#       restores themselves run unattended. Re-running resumes: GYB skips mail
+#       it already restored into that account.
+#   First restore only: a one-time walkthrough creates the Google sign-in
+#   client GYB needs for personal accounts, in a Cloud project you choose.
+#   Each Gmail account is then added as a test user and signed in once. Saved
+#   under %LOCALAPPDATA%\EdgeTools\gyb-personal. Sign-ins made this way expire
+#   after about a week; the script notices and signs the account in again.
+#
 # REMOTE USE (no saved copy needed)
 #   irm gyb.vcc.net | iex
 #       Fully interactive run, same as the first example above.
@@ -63,6 +82,20 @@
 #   keeps (GYB, key, logs, scratch files) lives under %LOCALAPPDATA%\EdgeTools.
 #
 # CHANGELOG (newest first)
+#   3.0  Restore mode: restore backups into personal Gmail accounts, chosen at
+#        the start or with -Mode Restore. Lists backups from every folder
+#        backups were saved to (now remembered), shows where each was already
+#        restored, pairs each chosen backup with a Gmail account and optional
+#        extra label, signs new or expired accounts in up front, checks free
+#        storage, confirms, then restores one after another with the same
+#        progress line, log and summary as backups. Failed backups now also
+#        set a non-zero exit code.
+#   2.9  New-service-account wizard now also enables the Admin SDK API
+#        (without it a new project's mailbox picker fails with a 403), says
+#        "create or select" for the project, and explains the "key creation
+#        is disabled" organization policy if Google blocks the key. Directory
+#        errors now show Google's actual reason on Windows PowerShell 5.1
+#        instead of a bare "(403) Forbidden".
 #   2.8  Multiple Workspace domains: each gets its own folder under
 #        EdgeTools\gyb-domains (key + saved directory admin), chosen from a
 #        numbered list at start or with -Domain, and passed to GYB with
@@ -163,6 +196,9 @@
 # ============================================================================
 
 param(
+    # No [ValidateSet] here on purpose: under "irm | iex" PowerShell checks it against the
+    # empty default and refuses to run. Resolve-RunMode validates -Mode instead.
+    [string]$Mode,
     [string[]]$Mailboxes,
     [string]$MailboxListPath,
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'EdgeTools'),
@@ -179,7 +215,7 @@ param(
     [switch]$Help
 )
 
-$ScriptVersion = '2.8'
+$ScriptVersion = '3.0'
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 # How we were launched decides how we finish. A saved .ps1 can safely "exit" with a code
@@ -188,6 +224,7 @@ $ScriptVersion = '2.8'
 $RunningAsFile       = ($MyInvocation.MyCommand.CommandType -eq 'ExternalScript')
 $ScriptFolder        = if ($RunningAsFile) { $PSScriptRoot } else { $null }
 $BackupRootWasPassed = $PSBoundParameters.ContainsKey('BackupRoot')
+$BoundParamNames     = @($PSBoundParameters.Keys)
 $script:GybExitCode  = 0
 
 # ---------------------------------------------------------------------------
@@ -216,7 +253,7 @@ function Write-Check {
 function Show-Usage {
     Write-Host @"
 Backup-GYBMailboxes.ps1 v$ScriptVersion
-GYB installer + service account wizard + mailbox backup runner
+GYB installer + Workspace mailbox backups + restores into personal Gmail
 
   .\Backup-GYBMailboxes.ps1
       Interactive: install GYB if needed, run setup wizard if needed,
@@ -228,6 +265,7 @@ GYB installer + service account wizard + mailbox backup runner
   .\Backup-GYBMailboxes.ps1 -Domain example.com -PullFromDirectory
   .\Backup-GYBMailboxes.ps1 -SkipBackup
   .\Backup-GYBMailboxes.ps1 -Reauthorize
+  .\Backup-GYBMailboxes.ps1 -Mode Restore
   .\Backup-GYBMailboxes.ps1 -Help
 
 Remote (no saved copy):
@@ -235,6 +273,8 @@ Remote (no saved copy):
   & ([scriptblock]::Create((irm gyb.vcc.net))) -PullFromDirectory -DirectoryAdmin admin@domain.com
 
 Parameters:
+  -Mode               Backup or Restore (asked at the start if left out; any
+                       backup-only parameter below implies Backup)
   -Domain             Workspace domain to use (picks or creates its folder
                        under %LOCALAPPDATA%\EdgeTools\gyb-domains without asking)
   -Mailboxes          One or more addresses to back up
@@ -247,7 +287,8 @@ Parameters:
   -InstallDir       Where GYB gets installed  (default: %LOCALAPPDATA%\EdgeTools)
   -TempDir          Scratch space for downloads/extraction (default: %LOCALAPPDATA%\EdgeTools\temp)
   -LogDir           Where session logs go (default: %LOCALAPPDATA%\EdgeTools\logs)
-  -BackupRoot       Where backups get written (default: %USERPROFILE%\GYB-Backups)
+  -BackupRoot       Where backups get written (default: %USERPROFILE%\GYB-Backups);
+                     restore mode also looks for backups there
   -TestMailbox      Address to use for the pre-flight auth check
   -Reauthorize      Redo the service account setup for the chosen domain
   -SkipBackup       Run setup only, skip the backup loop
@@ -258,6 +299,9 @@ Parameters:
 function Get-GYBExecutable {
     param([string]$InstallDir)
     if (-not (Test-Path $InstallDir)) { return $null }
+    # The normal location first, so the recursive search below rarely has to run.
+    $usual = Join-Path $InstallDir 'gyb\gyb.exe'
+    if (Test-Path $usual) { return $usual }
     $found = Get-ChildItem -Path $InstallDir -Filter 'gyb.exe' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($found) { return $found.FullName }
     return $null
@@ -397,22 +441,35 @@ function Invoke-CreateServiceAccountFlow {
     Write-Status '=== Creating a new service account ===' Info
     Write-Host ''
 
-    Write-Status 'Step 1: Create or select a Google Cloud project' Info
+    Write-Host '  Use the Google account that owns (or will own) the Cloud project for steps 1-4.'
+    Write-Host ''
+
+    Write-Status 'Step 1: Create a Google Cloud project, or select one you already use for GYB' Info
     Write-Host '  Opening: https://console.cloud.google.com/projectcreate'
     Start-Process 'https://console.cloud.google.com/projectcreate'
-    Read-Host '  Press Enter once the project exists and is selected' | Out-Null
+    Read-Host '  Press Enter once the project exists and is selected at the top of the console' | Out-Null
 
+    # Both APIs are switched on per project - a new project needs both, or backups (Gmail)
+    # and the mailbox picker (Admin SDK) fail with 403s.
     Write-Status 'Step 2: Enable the Gmail API for that project' Info
     Write-Host '  Opening: https://console.cloud.google.com/apis/library/gmail.googleapis.com'
     Start-Process 'https://console.cloud.google.com/apis/library/gmail.googleapis.com'
-    Read-Host "  Press Enter once you've clicked Enable" | Out-Null
+    Read-Host "  Press Enter once you've clicked Enable (or it already says API Enabled)" | Out-Null
 
-    Write-Status 'Step 3: Create a service account + JSON key' Info
+    Write-Status 'Step 3: Enable the Admin SDK API for that project (used by the mailbox picker)' Info
+    Write-Host '  Opening: https://console.cloud.google.com/apis/library/admin.googleapis.com'
+    Start-Process 'https://console.cloud.google.com/apis/library/admin.googleapis.com'
+    Read-Host "  Press Enter once you've clicked Enable (or it already says API Enabled)" | Out-Null
+
+    Write-Status 'Step 4: Create a service account + JSON key' Info
     Write-Host '  Opening: https://console.cloud.google.com/iam-admin/serviceaccounts'
     Write-Host "  - Create Service Account, name it e.g. 'GYB Backup'"
     Write-Host '  - Skip granting it a role, click Done'
     Write-Host '  - Open it -> Keys -> Add Key -> Create new key -> JSON'
     Write-Host '  - Your browser will download a .json file'
+    Write-Host '  If it says "Service account key creation is disabled", your organization blocks keys by'
+    Write-Host '  default: grant yourself Organization Policy Administrator on the organization, then'
+    Write-Host '  turn off iam.disableServiceAccountKeyCreation for this project under Organization Policies.'
     Start-Process 'https://console.cloud.google.com/iam-admin/serviceaccounts'
 
     $downloadedPath = (Read-Host '  Paste the full path to the downloaded JSON key file').Trim('"')
@@ -605,6 +662,31 @@ function Test-GYBAuth {
     return $LASTEXITCODE
 }
 
+function ConvertFrom-SelectionText {
+    # Turns "2,5,8-10" into the sorted, de-duplicated numbers 2,5,8,9,10 (1-based), warning
+    # about and dropping anything unparseable or outside 1..$Max.
+    param([string]$Text, [int]$Max)
+    $indices = New-Object System.Collections.Generic.List[int]
+    foreach ($part in $Text -split ',') {
+        $part = $part.Trim()
+        if (-not $part) { continue }
+        if ($part -match '^(\d+)\s*-\s*(\d+)$') {
+            $lo = [int]$matches[1]; $hi = [int]$matches[2]
+            if ($lo -gt $hi) { $lo, $hi = $hi, $lo }
+            for ($n = $lo; $n -le $hi; $n++) { $indices.Add($n) }
+        } elseif ($part -match '^\d+$') {
+            $indices.Add([int]$part)
+        } else {
+            Write-Status "Ignoring unrecognized selection: '$part'" Warn
+        }
+    }
+    $valid = @()
+    foreach ($n in ($indices | Sort-Object -Unique)) {
+        if ($n -ge 1 -and $n -le $Max) { $valid += $n } else { Write-Status "Skipping out-of-range selection: $n" Warn }
+    }
+    return $valid
+}
+
 function Select-Mailboxes {
     # Shows a numbered list and lets the person narrow it down with something like
     # "2,5,8-9" instead of retyping addresses. Blank input = use everything.
@@ -622,28 +704,9 @@ function Select-Mailboxes {
 
     if ([string]::IsNullOrWhiteSpace($selection)) { return $Candidates }
 
-    $indices = New-Object System.Collections.Generic.List[int]
-    foreach ($part in $selection -split ',') {
-        $part = $part.Trim()
-        if (-not $part) { continue }
-        if ($part -match '^(\d+)\s*-\s*(\d+)$') {
-            $lo = [int]$matches[1]; $hi = [int]$matches[2]
-            if ($lo -gt $hi) { $lo, $hi = $hi, $lo }
-            for ($n = $lo; $n -le $hi; $n++) { $indices.Add($n) }
-        } elseif ($part -match '^\d+$') {
-            $indices.Add([int]$part)
-        } else {
-            Write-Status "Ignoring unrecognized selection: '$part'" Warn
-        }
-    }
-
     $chosen = New-Object System.Collections.Generic.List[string]
-    foreach ($n in ($indices | Sort-Object -Unique)) {
-        if ($n -ge 1 -and $n -le $Candidates.Count) {
-            $chosen.Add($Candidates[$n - 1])
-        } else {
-            Write-Status "Skipping out-of-range selection: $n" Warn
-        }
+    foreach ($n in (ConvertFrom-SelectionText -Text $selection -Max $Candidates.Count)) {
+        $chosen.Add($Candidates[$n - 1])
     }
 
     if ($chosen.Count -eq 0) {
@@ -747,19 +810,40 @@ function Get-RSAFromServiceAccountKey {
     return $rsa
 }
 
-function Get-HttpErrorDetail {
-    # Windows PowerShell's Invoke-RestMethod only surfaces "(403) Forbidden" by default -
-    # the actually useful bit is Google's JSON error body inside the response stream.
+function Get-HttpErrorBody {
+    # The raw response body from a failed Invoke-RestMethod/Invoke-WebRequest, or $null.
+    # Windows PowerShell 5.1 has already read it into ErrorDetails.Message by the time we see
+    # the error (the response stream is empty by then); otherwise try the stream.
     param($ErrorRecord)
+    if ($ErrorRecord.ErrorDetails -and $ErrorRecord.ErrorDetails.Message) { return $ErrorRecord.ErrorDetails.Message }
     try {
         $resp = $ErrorRecord.Exception.Response
         if ($resp) {
-            $stream = $resp.GetResponseStream()
-            $reader = New-Object System.IO.StreamReader($stream)
-            $bodyText = $reader.ReadToEnd()
-            if ($bodyText) { return $bodyText.Trim() }
+            $reader = New-Object System.IO.StreamReader($resp.GetResponseStream())
+            $text = $reader.ReadToEnd()
+            if ($text) { return $text }
         }
     } catch {}
+    return $null
+}
+
+function Get-HttpErrorDetail {
+    # Invoke-RestMethod only says "(403) Forbidden" - Google's actual reason is in the response
+    # body. Windows PowerShell 5.1 has already read that body into ErrorDetails.Message by the
+    # time we see the error (the response stream is empty by then), so check there first.
+    param($ErrorRecord)
+
+    $bodyText = Get-HttpErrorBody -ErrorRecord $ErrorRecord
+    if ($bodyText) {
+        # Google returns either {"error":{"message":...}} (APIs) or
+        # {"error":"...","error_description":"..."} (the token endpoint).
+        try {
+            $json = $bodyText | ConvertFrom-Json -ErrorAction Stop
+            if ($json.error.message) { return "$($ErrorRecord.Exception.Message) $($json.error.message)" }
+            if ($json.error_description) { return "$($ErrorRecord.Exception.Message) $($json.error): $($json.error_description)" }
+        } catch {}
+        return "$($ErrorRecord.Exception.Message) $($bodyText.Trim())"
+    }
     return $ErrorRecord.Exception.Message
 }
 
@@ -902,14 +986,15 @@ function Get-MailboxList {
 
 function Write-GYBOutputLine {
     # Collapses GYB's repeating per-batch progress lines ("Got N Message IDs",
-    # "backed up N of M messages") into one overwritten status line, while
-    # milestone/stage lines ("Using backup folder...", "GYB needs to...") still
-    # print normally. $InProgress tracks whether the cursor is mid-overwrite.
+    # "backed up N of M messages", "restoring N messages (x/y)") into one overwritten
+    # status line, while milestone/stage lines ("Using backup folder...", "GYB needs
+    # to...") still print normally. $InProgress tracks whether the cursor is mid-overwrite.
     param([string]$Line, [ref]$InProgress)
 
     if ([string]::IsNullOrWhiteSpace($Line)) { return }
+    $Line = $Line.Trim()
 
-    if ($Line -match '^(Got \d+ Message IDs|back(ed|ing) up \d+ of \d+ messages)$') {
+    if ($Line -match '^(Got \d+ Message IDs|back(ed|ing) up \d+ of \d+ messages|restor(ing|ed) .*\(\d+/\d+\))$') {
         Write-Host ("`r" + $Line.PadRight(80)) -NoNewline
         $InProgress.Value = $true
     } else {
@@ -921,10 +1006,68 @@ function Write-GYBOutputLine {
     }
 }
 
+function Invoke-GYBStreamed {
+    # Runs GYB with every output line appended to $LogFile and shown through the progress
+    # collapser. Returns GYB's exit code. Used by both backups and restores. Only for runs
+    # that can't stop to ask anything - sign-ins, which do, run GYB directly instead.
+    param([string]$GybExe, [string[]]$Arguments, [string]$LogFile)
+
+    $inProgress = $false
+    & $GybExe @Arguments 2>&1 |
+        Tee-Object -FilePath $LogFile -Append |
+        ForEach-Object {
+            $item = $_
+            if ($item -is [System.Management.Automation.ErrorRecord]) {
+                # Native stderr comes through as ErrorRecord objects. GYB sometimes writes a
+                # blank stderr line, which shows up with no real message - that's just noise
+                # from the redirect, not an actual error, so skip it on screen.
+                if ([string]::IsNullOrWhiteSpace($item.Exception.Message)) { return }
+                Write-GYBOutputLine -Line $item.Exception.Message -InProgress ([ref]$inProgress)
+            } else {
+                Write-GYBOutputLine -Line $item.ToString() -InProgress ([ref]$inProgress)
+            }
+        }
+    $code = $LASTEXITCODE
+    if ($inProgress) { Write-Host '' }
+    return $code
+}
+
+function Write-RunSummary {
+    # Prints the end-of-run table. Row by row rather than via Format-Table, which can come out
+    # blank when the console width can't be detected (seen when output is redirected or run
+    # remotely). $Results rows need Item, Status and Elapsed.
+    param([object[]]$Results, [string]$ItemHeader)
+    Write-Host ''
+    Write-Status '=== Summary ===' Info
+    $width = [Math]::Max($ItemHeader.Length, ($Results | ForEach-Object { $_.Item.Length } | Measure-Object -Maximum).Maximum)
+    Write-Host ("  {0,-$width}  {1,-6}  {2}" -f $ItemHeader, 'Status', 'Elapsed')
+    foreach ($r in $Results) {
+        $color = if ($r.Status -eq 'OK') { 'Green' } else { 'Red' }
+        Write-Host ("  {0,-$width}  {1,-6}  {2}" -f $r.Item, $r.Status, $r.Elapsed) -ForegroundColor $color
+    }
+    Write-Host ''
+}
+
+function Get-BackupRootsFile { Join-Path $InstallDir 'gyb-backup-roots.txt' }
+
+function Add-BackupRoot {
+    # Remembers a folder that holds GYB backups, so restore mode can list what's there later.
+    param([string]$Root)
+    try { $full = [System.IO.Path]::GetFullPath($Root).TrimEnd('\', '/') } catch { return }
+    $file = Get-BackupRootsFile
+    $known = @()
+    if (Test-Path $file) { $known = @(Get-Content $file | Where-Object { $_.Trim() }) }
+    if ($known -notcontains $full) {
+        New-Item -ItemType Directory -Path (Split-Path $file -Parent) -Force | Out-Null
+        Add-Content -Path $file -Value $full
+    }
+}
+
 function Invoke-GYBBackups {
     param([string]$GybExe, [string[]]$MailboxList, [string]$BackupRoot, [string]$ConfigFolder)
 
     New-Item -ItemType Directory -Path $BackupRoot -Force | Out-Null
+    Add-BackupRoot -Root $BackupRoot
     $logDir = Join-Path $BackupRoot '_logs'
     New-Item -ItemType Directory -Path $logDir -Force | Out-Null
     $logFile = Join-Path $logDir "backup-$(Get-Date -Format 'yyyyMMdd-HHmmss').log"
@@ -938,23 +1081,9 @@ function Invoke-GYBBackups {
 
         $folder = Join-Path $BackupRoot "GYB-GMail-Backup-$mailbox"
         $start = Get-Date
-        $inProgress = $false
-        & $GybExe --email $mailbox --service-account --config-folder $ConfigFolder --action backup --local-folder $folder 2>&1 |
-            Tee-Object -FilePath $logFile -Append |
-            ForEach-Object {
-                $item = $_
-                if ($item -is [System.Management.Automation.ErrorRecord]) {
-                    # Native stderr comes through as ErrorRecord objects. GYB sometimes writes a
-                    # blank stderr line, which shows up with no real message - that's just noise
-                    # from the redirect, not an actual error, so skip it on screen.
-                    if ([string]::IsNullOrWhiteSpace($item.Exception.Message)) { return }
-                    Write-GYBOutputLine -Line $item.Exception.Message -InProgress ([ref]$inProgress)
-                } else {
-                    Write-GYBOutputLine -Line $item.ToString() -InProgress ([ref]$inProgress)
-                }
-            }
-        if ($inProgress) { Write-Host '' }
-        $exitCode = $LASTEXITCODE
+        $exitCode = Invoke-GYBStreamed -GybExe $GybExe -LogFile $logFile -Arguments @(
+            '--email', $mailbox, '--service-account', '--config-folder', $ConfigFolder,
+            '--action', 'backup', '--local-folder', $folder)
         $elapsed = (Get-Date) - $start
 
         if ($exitCode -eq 0) {
@@ -963,29 +1092,19 @@ function Invoke-GYBBackups {
         } else {
             Write-Status "$mailbox failed (exit $exitCode) - see $logFile" Error
             $status = 'FAILED'
+            $script:GybExitCode = 1
         }
 
         $results += [PSCustomObject]@{
-            Mailbox = $mailbox
+            Item    = $mailbox
             Status  = $status
             Elapsed = $elapsed.ToString('hh\:mm\:ss')
-            Folder  = $folder
         }
     }
 
-    Write-Host ''
-    Write-Status '=== Summary ===' Info
-    # Printed row by row rather than via Format-Table, which can come out blank when the
-    # console width can't be detected (seen when output is redirected or run remotely).
-    $width = [Math]::Max(7, ($results | ForEach-Object { $_.Mailbox.Length } | Measure-Object -Maximum).Maximum)
-    Write-Host ("  {0,-$width}  {1,-6}  {2}" -f 'Mailbox', 'Status', 'Elapsed')
-    foreach ($r in $results) {
-        $color = if ($r.Status -eq 'OK') { 'Green' } else { 'Red' }
-        Write-Host ("  {0,-$width}  {1,-6}  {2}" -f $r.Mailbox, $r.Status, $r.Elapsed) -ForegroundColor $color
-    }
-    Write-Host ''
+    Write-RunSummary -Results $results -ItemHeader 'Mailbox'
 
-    $failCount = ($results | Where-Object { $_.Status -eq 'FAILED' }).Count
+    $failCount = @($results | Where-Object { $_.Status -eq 'FAILED' }).Count
     if ($failCount -gt 0) {
         Write-Status "$failCount of $($results.Count) mailboxes failed - just re-run the script, GYB backups are incremental so it'll pick up where it left off" Warn
     } else {
@@ -995,9 +1114,705 @@ function Invoke-GYBBackups {
 }
 
 
+
+# ---------------------------------------------------------------------------
+# Personal Gmail accounts (restore targets)
+# ---------------------------------------------------------------------------
+# Personal @gmail.com accounts can't use a service account. GYB signs in to each one in a
+# browser instead, using an OAuth "Desktop app" client from a Cloud project you own. The
+# client lives in gyb-personal\client_secrets.json and each account's sign-in in
+# gyb-personal\<address>.cfg; GYB reads both from that folder via --config-folder.
+
+function Get-PersonalDir { Join-Path $InstallDir 'gyb-personal' }
+
+function Write-Utf8NoBom {
+    # GYB is Python and reads these files without expecting a byte-order mark, which
+    # Windows PowerShell's Set-Content -Encoding UTF8 would add.
+    param([string]$Path, [string]$Text)
+    [System.IO.File]::WriteAllText($Path, $Text, (New-Object System.Text.UTF8Encoding($false)))
+}
+
+function Get-PersonalAccounts {
+    # Gmail addresses that have a saved GYB sign-in.
+    param([string]$PersonalDir)
+    if (-not (Test-Path $PersonalDir)) { return @() }
+    return @(Get-ChildItem -Path $PersonalDir -Filter '*.cfg' -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -like '*@*.cfg' } | ForEach-Object { $_.BaseName } | Sort-Object)
+}
+
+function Get-PersonalClient {
+    # The OAuth client GYB uses for personal sign-ins, or $null if it isn't set up yet.
+    param([string]$PersonalDir)
+    $file = Join-Path $PersonalDir 'client_secrets.json'
+    if (-not (Test-Path $file)) { return $null }
+    try {
+        $json = Get-Content $file -Raw | ConvertFrom-Json
+        if ($json.installed.client_id -and $json.installed.client_secret) {
+            return [PSCustomObject]@{
+                ClientId     = $json.installed.client_id
+                ClientSecret = $json.installed.client_secret
+                ProjectId    = $json.installed.project_id
+            }
+        }
+    } catch {}
+    return $null
+}
+
+function Test-OAuthClient {
+    # Same trick GYB uses: send a deliberately invalid sign-in code. "invalid_grant" means
+    # Google recognised the client ID and secret; "invalid_client" means one of them is wrong.
+    # Returns $true, $false, or $null when Google couldn't be reached to tell.
+    param([string]$ClientId, [string]$ClientSecret)
+    $body = @{
+        client_id     = $ClientId
+        client_secret = $ClientSecret
+        code          = 'ThisIsAnInvalidCodeOnlyBeingUsedToTestIfClientAndSecretAreValid'
+        redirect_uri  = 'urn:ietf:wg:oauth:2.0:oob'
+        grant_type    = 'authorization_code'
+    }
+    try {
+        Invoke-RestMethod -Uri 'https://oauth2.googleapis.com/token' -Method Post -Body $body -ErrorAction Stop | Out-Null
+        return $true
+    } catch {
+        $text = Get-HttpErrorBody -ErrorRecord $_
+        if (-not $text) { return $null }
+        try { $err = ($text | ConvertFrom-Json).error } catch { return $null }
+        if ($err -eq 'invalid_grant') { return $true }
+        if ($err -in @('invalid_client', 'unauthorized_client')) { return $false }
+        return $null
+    }
+}
+
+function Get-KnownProjectIds {
+    # Cloud projects already used for Workspace service accounts - good candidates to hold the
+    # personal sign-in client too, since their Gmail API is already on.
+    $ids = @()
+    foreach ($p in (Get-DomainProfiles -DomainsRoot (Join-Path $InstallDir 'gyb-domains'))) {
+        $key = Test-ServiceAccountKeyFile -Path $p.KeyFile
+        if ($key -and $key.project_id) { $ids += $key.project_id }
+    }
+    return @($ids | Sort-Object -Unique)
+}
+
+function Invoke-PersonalClientSetup {
+    # One-time browser walkthrough that creates the OAuth "Desktop app" client personal Gmail
+    # sign-ins go through, then writes client_secrets.json in the format GYB expects.
+    param([string]$PersonalDir)
+
+    Write-Host ''
+    Write-Status '=== One-time setup: let GYB sign in to personal Gmail accounts ===' Info
+    Write-Host '  Use the Google account that owns your Cloud project for these steps (not the Gmail'
+    Write-Host '  accounts you are restoring into).'
+    Write-Host ''
+
+    # Which Cloud project holds the client
+    $known = @(Get-KnownProjectIds)
+    $projectId = $null
+    if ($known.Count -gt 0) {
+        Write-Status 'Cloud projects already used for Workspace backups:' Info
+        for ($i = 0; $i -lt $known.Count; $i++) { Write-Host ('  {0,3}) {1}' -f ($i + 1), $known[$i]) }
+        Write-Host '    O) Another project (type its ID)'
+        $pick = (Read-Host 'Which project should hold the Gmail sign-in client? [1]').Trim()
+        if (-not $pick) { $pick = '1' }
+        if ($pick -match '^\d+$' -and [int]$pick -ge 1 -and [int]$pick -le $known.Count) { $projectId = $known[[int]$pick - 1] }
+    }
+    while (-not $projectId) {
+        $typed = (Read-Host '  Cloud project ID (e.g. gyb-sa-516623)').Trim().ToLowerInvariant()
+        if ($typed -match '^[a-z][a-z0-9-]{4,28}[a-z0-9]$') { $projectId = $typed }
+        else { Write-Status "That doesn't look like a project ID - it's the lowercase ID shown in the console's project picker" Warn }
+    }
+    Write-Check 'Project' $projectId
+
+    Write-Status 'Step 1: Enable the Gmail API (skip if it already says API Enabled)' Info
+    $url = "https://console.cloud.google.com/apis/library/gmail.googleapis.com?project=$projectId"
+    Write-Host "  Opening: $url"; Start-Process $url
+    Read-Host '  Press Enter when done' | Out-Null
+
+    Write-Status 'Step 2: Enable the Google Drive API (used only to check free storage before restoring)' Info
+    $url = "https://console.cloud.google.com/apis/library/drive.googleapis.com?project=$projectId"
+    Write-Host "  Opening: $url"; Start-Process $url
+    Read-Host '  Press Enter when done' | Out-Null
+
+    Write-Status 'Step 3: Set up the sign-in screen (Google Auth Platform)' Info
+    $url = "https://console.cloud.google.com/auth/overview?project=$projectId"
+    Write-Host "  Opening: $url"
+    Write-Host '  - If it shows "Get started": App name GYB, your email as support email, Audience'
+    Write-Host '    EXTERNAL, your email as contact, agree, Create.'
+    Write-Host '  - If it is already set up, open Audience and make sure User type is External'
+    Write-Host '    (personal Gmail accounts can''t sign in to an Internal app). Leave it in Testing.'
+    Start-Process $url
+    Read-Host '  Press Enter when done' | Out-Null
+
+    Write-Status 'Step 4: Create the sign-in client' Info
+    $url = "https://console.cloud.google.com/auth/clients/create?project=$projectId"
+    Write-Host "  Opening: $url"
+    Write-Host '  - Application type: Desktop app. Name: GYB. Click Create.'
+    Write-Host '  - Download the JSON into the folder you ran this from, or keep the window open to'
+    Write-Host '    copy the Client ID and Client secret.'
+    Start-Process $url
+    Read-Host '  Press Enter when done' | Out-Null
+
+    # Prefer a downloaded client_secret_*.json in the current or script folder.
+    $clientId = $null; $clientSecret = $null
+    $searchDirs = @($ScriptFolder, (Get-Location).Path) | Where-Object { $_ } | Select-Object -Unique
+    foreach ($dir in $searchDirs) {
+        foreach ($f in (Get-ChildItem -Path $dir -Filter 'client_secret*.json' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending)) {
+            try { $j = Get-Content $f.FullName -Raw | ConvertFrom-Json } catch { continue }
+            if (-not $j.installed.client_id) { continue }
+            $use = Read-Host "  Found $($f.Name) - use it? (y/n)"
+            if ($use -eq 'y') { $clientId = $j.installed.client_id; $clientSecret = $j.installed.client_secret; break }
+        }
+        if ($clientId) { break }
+    }
+
+    while ($true) {
+        if (-not $clientId) {
+            $clientId = (Read-Host '  Client ID').Trim()
+            $clientSecret = (Read-Host '  Client secret').Trim()
+        }
+        $valid = Test-OAuthClient -ClientId $clientId -ClientSecret $clientSecret
+        if ($valid -eq $true) { Write-Check 'Sign-in client' 'Google accepted the client ID and secret'; break }
+        if ($null -eq $valid) { Write-Check 'Sign-in client' "couldn't confirm it with Google - continuing anyway" 'Warn'; break }
+        Write-Status 'Google rejected that client ID or secret - check for extra spaces and try again' Error
+        $clientId = $null; $clientSecret = $null
+    }
+
+    New-Item -ItemType Directory -Path $PersonalDir -Force | Out-Null
+    $data = [ordered]@{
+        installed = [ordered]@{
+            auth_provider_x509_cert_url = 'https://www.googleapis.com/oauth2/v1/certs'
+            auth_uri                    = 'https://accounts.google.com/o/oauth2/auth'
+            client_id                   = $clientId
+            client_secret               = $clientSecret
+            project_id                  = $projectId
+            redirect_uris               = @('urn:ietf:wg:oauth:2.0:oob', 'http://localhost')
+            token_uri                   = 'https://accounts.google.com/o/oauth2/token'
+        }
+    }
+    Write-Utf8NoBom -Path (Join-Path $PersonalDir 'client_secrets.json') -Text ($data | ConvertTo-Json -Depth 4)
+    Write-Check 'Sign-in client' "saved for project $projectId"
+}
+
+function Test-PersonalSignIn {
+    # Checks a saved Gmail sign-in by asking Google for a fresh access token. Returns
+    # @{ State = 'Valid' | 'Expired' | 'Missing' | 'Unknown'; Token = <access token or $null> }.
+    # Expired is common: sign-ins through a project in Testing mode lapse after about a week.
+    param([string]$PersonalDir, [string]$Email)
+    $cfg = Join-Path $PersonalDir "$Email.cfg"
+    if (-not (Test-Path $cfg)) { return @{ State = 'Missing'; Token = $null } }
+    try { $data = Get-Content $cfg -Raw | ConvertFrom-Json } catch { return @{ State = 'Expired'; Token = $null } }
+    if (-not $data.refresh_token) { return @{ State = 'Expired'; Token = $null } }
+
+    $clientId = "$($data.client_id)"
+    if ($clientId -and $clientId -notmatch '\.apps\.googleusercontent\.com$') { $clientId += '.apps.googleusercontent.com' }
+    $body = @{
+        client_id     = $clientId
+        client_secret = $data.client_secret
+        refresh_token = $data.refresh_token
+        grant_type    = 'refresh_token'
+    }
+    try {
+        $resp = Invoke-RestMethod -Uri 'https://oauth2.googleapis.com/token' -Method Post -Body $body -ErrorAction Stop
+        return @{ State = 'Valid'; Token = $resp.access_token }
+    } catch {
+        $text = Get-HttpErrorBody -ErrorRecord $_
+        if ($text) {
+            try { $err = ($text | ConvertFrom-Json).error } catch { $err = $null }
+            if ($err -in @('invalid_grant', 'invalid_client', 'unauthorized_client')) { return @{ State = 'Expired'; Token = $null } }
+        }
+        return @{ State = 'Unknown'; Token = $null }
+    }
+}
+
+function Get-GmailStorage {
+    # Free storage for a Gmail account via the Drive API (Gmail, Drive and Photos share it).
+    # Returns @{ Limit; Usage } in bytes (Limit $null = no limit reported), or $null if the
+    # check isn't possible (Drive API off, quota permission not granted, offline).
+    param([string]$AccessToken)
+    if (-not $AccessToken) { return $null }
+    try {
+        $about = Invoke-RestMethod -Uri 'https://www.googleapis.com/drive/v3/about?fields=storageQuota' `
+            -Headers @{ Authorization = "Bearer $AccessToken" } -ErrorAction Stop
+        $limit = if ($about.storageQuota.limit) { [int64]$about.storageQuota.limit } else { $null }
+        return @{ Limit = $limit; Usage = [int64]$about.storageQuota.usage }
+    } catch { return $null }
+}
+
+function Invoke-PersonalSignIn {
+    # Adds the account as a test user, then hands the console to GYB for its permissions
+    # menu and browser sign-in. GYB writes <address>.cfg when it succeeds.
+    # -AlreadyTestUser skips the test-user step when an expired sign-in is being renewed.
+    param([string]$GybExe, [string]$PersonalDir, [string]$Email, [switch]$AlreadyTestUser)
+
+    $client = Get-PersonalClient -PersonalDir $PersonalDir
+    Write-Host ''
+    Write-Status "Signing in $Email" Info
+
+    if (-not $AlreadyTestUser) {
+        $url = "https://console.cloud.google.com/auth/audience?project=$($client.ProjectId)"
+        Write-Host '  First add it as a test user (the sign-in client is in Testing mode):'
+        Write-Host "  Opening: $url"
+        Write-Host "  - Under Test users click + Add users, enter $Email, Save."
+        Start-Process $url
+        Read-Host '  Press Enter when done' | Out-Null
+    }
+
+    Write-Host ''
+    Write-Host '  Next GYB shows a menu of permissions. Type each number and press Enter:'
+    Write-Host '    2   Gmail Restore Only'
+    Write-Host '    5   turns OFF Groups Restore (personal accounts don''t have it)'
+    Write-Host '    7   Continue   (leave 6, Storage Quota, on - it powers the free-space check)'
+    Write-Host "  Then a browser opens. Sign in as $Email, click Continue on 'Google hasn't"
+    Write-Host "  verified this app', tick every permission box, and Continue."
+    Write-Host '  GYB may clear the screen while it does this.'
+    Read-Host '  Press Enter to start' | Out-Null
+
+    # Run GYB directly, not through the progress filter, so its menu and prompts reach you.
+    # The quota action only reads storage figures, so it's a safe thing to sign in with.
+    & $GybExe --email $Email --config-folder $PersonalDir --action quota
+    Write-Host ''
+
+    $check = Test-PersonalSignIn -PersonalDir $PersonalDir -Email $Email
+    if ($check.State -eq 'Valid' -or ($check.State -eq 'Unknown' -and (Test-Path (Join-Path $PersonalDir "$Email.cfg")))) {
+        Write-Check 'Gmail sign-in' "$Email signed in"
+        return $true
+    }
+    Write-Check 'Gmail sign-in' "$Email didn't finish signing in" 'Error'
+    return $false
+}
+
+function Format-Bytes {
+    param([double]$Bytes)
+    if ($Bytes -ge 1GB) { return '{0:N1} GB' -f ($Bytes / 1GB) }
+    if ($Bytes -ge 1MB) { return '{0:N0} MB' -f ($Bytes / 1MB) }
+    return '{0:N0} KB' -f ($Bytes / 1KB)
+}
+
+# ---------------------------------------------------------------------------
+# Restore mode
+# ---------------------------------------------------------------------------
+
+function Find-GYBBackups {
+    # Backups in the given folders: any GYB-GMail-Backup-* subfolder holding a msg-db.sqlite,
+    # or a folder that is itself a backup. RestoredTo lists Gmail accounts GYB has restored it
+    # into before (GYB keeps a <address>-restored.sqlite resume file per target account).
+    param([string[]]$Roots)
+    $found = @()
+    $seen = @{}
+    foreach ($root in $Roots) {
+        if (-not $root -or -not (Test-Path $root)) { continue }
+        $folders = @()
+        if (Test-Path (Join-Path $root 'msg-db.sqlite')) { $folders += Get-Item $root }
+        $folders += @(Get-ChildItem -Path $root -Directory -Filter 'GYB-GMail-Backup-*' -ErrorAction SilentlyContinue)
+        foreach ($f in $folders) {
+            $db = Join-Path $f.FullName 'msg-db.sqlite'
+            if (-not (Test-Path $db)) { continue }
+            if ($seen.ContainsKey($f.FullName)) { continue }
+            $seen[$f.FullName] = $true
+            $restoredTo = @(Get-ChildItem -Path $f.FullName -Filter '*-restored.sqlite' -File -ErrorAction SilentlyContinue |
+                ForEach-Object { $_.Name -replace '-restored\.sqlite$', '' })
+            $found += [PSCustomObject]@{
+                Mailbox    = ($f.Name -replace '^GYB-GMail-Backup-', '')
+                Folder     = $f.FullName
+                Root       = (Split-Path $f.FullName -Parent)
+                LastBackup = (Get-Item $db).LastWriteTime
+                RestoredTo = $restoredTo
+            }
+        }
+    }
+    return @($found | Sort-Object Mailbox, Folder)
+}
+
+function Measure-GYBBackup {
+    # Message count and total size of a backup's .eml files.
+    param([string]$Folder)
+    $count = 0; $bytes = [int64]0
+    try {
+        $dir = New-Object System.IO.DirectoryInfo($Folder)
+        foreach ($file in $dir.EnumerateFiles('*.eml', [System.IO.SearchOption]::AllDirectories)) {
+            $count++; $bytes += $file.Length
+        }
+    } catch {}
+    return @{ Count = $count; Bytes = $bytes }
+}
+
+function Get-RestoreSearchRoots {
+    # Every folder backups have been saved to (remembered by backup runs), plus -BackupRoot.
+    $roots = @()
+    $file = Get-BackupRootsFile
+    if (Test-Path $file) { $roots += @(Get-Content $file | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
+    # The default -BackupRoot only counts if it exists (or was passed), so a folder that was
+    # never used doesn't show up as "can't reach".
+    if ($BackupRootWasPassed -or (Test-Path $BackupRoot)) { $roots += $BackupRoot }
+    return @($roots | Select-Object -Unique)
+}
+
+function Select-BackupsToRestore {
+    # Numbered list of backups found in the known folders; "O" adds another folder to look in.
+    $roots = @(Get-RestoreSearchRoots)
+    $warned = @{}
+    while ($true) {
+        foreach ($r in $roots) {
+            if (-not (Test-Path $r) -and -not $warned.ContainsKey($r)) {
+                Write-Status "Can't reach $r right now (disconnected drive?) - skipping it" Warn
+                $warned[$r] = $true
+            }
+        }
+        $backups = @(Find-GYBBackups -Roots $roots)
+
+        if ($backups.Count -eq 0) {
+            Write-Host ''
+            Write-Status 'No GYB backups found in the folders used so far.' Warn
+            $path = (Read-Host 'Folder that holds your GYB backups (Enter to cancel)').Trim().Trim('"')
+            if (-not $path) { return @() }
+            if (Test-Path $path) { $roots += $path } else { Write-Status "Can't find $path" Warn }
+            continue
+        }
+
+        Write-Host ''
+        Write-Status 'Backups found:' Info
+        $width = [Math]::Max(10, ($backups | ForEach-Object { $_.Mailbox.Length } | Measure-Object -Maximum).Maximum)
+        for ($i = 0; $i -lt $backups.Count; $i++) {
+            $b = $backups[$i]
+            Write-Host ("  {0,3}) {1,-$width}  backed up {2:yyyy-MM-dd}  {3}" -f ($i + 1), $b.Mailbox, $b.LastBackup, $b.Root)
+            if ($b.RestoredTo.Count -gt 0) {
+                Write-Host ("       {0,-$width}  already restored to: {1}" -f '', ($b.RestoredTo -join ', ')) -ForegroundColor DarkGray
+            }
+        }
+        Write-Host '    O) Look in another folder'
+
+        $sel = (Read-Host 'Which backups to restore? (e.g. 1,3 or 2-4 - Enter to cancel)').Trim()
+        if (-not $sel) { return @() }
+        if ($sel -match '^[oO]') {
+            $path = (Read-Host '  Folder to look in').Trim().Trim('"')
+            if ($path -and (Test-Path $path)) {
+                $roots += $path
+                if (@(Find-GYBBackups -Roots @($path)).Count -gt 0) { Add-BackupRoot -Root $path }
+            } elseif ($path) {
+                Write-Status "Can't find $path" Warn
+            }
+            continue
+        }
+        $picked = @(ConvertFrom-SelectionText -Text $sel -Max $backups.Count)
+        if ($picked.Count -eq 0) { continue }
+        return @($picked | ForEach-Object { $backups[$_ - 1] })
+    }
+}
+
+function Invoke-RestoreFlow {
+    param([string]$GybExe)
+
+    $personalDir = Get-PersonalDir
+    New-Item -ItemType Directory -Path $personalDir -Force | Out-Null
+
+    # 1. Which backups
+    $chosen = @(Select-BackupsToRestore)
+    if ($chosen.Count -eq 0) { Write-Status 'Nothing selected - no restores run' Warn; return }
+
+    # 2. Which Gmail account (and optional label) for each backup
+    $accounts = @(Get-PersonalAccounts -PersonalDir $personalDir)
+    Write-Host ''
+    if ($accounts.Count -gt 0) {
+        Write-Status 'Gmail accounts already signed in:' Info
+        for ($i = 0; $i -lt $accounts.Count; $i++) { Write-Host ('  {0,3}) {1}' -f ($i + 1), $accounts[$i]) }
+    }
+    Write-Status 'For each backup, enter the Gmail account to restore into - a number from the list, or an address.' Info
+    Write-Host '  Original labels (Inbox, Sent, your labels) are kept. A label you enter is added on top.'
+
+    $pairs = @()
+    $previous = $null
+    foreach ($b in $chosen) {
+        Write-Host ''
+        while ($true) {
+            $prompt = if ($previous) { "  $($b.Mailbox) -> Gmail account [$previous]" } else { "  $($b.Mailbox) -> Gmail account" }
+            $in = (Read-Host $prompt).Trim()
+            if (-not $in -and $previous) { $target = $previous; break }
+            if ($in -match '^\d+$' -and [int]$in -ge 1 -and [int]$in -le $accounts.Count) { $target = $accounts[[int]$in - 1]; break }
+            if ($in -match '^[^@\s]+@[^@\s]+\.[^@\s]+$') { $target = $in.ToLowerInvariant(); break }
+            Write-Status 'Enter a number from the list or a full Gmail address' Warn
+        }
+        $label = (Read-Host '     Label for restored mail (Enter for none)').Trim()
+        $pairs += [PSCustomObject]@{ Backup = $b; Target = $target; Label = $label; Messages = 0; Bytes = [int64]0 }
+        $previous = $target
+    }
+
+    # 3. Make sure every target account is signed in before any upload starts, so all the
+    #    browser clicking happens now and the restores can run unattended afterwards.
+    Write-Host ''
+    Write-Status 'Checking Gmail sign-ins' Info
+    $tokens = @{}
+    $failedTargets = @()
+    foreach ($t in @($pairs | ForEach-Object { $_.Target } | Select-Object -Unique)) {
+        $check = Test-PersonalSignIn -PersonalDir $personalDir -Email $t
+        $needSignIn = $false
+        $renewing = $false
+        switch ($check.State) {
+            'Valid'   { Write-Check 'Gmail sign-in' "$t signed in"; $tokens[$t] = $check.Token }
+            'Unknown' { Write-Check 'Gmail sign-in' "$t - couldn't confirm with Google, continuing" 'Warn' }
+            'Expired' {
+                Write-Check 'Gmail sign-in' "$t - saved sign-in has expired, signing in again" 'Warn'
+                $cfg = Join-Path $personalDir "$t.cfg"
+                Move-Item -Path $cfg -Destination "$cfg.expired" -Force
+                $needSignIn = $true
+                $renewing = $true
+            }
+            'Missing' { $needSignIn = $true }
+        }
+        if ($needSignIn) {
+            if (-not (Get-PersonalClient -PersonalDir $personalDir)) { Invoke-PersonalClientSetup -PersonalDir $personalDir }
+            if (Invoke-PersonalSignIn -GybExe $GybExe -PersonalDir $personalDir -Email $t -AlreadyTestUser:$renewing) {
+                $tokens[$t] = (Test-PersonalSignIn -PersonalDir $personalDir -Email $t).Token
+            } else {
+                $failedTargets += $t
+            }
+        }
+    }
+    if ($failedTargets.Count -gt 0) {
+        Write-Status "Skipping restores into $($failedTargets -join ', ') - sign-in didn't complete. Re-run to try again." Warn
+        $script:GybExitCode = 1
+        $pairs = @($pairs | Where-Object { $failedTargets -notcontains $_.Target })
+        if ($pairs.Count -eq 0) { return }
+    }
+
+    # 4. Plan: sizes, free space, and a final yes/no before anything is uploaded
+    Write-Host ''
+    Write-Status 'Measuring backups...' Info
+    foreach ($p in $pairs) {
+        $m = Measure-GYBBackup -Folder $p.Backup.Folder
+        $p.Messages = $m.Count; $p.Bytes = $m.Bytes
+    }
+
+    Write-Host ''
+    Write-Status 'Restore plan:' Info
+    foreach ($p in $pairs) {
+        Write-Host ("  {0}  ->  {1}" -f $p.Backup.Mailbox, $p.Target)
+        $labelText = if ($p.Label) { "label `"$($p.Label)`"" } else { 'no extra label' }
+        $resume = if ($p.Backup.RestoredTo -contains $p.Target) { ' - restored here before, so GYB resumes and skips what''s already there' } else { '' }
+        $noun = if ($p.Messages -eq 1) { 'message' } else { 'messages' }
+        Write-Host ("      {0:N0} {1}, {2}, {3}{4}" -f $p.Messages, $noun, (Format-Bytes $p.Bytes), $labelText, $resume) -ForegroundColor DarkGray
+    }
+    Write-Host ''
+    foreach ($t in @($pairs | ForEach-Object { $_.Target } | Select-Object -Unique)) {
+        $needed = ($pairs | Where-Object { $_.Target -eq $t } | Measure-Object -Property Bytes -Sum).Sum
+        $storage = Get-GmailStorage -AccessToken $tokens[$t]
+        if ($storage -and $storage.Limit) {
+            $free = $storage.Limit - $storage.Usage
+            $detail = "{0} free of {1}, needs up to {2}" -f (Format-Bytes $free), (Format-Bytes $storage.Limit), (Format-Bytes $needed)
+            if ($needed -gt $free) { Write-Check 'Storage' "$t - NOT ENOUGH SPACE: $detail" 'Warn' }
+            else { Write-Check 'Storage' "$t - $detail" }
+        } else {
+            Write-Check 'Storage' "$t - couldn't check free space, needs up to $(Format-Bytes $needed)" 'Info'
+        }
+    }
+
+    Write-Host ''
+    $go = Read-Host 'Start the restore? (y/n)'
+    if ($go -ne 'y') { Write-Status 'Cancelled - nothing was restored' Warn; return }
+
+    # 5. Run the restores one after another
+    $logFile = Join-Path $LogDir "gyb-restore-$(Get-Date -Format 'yyyyMMdd-HHmmss').log"
+    $results = @()
+    $i = 0
+    foreach ($p in $pairs) {
+        $i++
+        Write-Host ''
+        $labelNote = if ($p.Label) { " (label `"$($p.Label)`")" } else { '' }
+        Write-Status "[$i/$($pairs.Count)] Restoring $($p.Backup.Mailbox) into $($p.Target)$labelNote" Info
+
+        $gybArgs = @('--email', $p.Target, '--config-folder', $personalDir, '--action', 'restore', '--local-folder', $p.Backup.Folder)
+        if ($p.Label) { $gybArgs += @('--label-restored', $p.Label) }
+
+        $start = Get-Date
+        $exitCode = Invoke-GYBStreamed -GybExe $GybExe -Arguments $gybArgs -LogFile $logFile
+        $elapsed = (Get-Date) - $start
+
+        if ($exitCode -eq 0) {
+            Write-Status "Done in $([int]$elapsed.TotalMinutes)m $($elapsed.Seconds)s" Success
+            $status = 'OK'
+        } else {
+            Write-Status "Failed (exit $exitCode) - see $logFile" Error
+            $status = 'FAILED'
+            $script:GybExitCode = 1
+        }
+        $results += [PSCustomObject]@{
+            Item    = "$($p.Backup.Mailbox) -> $($p.Target)"
+            Status  = $status
+            Elapsed = $elapsed.ToString('hh\:mm\:ss')
+        }
+    }
+
+    Write-RunSummary -Results $results -ItemHeader 'Restore'
+    $failCount = @($results | Where-Object { $_.Status -eq 'FAILED' }).Count
+    if ($failCount -gt 0) {
+        Write-Status "$failCount of $($results.Count) restores failed - re-run and pick the same backups and accounts; GYB resumes where it stopped" Warn
+    } else {
+        Write-Status "All $($results.Count) restores finished" Success
+    }
+    Write-Status "Full log: $logFile" Info
+}
+
+
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
+
+function Initialize-GYB {
+    # Finds, installs or updates GYB and returns the path to gyb.exe. Shared by both modes.
+    $gybExe = Get-GYBExecutable -InstallDir $InstallDir
+    if ($gybExe) {
+        Set-GYBNoUpdateCheck -GybExe $gybExe
+        $installedVersion = Get-GYBVersion -GybExe $gybExe
+        $shownVersion = if ($installedVersion) { "$installedVersion" } else { 'installed (version unknown)' }
+        Write-Check 'GYB' "$shownVersion  ($(Split-Path $gybExe -Parent))"
+
+        if (-not $SkipUpdateCheck) {
+            try {
+                $latestRelease = Get-LatestGYBRelease
+                $latestVersion = $null
+                try { $latestVersion = [version]($latestRelease.tag_name.TrimStart('v')) } catch {}
+
+                if ($installedVersion -and $latestVersion -and $latestVersion -gt $installedVersion) {
+                    Write-Check 'GYB update' "$latestVersion is available" 'Warn'
+                    $doUpdate = Read-Host '  Update now? (y/n)'
+                    if ($doUpdate -eq 'y') {
+                        $gybExe = Install-GYB -InstallDir $InstallDir -Release $latestRelease -TempDir $TempDir
+                        Set-GYBNoUpdateCheck -GybExe $gybExe
+                        Write-Check 'GYB' "updated to $(Get-GYBVersion -GybExe $gybExe)"
+                    }
+                } elseif ($latestVersion) {
+                    Write-Check 'GYB update' 'already on the latest release'
+                }
+            } catch {
+                Write-Check 'GYB update' "couldn't reach GitHub - keeping the installed version" 'Warn'
+            }
+        }
+    } else {
+        $gybExe = Install-GYB -InstallDir $InstallDir -TempDir $TempDir
+        Set-GYBNoUpdateCheck -GybExe $gybExe
+    }
+    return $gybExe
+}
+
+function Resolve-RunMode {
+    # -Mode wins; any backup-only parameter means Backup (keeps existing scheduled tasks and
+    # shortcuts working unchanged); otherwise ask.
+    if ($Mode) {
+        if ($Mode -in @('Backup', 'Restore')) { return (Get-Culture).TextInfo.ToTitleCase($Mode.ToLowerInvariant()) }
+        throw "-Mode must be Backup or Restore (got '$Mode')"
+    }
+    $backupOnly = @('Mailboxes', 'MailboxListPath', 'PullFromDirectory', 'Domain', 'SkipBackup', 'Reauthorize', 'DirectoryAdmin', 'TestMailbox')
+    if (@($BoundParamNames | Where-Object { $backupOnly -contains $_ }).Count -gt 0) { return 'Backup' }
+
+    Write-Host ''
+    Write-Status 'What do you want to do?' Info
+    Write-Host '    1) Back up Workspace mailboxes'
+    Write-Host '    2) Restore backups into Gmail accounts'
+    while ($true) {
+        $choice = (Read-Host 'Choose [1]').Trim()
+        if (-not $choice -or $choice -eq '1') { return 'Backup' }
+        if ($choice -eq '2') { return 'Restore' }
+        Write-Status 'Enter 1 or 2' Warn
+    }
+}
+
+function Invoke-BackupFlow {
+    param([string]$GybExe)
+
+    # Phase 2: which Workspace domain, and its service account key
+    $gybFolder = Split-Path $GybExe -Parent
+    $domainsRoot = Join-Path $InstallDir 'gyb-domains'
+    Move-LegacyGYBKey -GybFolder $gybFolder -DomainsRoot $domainsRoot
+
+    $domainProfile = Select-DomainProfile -DomainsRoot $domainsRoot -Domain $Domain
+    $configFolder = $domainProfile.Dir
+    $keyFile = Join-Path $configFolder 'oauth2service.json'
+    Write-Check 'Domain' $domainProfile.Name
+
+    if ((Test-Path $keyFile) -and (-not $Reauthorize)) {
+        $existingKey = Test-ServiceAccountKeyFile -Path $keyFile
+        if (-not $existingKey) {
+            Write-Check 'Service acct' "oauth2service.json for $($domainProfile.Name) isn't valid - re-run with -Reauthorize" 'Error'
+            throw 'Invalid oauth2service.json'
+        }
+        Write-Check 'Service acct' $existingKey.client_email
+        $saJson = $existingKey
+    } else {
+        Write-Host ''
+        Write-Status "Setting up the service account for $($domainProfile.Name)" Info
+        New-Item -ItemType Directory -Path $configFolder -Force | Out-Null
+        # Other domains' keys can be reused; remote runs have no script folder, so the
+        # current folder is always searched too.
+        $otherDomains = @(Get-DomainProfiles -DomainsRoot $domainsRoot | Where-Object { $_.Name -ne $domainProfile.Name })
+        $keyResult = Get-ServiceAccountKey -SearchDirs @($ScriptFolder, (Get-Location).Path) -ReuseFrom $otherDomains
+        $sourceFull = (Resolve-Path $keyResult.Path).Path
+        if (-not (Test-Path $keyFile) -or $sourceFull -ne (Resolve-Path $keyFile).Path) {
+            Copy-Item -Path $keyResult.Path -Destination $keyFile -Force
+        }
+        Invoke-DelegationStep -KeyJson $keyResult.Json -DomainName $domainProfile.Name
+        $saJson = $keyResult.Json
+        Write-Check 'Service acct' "$($saJson.client_email)  (saved for $($domainProfile.Name))"
+    }
+
+    if ($SkipBackup) {
+        # No mailbox list needed for a setup-only run - test whatever address is given/typed.
+        $setupTest = $TestMailbox
+        if (-not $setupTest) {
+            $setupTest = Read-Host "`nEnter one mailbox address to test the connection with"
+        }
+        $testResult = Test-GYBAuth -GybExe $GybExe -TestEmail $setupTest -ConfigFolder $configFolder
+        if ($testResult -ne 0) {
+            Write-Status "Test failed (exit code $testResult)." Error
+            Write-Host '  Common causes: Client ID/scope mismatch, Gmail API not enabled yet, or delegation still propagating (wait 5-10 min).'
+            $script:GybExitCode = 1; return
+        }
+        Write-Status "Service account confirmed working (tested against $setupTest)" Success
+        Write-Status '-SkipBackup set - setup complete, no backups run' Info
+        return
+    }
+
+    # Phase 3: gather mailboxes (may pull from -MailboxListPath, the Workspace directory, or typing)
+    $mailboxList = @(Get-MailboxList -Mailboxes $Mailboxes -MailboxListPath $MailboxListPath `
+        -PullFromDirectory:$PullFromDirectory -DirectoryAdmin $DirectoryAdmin `
+        -ClientEmail $saJson.client_email -PrivateKeyPem $saJson.private_key -KeyFolder $configFolder -DomainName $domainProfile.Name)
+
+    if ($mailboxList.Count -eq 0) {
+        Write-Status 'No mailboxes selected - nothing to do' Warn
+        return
+    }
+
+    # Confirm where backups get saved now that we know what's being backed up (skipped if
+    # -BackupRoot was passed explicitly, so scheduled/automated runs stay non-interactive).
+    $destination = $BackupRoot
+    if (-not $BackupRootWasPassed) {
+        Write-Host ''
+        $customRoot = Read-Host "Where should backups be saved? [$destination]"
+        if (-not [string]::IsNullOrWhiteSpace($customRoot)) { $destination = $customRoot.Trim('"') }
+    }
+    Write-Status "Backups will be saved under: $destination" Info
+
+    # Phase 4: pre-flight auth check - reuses a mailbox from the list above instead of asking again
+    $effectiveTest = if ($TestMailbox) { $TestMailbox } else { $mailboxList[0] }
+    $attempt = 0
+    do {
+        $attempt++
+        $testResult = Test-GYBAuth -GybExe $GybExe -TestEmail $effectiveTest -ConfigFolder $configFolder
+        if ($testResult -ne 0 -and $attempt -eq 1) {
+            Write-Status "Test failed (exit code $testResult)." Error
+            Write-Host '  Common causes: Client ID/scope mismatch, Gmail API not enabled yet, or delegation still propagating (wait 5-10 min).'
+            $retry = Read-Host '  Retry now? (y/n)'
+            if ($retry -ne 'y') { $script:GybExitCode = 1; return }
+        }
+    } while ($testResult -ne 0 -and $attempt -eq 1)
+
+    if ($testResult -ne 0) {
+        Write-Status "Still failing after retry (exit code $testResult) - fix the setup above and re-run." Error
+        $script:GybExitCode = 1; return
+    }
+    Write-Status "Service account confirmed working (tested against $effectiveTest)" Success
+
+    # Phase 5: run backups
+    Invoke-GYBBackups -GybExe $GybExe -MailboxList $mailboxList -BackupRoot $destination -ConfigFolder $configFolder
+}
 
 function Invoke-GYBBackupMain {
     # The whole run lives in a function so its working variables stay local (nothing left
@@ -1024,134 +1839,13 @@ function Invoke-GYBBackupMain {
     if ($transcriptStarted) { Write-Check 'Session log' $sessionLog 'Info' }
 
     try {
-        # Phase 1: GYB binary
-        $gybExe = Get-GYBExecutable -InstallDir $InstallDir
-        if ($gybExe) {
-            Set-GYBNoUpdateCheck -GybExe $gybExe
-            $installedVersion = Get-GYBVersion -GybExe $gybExe
-            $shownVersion = if ($installedVersion) { "$installedVersion" } else { 'installed (version unknown)' }
-            Write-Check 'GYB' "$shownVersion  ($(Split-Path $gybExe -Parent))"
-
-            if (-not $SkipUpdateCheck) {
-                try {
-                    $latestRelease = Get-LatestGYBRelease
-                    $latestVersion = $null
-                    try { $latestVersion = [version]($latestRelease.tag_name.TrimStart('v')) } catch {}
-
-                    if ($installedVersion -and $latestVersion -and $latestVersion -gt $installedVersion) {
-                        Write-Check 'GYB update' "$latestVersion is available" 'Warn'
-                        $doUpdate = Read-Host '  Update now? (y/n)'
-                        if ($doUpdate -eq 'y') {
-                            $gybExe = Install-GYB -InstallDir $InstallDir -Release $latestRelease -TempDir $TempDir
-                            Set-GYBNoUpdateCheck -GybExe $gybExe
-                            Write-Check 'GYB' "updated to $(Get-GYBVersion -GybExe $gybExe)"
-                        }
-                    } elseif ($latestVersion) {
-                        Write-Check 'GYB update' 'already on the latest release'
-                    }
-                } catch {
-                    Write-Check 'GYB update' "couldn't reach GitHub - keeping the installed version" 'Warn'
-                }
-            }
+        $gybExe = Initialize-GYB
+        $runMode = Resolve-RunMode
+        if ($runMode -eq 'Restore') {
+            Invoke-RestoreFlow -GybExe $gybExe
         } else {
-            $gybExe = Install-GYB -InstallDir $InstallDir -TempDir $TempDir
-            Set-GYBNoUpdateCheck -GybExe $gybExe
+            Invoke-BackupFlow -GybExe $gybExe
         }
-
-        # Phase 2: which Workspace domain, and its service account key
-        $gybFolder = Split-Path $gybExe -Parent
-        $domainsRoot = Join-Path $InstallDir 'gyb-domains'
-        Move-LegacyGYBKey -GybFolder $gybFolder -DomainsRoot $domainsRoot
-
-        $domainProfile = Select-DomainProfile -DomainsRoot $domainsRoot -Domain $Domain
-        $configFolder = $domainProfile.Dir
-        $keyFile = Join-Path $configFolder 'oauth2service.json'
-        Write-Check 'Domain' $domainProfile.Name
-
-        if ((Test-Path $keyFile) -and (-not $Reauthorize)) {
-            $existingKey = Test-ServiceAccountKeyFile -Path $keyFile
-            if (-not $existingKey) {
-                Write-Check 'Service acct' "oauth2service.json for $($domainProfile.Name) isn't valid - re-run with -Reauthorize" 'Error'
-                throw 'Invalid oauth2service.json'
-            }
-            Write-Check 'Service acct' $existingKey.client_email
-            $saJson = $existingKey
-        } else {
-            Write-Host ''
-            Write-Status "Setting up the service account for $($domainProfile.Name)" Info
-            New-Item -ItemType Directory -Path $configFolder -Force | Out-Null
-            # Other domains' keys can be reused; remote runs have no script folder, so the
-            # current folder is always searched too.
-            $otherDomains = @(Get-DomainProfiles -DomainsRoot $domainsRoot | Where-Object { $_.Name -ne $domainProfile.Name })
-            $keyResult = Get-ServiceAccountKey -SearchDirs @($ScriptFolder, (Get-Location).Path) -ReuseFrom $otherDomains
-            $sourceFull = (Resolve-Path $keyResult.Path).Path
-            if (-not (Test-Path $keyFile) -or $sourceFull -ne (Resolve-Path $keyFile).Path) {
-                Copy-Item -Path $keyResult.Path -Destination $keyFile -Force
-            }
-            Invoke-DelegationStep -KeyJson $keyResult.Json -DomainName $domainProfile.Name
-            $saJson = $keyResult.Json
-            Write-Check 'Service acct' "$($saJson.client_email)  (saved for $($domainProfile.Name))"
-        }
-
-        if ($SkipBackup) {
-            # No mailbox list needed for a setup-only run - test whatever address is given/typed.
-            $setupTest = $TestMailbox
-            if (-not $setupTest) {
-                $setupTest = Read-Host "`nEnter one mailbox address to test the connection with"
-            }
-            $testResult = Test-GYBAuth -GybExe $gybExe -TestEmail $setupTest -ConfigFolder $configFolder
-            if ($testResult -ne 0) {
-                Write-Status "Test failed (exit code $testResult)." Error
-                Write-Host '  Common causes: Client ID/scope mismatch, Gmail API not enabled yet, or delegation still propagating (wait 5-10 min).'
-                $script:GybExitCode = 1; return
-            }
-            Write-Status "Service account confirmed working (tested against $setupTest)" Success
-            Write-Status '-SkipBackup set - setup complete, no backups run' Info
-            return
-        }
-
-        # Phase 3: gather mailboxes (may pull from -MailboxListPath, the Workspace directory, or typing)
-        $mailboxList = @(Get-MailboxList -Mailboxes $Mailboxes -MailboxListPath $MailboxListPath `
-            -PullFromDirectory:$PullFromDirectory -DirectoryAdmin $DirectoryAdmin `
-            -ClientEmail $saJson.client_email -PrivateKeyPem $saJson.private_key -KeyFolder $configFolder -DomainName $domainProfile.Name)
-
-        if ($mailboxList.Count -eq 0) {
-            Write-Status 'No mailboxes selected - nothing to do' Warn
-            return
-        }
-
-        # Confirm where backups get saved now that we know what's being backed up (skipped if
-        # -BackupRoot was passed explicitly, so scheduled/automated runs stay non-interactive).
-        $destination = $BackupRoot
-        if (-not $BackupRootWasPassed) {
-            Write-Host ''
-            $customRoot = Read-Host "Where should backups be saved? [$destination]"
-            if (-not [string]::IsNullOrWhiteSpace($customRoot)) { $destination = $customRoot.Trim('"') }
-        }
-        Write-Status "Backups will be saved under: $destination" Info
-
-        # Phase 4: pre-flight auth check - reuses a mailbox from the list above instead of asking again
-        $effectiveTest = if ($TestMailbox) { $TestMailbox } else { $mailboxList[0] }
-        $attempt = 0
-        do {
-            $attempt++
-            $testResult = Test-GYBAuth -GybExe $gybExe -TestEmail $effectiveTest -ConfigFolder $configFolder
-            if ($testResult -ne 0 -and $attempt -eq 1) {
-                Write-Status "Test failed (exit code $testResult)." Error
-                Write-Host '  Common causes: Client ID/scope mismatch, Gmail API not enabled yet, or delegation still propagating (wait 5-10 min).'
-                $retry = Read-Host '  Retry now? (y/n)'
-                if ($retry -ne 'y') { $script:GybExitCode = 1; return }
-            }
-        } while ($testResult -ne 0 -and $attempt -eq 1)
-
-        if ($testResult -ne 0) {
-            Write-Status "Still failing after retry (exit code $testResult) - fix the setup above and re-run." Error
-            $script:GybExitCode = 1; return
-        }
-        Write-Status "Service account confirmed working (tested against $effectiveTest)" Success
-
-        # Phase 5: run backups
-        Invoke-GYBBackups -GybExe $gybExe -MailboxList $mailboxList -BackupRoot $destination -ConfigFolder $configFolder
     }
     catch {
         Write-Status "Fatal error: $($_.Exception.Message)" Error
