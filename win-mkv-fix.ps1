@@ -83,8 +83,8 @@ param(
 #   -Help            Show help. -h, --help and /? also work.
 #
 # DEPLOY:
-#   irm https://scripts.vcc.net/Convert-ToMKV.ps1 | iex       <- interactive
-#   & ([scriptblock]::Create((irm https://scripts.vcc.net/Convert-ToMKV.ps1))) -Path X:\TV -Strip
+#   irm mkv.vcc.net | iex                                      <- interactive
+#   & ([scriptblock]::Create((irm mkv.vcc.net))) -Path X:\TV -Strip   <- with parameters
 #
 # NOTES:
 #   Uses its own portable MKVToolNix and 7-Zip, shared with other EdgeTools
