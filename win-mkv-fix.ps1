@@ -9,7 +9,7 @@ param(
     [switch]$Help
 )
 
-# Convert-ToMKV.ps1 - v2.4
+# mkv-fix.ps1 - v2.6
 #
 # Batch remuxes .mp4 / .avi / .mkv files into clean, correctly tagged MKVs
 # for Plex using mkvmerge, and keeps the originals in an _originals folder
@@ -55,8 +55,7 @@ param(
 #
 # PURGE (-Purge):
 #   Lists every _originals folder under -Path with file counts and sizes, asks,
-#   then deletes them. Only folders holding this script's .plexignore are
-#   deleted; any other folder named _originals is listed as skipped.
+#   then deletes them. Every folder named _originals under -Path is included.
 #
 # SUBTITLE MATCHING:
 #   An SRT matches a video when its name is the video's name followed by a dot:
@@ -67,9 +66,9 @@ param(
 #   Show.E1 will not pick up Show.E10.en.srt.
 #
 # USAGE:
-#   .\Convert-ToMKV.ps1                          <- interactive (asks everything)
-#   .\Convert-ToMKV.ps1 -Path <folder> [options] <- convert
-#   .\Convert-ToMKV.ps1 -Path <folder> -Purge    <- delete _originals folders
+#   .\mkv-fix.ps1                          <- interactive (asks everything)
+#   .\mkv-fix.ps1 -Path <folder> [options] <- convert
+#   .\mkv-fix.ps1 -Path <folder> -Purge    <- delete _originals folders
 #
 #   -Path <folder>   Folder to scan (recursive). Local, mapped, UNC, brackets OK.
 #                    Defaults to the script folder (or current folder via irm).
@@ -99,9 +98,15 @@ param(
 #   Verify = output readable, expected track counts, and duration within 2s of
 #   the source (MKV, and MP4 via its header; AVI has no reliable duration).
 #   mkvmerge warnings that mean it stopped reading early count as a failure.
-#   Deletes on network shares skip the Recycle Bin - -Purge asks first.
+#   Deleted files may not be recoverable - -Purge lists everything and asks first.
 #
 # CHANGELOG (newest first):
+#   2.6 - .plexignore now contains just *; -Purge deletes every _originals
+#         folder under -Path (no marker check - the listing and confirmation
+#         are the safeguard); purge warning simplified
+#   2.5 - Renamed from Convert-ToMKV.ps1 to mkv-fix.ps1
+#         .plexignore marker is now "# mkv-fix"; -Purge still recognizes
+#         _originals folders made by earlier versions
 #   2.4 - Uses its own portable MKVToolNix in %LOCALAPPDATA%\EdgeTools\mkvtoolnix,
 #         downloaded on first run and kept on the latest release (or a pinned
 #         one); installed MKVToolNix is no longer used. Portable 7zr.exe in
@@ -144,7 +149,7 @@ param(
 #   1.0 - Initial release: remux, English tagging, SRT pickup, SDH flag,
 #         -Test/-Clean/-Help, -LiteralPath throughout
 
-$VERSION = "2.4"
+$VERSION = "2.6"
 
 # --- CONFIGURATION ---
 $ToolsRoot         = Join-Path -Path "$env:LOCALAPPDATA" -ChildPath "EdgeTools"
@@ -162,7 +167,6 @@ $SrtEnglishTokens  = @("eng", "en", "english")
 $ForcedPattern     = '(?i)forced'
 $SdhPattern        = '(?i)\bSDH\b|\bCC\b|closed caption'
 $OriginalsFolder   = "_originals"
-$PlexIgnoreMarker  = "# Convert-ToMKV"   # first line of the .plexignore it writes; -Purge requires it
 $DurationTolerance = 2   # seconds; checked for MKV and MP4 sources
 $AbortPattern      = '(?i)aborting|could not read|truncated|premature end'
 # ---------------------
@@ -188,13 +192,13 @@ function Write-Detail {
 
 function Show-Help {
     Write-Host ""
-    Write-Host "  Convert-ToMKV.ps1 v$VERSION - remux mp4/avi/mkv to clean MKVs for Plex" -ForegroundColor Cyan
+    Write-Host "  mkv-fix.ps1 v$VERSION - remux mp4/avi/mkv to clean MKVs for Plex" -ForegroundColor Cyan
     Write-Host "  ------------------------------------------------------------------" -ForegroundColor DarkGray
     Write-Host ""
     Write-Host "  USAGE" -ForegroundColor Yellow
-    Write-Host "    .\Convert-ToMKV.ps1                           interactive"
-    Write-Host "    .\Convert-ToMKV.ps1 -Path <folder> [options]  convert"
-    Write-Host "    .\Convert-ToMKV.ps1 -Path <folder> -Purge     delete _originals folders"
+    Write-Host "    .\mkv-fix.ps1                           interactive"
+    Write-Host "    .\mkv-fix.ps1 -Path <folder> [options]  convert"
+    Write-Host "    .\mkv-fix.ps1 -Path <folder> -Purge     delete _originals folders"
     Write-Host ""
     Write-Host "  OPTIONS" -ForegroundColor Yellow
     Write-Host "    -Path <folder>   Folder to scan (recursive). Mapped, UNC and [brackets] OK."
@@ -221,10 +225,10 @@ function Show-Help {
     Write-Host "    gets its real name; an interrupted rename is finished next run."
     Write-Host ""
     Write-Host "  EXAMPLES" -ForegroundColor Yellow
-    Write-Host "    .\Convert-ToMKV.ps1 -Path 'X:\TV\Show [tvdb-451065]' -WhatIf"
-    Write-Host "    .\Convert-ToMKV.ps1 -Path \\nas\media\TV -Strip -Remove '.Rus.Eng'"
-    Write-Host "    .\Convert-ToMKV.ps1 -Path D:\Movies -First 1"
-    Write-Host "    .\Convert-ToMKV.ps1 -Path \\nas\media\TV -Purge -WhatIf"
+    Write-Host "    .\mkv-fix.ps1 -Path 'X:\TV\Show [tvdb-451065]' -WhatIf"
+    Write-Host "    .\mkv-fix.ps1 -Path \\nas\media\TV -Strip -Remove '.Rus.Eng'"
+    Write-Host "    .\mkv-fix.ps1 -Path D:\Movies -First 1"
+    Write-Host "    .\mkv-fix.ps1 -Path \\nas\media\TV -Purge -WhatIf"
     Write-Host ""
 }
 
@@ -710,8 +714,7 @@ function Get-OriginalsFolder {
     [void][System.IO.Directory]::CreateDirectory($dir)
     $ignore = Join-Path -Path $dir -ChildPath ".plexignore"
     if (-not (Test-Path -LiteralPath $ignore)) {
-        $text = "$PlexIgnoreMarker - originals kept after conversion. Plex should ignore this folder.`r`n*`r`n"
-        [System.IO.File]::WriteAllText($ignore, $text)
+        [System.IO.File]::WriteAllText($ignore, "*`r`n")
     }
     return $dir
 }
@@ -794,11 +797,7 @@ function Invoke-Purge {
     if ($folders.Count -eq 0) { Write-Status "+" "No $OriginalsFolder folders found."; return }
 
     $targets = @()
-    $skipped = @()
     foreach ($f in $folders) {
-        $ignore = Join-Path -Path $f.FullName -ChildPath ".plexignore"
-        $ours = (Test-Path -LiteralPath $ignore) -and ("$(Get-Content -LiteralPath $ignore -TotalCount 1)".StartsWith($PlexIgnoreMarker))
-        if (-not $ours) { $skipped += $f; continue }
         $files = @(Get-ChildItem -LiteralPath $f.FullName -Recurse -File -Force -ErrorAction SilentlyContinue |
             Where-Object { $_.Name -ne ".plexignore" })
         $bytes = ($files | Measure-Object -Property Length -Sum).Sum
@@ -814,9 +813,6 @@ function Invoke-Purge {
         if (-not $rel) { $rel = $t.Folder.FullName }
         Write-Host ("  {0,10}  {1,5} file(s)  {2}" -f (Format-Size $t.Bytes), $t.Count, $rel) -ForegroundColor White
     }
-    foreach ($s in $skipped) {
-        Write-Status "!" "Skip $($s.FullName): not created by this script (no matching .plexignore)" 2
-    }
     $total = ($targets | Measure-Object -Property Bytes -Sum).Sum
     if (-not $total) { $total = 0 }
     Write-Host ""
@@ -827,7 +823,7 @@ function Invoke-Purge {
     if ($WhatIf) { Write-Status "*" "WhatIf: nothing deleted."; return }
 
     if (-not $Yes) {
-        Write-Status "!" "This permanently deletes these folders (no Recycle Bin on network shares)."
+        Write-Status "!" "Deleted files may not be recoverable."
         if (-not (Read-YesNo "Delete $($targets.Count) folder(s), $(Format-Size $total)?")) { Write-Status "*" "Cancelled."; return }
         Write-Host ""
     }
@@ -862,7 +858,7 @@ function Read-YesNo {
 function Read-Settings {
     param([string]$DefaultPath)
     Write-Host ""
-    Write-Host "  Convert-ToMKV v$VERSION" -ForegroundColor Cyan
+    Write-Host "  mkv-fix v$VERSION" -ForegroundColor Cyan
     Write-Host "  (run with -Help to see the direct-use options)" -ForegroundColor DarkGray
     Write-Host ""
     $m = Read-Host "  [C]onvert files or [P]urge $OriginalsFolder folders (C)"
