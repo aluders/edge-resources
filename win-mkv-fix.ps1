@@ -9,7 +9,7 @@ param(
     [switch]$Help
 )
 
-# Convert-ToMKV.ps1 - v2.3
+# Convert-ToMKV.ps1 - v2.4
 #
 # Batch remuxes .mp4 / .avi / .mkv files into clean, correctly tagged MKVs
 # for Plex using mkvmerge, and keeps the originals in an _originals folder
@@ -87,14 +87,27 @@ param(
 #   & ([scriptblock]::Create((irm https://scripts.vcc.net/Convert-ToMKV.ps1))) -Path X:\TV -Strip
 #
 # NOTES:
-#   Requires MKVToolNix (mkvmerge) at the default path or in PATH. -Purge
-#   does not need it. Compatible with Windows PowerShell 5.1 and PowerShell 7.
+#   Uses its own portable MKVToolNix and 7-Zip, shared with other EdgeTools
+#   scripts, and never needs admin rights (so mapped drives keep working):
+#     %LOCALAPPDATA%\EdgeTools\mkvtoolnix\   (mkvmerge.exe etc.)
+#     %LOCALAPPDATA%\EdgeTools\7zip\         (7zr.exe - unpacks MKVToolNix)
+#   Each run checks for a newer MKVToolNix (and 7-Zip when it's needed) and
+#   updates before any work starts. A new version is unpacked and test-run
+#   before it replaces the old one. Offline, the existing copy is used. Set
+#   $MkvToolNixVersion in CONFIG to pin a release. -Purge needs neither tool.
+#   Compatible with Windows PowerShell 5.1 and PowerShell 7.
 #   Verify = output readable, expected track counts, and duration within 2s of
 #   the source (MKV, and MP4 via its header; AVI has no reliable duration).
 #   mkvmerge warnings that mean it stopped reading early count as a failure.
 #   Deletes on network shares skip the Recycle Bin - -Purge asks first.
 #
 # CHANGELOG (newest first):
+#   2.4 - Uses its own portable MKVToolNix in %LOCALAPPDATA%\EdgeTools\mkvtoolnix,
+#         downloaded on first run and kept on the latest release (or a pinned
+#         one); installed MKVToolNix is no longer used. Portable 7zr.exe in
+#         %LOCALAPPDATA%\EdgeTools\7zip unpacks it, also kept current.
+#         New versions are test-run before swapping in; offline uses the cache
+#         mkvmerge version shown on the PLAN line
 #   2.3 - Interactive: asks "Cut text from output names? (y/N)" before asking
 #         for the text (answering n to the old prompt cut every letter n)
 #         Warning beside the confirm prompt when a cut string is one character
@@ -131,10 +144,18 @@ param(
 #   1.0 - Initial release: remux, English tagging, SRT pickup, SDH flag,
 #         -Test/-Clean/-Help, -LiteralPath throughout
 
-$VERSION = "2.3"
+$VERSION = "2.4"
 
 # --- CONFIGURATION ---
-$MkvMergePath      = "C:\Program Files\MKVToolNix\mkvmerge.exe"
+$ToolsRoot         = Join-Path -Path "$env:LOCALAPPDATA" -ChildPath "EdgeTools"
+$MkvToolNixVersion = "latest"   # or pin a release, e.g. "104.0"
+$MkvToolNixFeed    = "https://mkvtoolnix.download/latest-release.xml"
+$MkvToolNixUrl     = "https://mkvtoolnix.download/windows/releases/{0}/mkvtoolnix-64-bit-{0}.7z"
+$SevenZipFeed      = "https://api.github.com/repos/ip7z/7zip/releases/latest"
+$SevenZipFallback  = "https://www.7-zip.org/a/7zr.exe"
+$UpdateTimeout     = 15   # seconds for version checks
+$MkvMergePattern   = 'v(\d+\.\d+(?:\.\d+)?)'
+$SevenZipPattern   = '7-Zip\D*(\d+\.\d+)'
 $InputExtensions   = @(".mp4", ".avi", ".mkv")
 $EnglishCodes      = @("eng", "en")
 $SrtEnglishTokens  = @("eng", "en", "english")
@@ -205,6 +226,167 @@ function Show-Help {
     Write-Host "    .\Convert-ToMKV.ps1 -Path D:\Movies -First 1"
     Write-Host "    .\Convert-ToMKV.ps1 -Path \\nas\media\TV -Purge -WhatIf"
     Write-Host ""
+}
+
+# ============================================================
+# TOOLS (portable, shared with other EdgeTools scripts)
+# ============================================================
+
+function Initialize-Web {
+    # Windows PowerShell 5.1 may default to TLS 1.0, which most sites now refuse
+    try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
+}
+
+function Get-WebText {
+    param([string]$Url)
+    try {
+        $content = (Invoke-WebRequest -Uri $Url -UseBasicParsing -TimeoutSec $UpdateTimeout -ErrorAction Stop).Content
+        if ($content -is [byte[]]) { $content = [System.Text.Encoding]::UTF8.GetString($content) }
+        return $content
+    }
+    catch { return $null }
+}
+
+function Save-WebFile {
+    param([string]$Url, [string]$OutFile)
+    $ProgressPreference = "SilentlyContinue"   # the 5.1 progress bar makes downloads many times slower
+    try {
+        Invoke-WebRequest -Uri $Url -OutFile $OutFile -UseBasicParsing -TimeoutSec 600 -ErrorAction Stop
+        return (Test-Path -LiteralPath $OutFile)
+    }
+    catch { return $false }
+}
+
+function Get-ToolVersion {
+    # Runs the tool and pulls a version number out of its output; $null if it won't run
+    param([string]$Exe, [string[]]$ToolArgs, [string]$Pattern)
+    if (-not (Test-Path -LiteralPath $Exe)) { return $null }
+    try { $out = (& $Exe @ToolArgs 2>&1 | Out-String) } catch { return $null }
+    if ($out -match $Pattern) { try { return [version]$matches[1] } catch { } }
+    return $null
+}
+
+function Update-SevenZip {
+    # Keeps EdgeTools\7zip\7zr.exe current. Returns its path, or $null if unavailable.
+    $dir = Join-Path -Path $ToolsRoot -ChildPath "7zip"
+    $exe = Join-Path -Path $dir -ChildPath "7zr.exe"
+    $local = Get-ToolVersion $exe @() $SevenZipPattern
+
+    $remote = $null
+    $url = $null
+    $json = Get-WebText $SevenZipFeed
+    if ($json) {
+        try {
+            $release = $json | ConvertFrom-Json
+            $remote = [version]($release.tag_name -replace '[^\d\.]', '')
+            $url = ($release.assets | Where-Object { $_.name -eq "7zr.exe" } | Select-Object -First 1).browser_download_url
+        }
+        catch { }
+    }
+    if (-not $url -and -not $local) { $url = $SevenZipFallback }   # no copy at all: take 7-zip.org's current build
+
+    if ($url -and (-not $local -or ($remote -and $remote -gt $local))) {
+        [void][System.IO.Directory]::CreateDirectory($dir)
+        $new = Join-Path -Path $dir -ChildPath "7zr.new.exe"
+        if (Save-WebFile $url $new) {
+            $newVersion = Get-ToolVersion $new @() $SevenZipPattern
+            if ($newVersion) {
+                if (Test-Path -LiteralPath $exe) { Remove-Item -LiteralPath $exe -Force }
+                [System.IO.File]::Move($new, $exe)
+                Write-Status "+" ("7-Zip {0}.{1:D2} installed to {2}" -f $newVersion.Major, $newVersion.Minor, $dir)
+                $local = $newVersion
+            }
+            else { Write-Status "!" "Downloaded 7-Zip didn't run - keeping the current copy" }
+        }
+        elseif (-not $local) { Write-Status "!" "Couldn't download 7-Zip" }
+        if (Test-Path -LiteralPath $new) { Remove-Item -LiteralPath $new -Force }
+    }
+    if ($local) { return $exe }
+    return $null
+}
+
+function Update-MkvToolNix {
+    # Keeps EdgeTools\mkvtoolnix current. Returns @{ Exe; Version }, or $null if unavailable.
+    $dir = Join-Path -Path $ToolsRoot -ChildPath "mkvtoolnix"
+    $exe = Join-Path -Path $dir -ChildPath "mkvmerge.exe"
+    $local = Get-ToolVersion $exe @("--version") $MkvMergePattern
+
+    $want = $null
+    $wantText = $null
+    $url = $null
+    if ($MkvToolNixVersion -ne "latest") {
+        $wantText = $MkvToolNixVersion
+        $want = [version]$wantText
+        $url = $MkvToolNixUrl -f $wantText
+    }
+    else {
+        $xml = Get-WebText $MkvToolNixFeed
+        if ($xml) {
+            $m = [regex]::Match($xml, '(?s)<latest-windows-binary>.*?<version>\s*([\d\.]+)\s*</version>')
+            if (-not $m.Success) { $m = [regex]::Match($xml, '<version>\s*([\d\.]+)\s*</version>') }
+            if ($m.Success) {
+                $wantText = $m.Groups[1].Value
+                $want = [version]$wantText
+                $u = [regex]::Match($xml, 'https?://[^<>"\s]*64-bit[^<>"\s]*\.7z')
+                $url = if ($u.Success) { $u.Value } else { $MkvToolNixUrl -f $wantText }
+            }
+        }
+        if (-not $want -and $local) { Write-Status "!" "Couldn't check for MKVToolNix updates - using v$local" }
+    }
+
+    $needed = $false
+    if ($want) {
+        if (-not $local) { $needed = $true }
+        elseif ($MkvToolNixVersion -ne "latest") { $needed = ($local -ne $want) }
+        else { $needed = ($want -gt $local) }
+    }
+
+    if ($needed) {
+        $sevenZip = Update-SevenZip
+        if (-not $sevenZip) {
+            Write-Status "!" "7-Zip isn't available, so MKVToolNix can't be unpacked"
+        }
+        else {
+            $stage = Join-Path -Path $ToolsRoot -ChildPath "mkvtoolnix.staging"
+            $old = Join-Path -Path $ToolsRoot -ChildPath "mkvtoolnix.old"
+            if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
+            [void][System.IO.Directory]::CreateDirectory($stage)
+            $archive = Join-Path -Path $stage -ChildPath "mkvtoolnix.7z"
+            $unpack = Join-Path -Path $stage -ChildPath "unpacked"
+
+            Write-Status "*" "Downloading MKVToolNix v$wantText..."
+            if (-not (Save-WebFile $url $archive)) {
+                Write-Status "!" "Download failed: $url"
+            }
+            else {
+                $null = & $sevenZip x $archive "-o$unpack" -y 2>&1
+                $found = Get-ChildItem -LiteralPath $unpack -Recurse -Filter "mkvmerge.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+                $newVersion = if ($found) { Get-ToolVersion $found.FullName @("--version") $MkvMergePattern } else { $null }
+                if (-not $newVersion) {
+                    Write-Status "!" "Downloaded MKVToolNix didn't unpack or run - keeping the current copy"
+                }
+                else {
+                    # Swap: current -> .old, new -> current; put the old one back if anything fails
+                    try {
+                        if (Test-Path -LiteralPath $old) { Remove-Item -LiteralPath $old -Recurse -Force }
+                        if (Test-Path -LiteralPath $dir) { [System.IO.Directory]::Move($dir, $old) }
+                        [System.IO.Directory]::Move($found.DirectoryName, $dir)
+                        if (Test-Path -LiteralPath $old) { Remove-Item -LiteralPath $old -Recurse -Force -ErrorAction SilentlyContinue }
+                        Write-Status "+" "MKVToolNix v$newVersion installed to $dir"
+                        $local = $newVersion
+                    }
+                    catch {
+                        if (-not (Test-Path -LiteralPath $dir) -and (Test-Path -LiteralPath $old)) { [System.IO.Directory]::Move($old, $dir) }
+                        Write-Status "!" "Couldn't swap in the new MKVToolNix (in use?) - keeping the current copy"
+                    }
+                }
+            }
+            if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue }
+        }
+    }
+
+    if ($local) { return [pscustomobject]@{ Exe = $exe; Version = $local } }
+    return $null
 }
 
 # ============================================================
@@ -723,13 +905,14 @@ function Main {
 
     if ($Purge) { Invoke-Purge; return }
 
-    # mkvmerge
-    $MkvMerge = $MkvMergePath
-    if (-not (Test-Path -LiteralPath $MkvMerge)) {
-        $cmd = Get-Command "mkvmerge" -ErrorAction SilentlyContinue
-        if (-not $cmd) { Write-Status "x" "mkvmerge not found at '$MkvMergePath' or in PATH. Install MKVToolNix."; return }
-        $MkvMerge = $cmd.Path
+    # Portable MKVToolNix in EdgeTools, installed / updated as needed
+    Initialize-Web
+    $tool = Update-MkvToolNix
+    if (-not $tool) {
+        Write-Status "x" "MKVToolNix isn't installed and couldn't be downloaded. The first run needs internet access."
+        return
     }
+    $MkvMerge = $tool.Exe
 
     $RemoveList = @()
     if ($Remove) { $RemoveList = @($Remove -split "," | Where-Object { $_ -ne "" }) }
@@ -770,7 +953,7 @@ function Main {
 
     # --- PLAN ---
     Write-Host ""
-    $opts = @("Strip: $(if ($Strip) { 'on' } else { 'off' })")
+    $opts = @("mkvmerge v$($tool.Version)", "Strip: $(if ($Strip) { 'on' } else { 'off' })")
     if ($RemoveList.Count -gt 0) { $opts += "Remove: " + ($RemoveList -join " | ") }
     if ($First -gt 0) { $opts += "First: $First" }
     Write-Host "  PLAN  ($($opts -join '   '))" -ForegroundColor Yellow
