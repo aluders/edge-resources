@@ -9,7 +9,7 @@ param(
     [switch]$Help
 )
 
-# Convert-ToMKV.ps1 - v2.2
+# Convert-ToMKV.ps1 - v2.3
 #
 # Batch remuxes .mp4 / .avi / .mkv files into clean, correctly tagged MKVs
 # for Plex using mkvmerge, and keeps the originals in an _originals folder
@@ -95,6 +95,9 @@ param(
 #   Deletes on network shares skip the Recycle Bin - -Purge asks first.
 #
 # CHANGELOG (newest first):
+#   2.3 - Interactive: asks "Cut text from output names? (y/N)" before asking
+#         for the text (answering n to the old prompt cut every letter n)
+#         Warning beside the confirm prompt when a cut string is one character
 #   2.2 - Originals folder renamed back to _originals (sorts first, stands out)
 #   2.1 - Every output is Name.mkv (no more .en.mkv); MKVs replaced in place
 #         Sources and SRTs used always move to Originals (no underscore) with a
@@ -128,7 +131,7 @@ param(
 #   1.0 - Initial release: remux, English tagging, SRT pickup, SDH flag,
 #         -Test/-Clean/-Help, -LiteralPath throughout
 
-$VERSION = "2.2"
+$VERSION = "2.3"
 
 # --- CONFIGURATION ---
 $MkvMergePath      = "C:\Program Files\MKVToolNix\mkvmerge.exe"
@@ -693,7 +696,9 @@ function Read-Settings {
     $r = ""
     if (-not $isPurge) {
         $s = Read-YesNo "Strip non-English audio and subtitle tracks?"
-        $r = Read-Host "  Text to cut from output names, comma-separated (Enter for none)"
+        if (Read-YesNo "Cut text from output names?") {
+            $r = Read-Host "  Text to cut (exact, case-sensitive, comma-separated)"
+        }
     }
     return [pscustomobject]@{ Purge = $isPurge; Path = $p; Strip = $s; Remove = $r }
 }
@@ -783,6 +788,10 @@ function Main {
 
     foreach ($s in ($skips | Where-Object { $_.Warn })) {
         Write-Status "!" "Skip $($s.File.Name): $($s.Reason)" 2
+    }
+    # Shown last, next to the prompt, so it can't scroll out of view
+    foreach ($r in ($RemoveList | Where-Object { $_.Length -le 1 })) {
+        Write-Status "!" "Cutting '$r' - a single character is removed everywhere it appears in every name" 2
     }
     $quiet = @($skips | Where-Object { -not $_.Warn })
     if ($quiet.Count -gt 0) {
