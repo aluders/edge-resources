@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# MESHCENTRAL + CLOUDFLARE TUNNEL SETUP v1.7
+# MESHCENTRAL + CLOUDFLARE TUNNEL SETUP v1.8
 # ==============================================================================
 #
 # WHAT IT DOES
@@ -158,6 +158,11 @@
 #
 # VERSION HISTORY
 # ----------------
+#   v1.8 - --update hardening: npm runs with --no-fund --no-audit
+#          --no-update-notifier; MeshCentral update verifies the service
+#          is active afterwards; apt upgrades in --update run
+#          noninteractive (DEBIAN_FRONTEND + NEEDRESTART_MODE=a); update
+#          pass ends with the component status report.
 #   v1.7 - Interactive run on a bare box asks Fresh install vs Restore
 #          from backup (skipped with -y or when --restore is already set).
 #   v1.6 - --restore on a bare box bootstraps Node/MeshCentral/cloudflared
@@ -187,7 +192,7 @@
 # ==============================================================================
 set -uo pipefail
 # ------------------------------------------------------------------ CONFIG --
-SCRIPT_VERSION="1.7"
+SCRIPT_VERSION="1.8"
 NODE_MAJOR="22"
 NODE_SETUP_URL="https://deb.nodesource.com/setup_${NODE_MAJOR}.x"
 MESH_DIR="/opt/meshcentral"
@@ -206,6 +211,8 @@ CF_CRED_DIR="/etc/cloudflared"
 CF_DEFAULT_TUNNEL_NAME="meshcentral"
 ALL_COMPONENTS=(nodejs meshcentral meshconfig cloudflared tunnel)
 UPDATABLE_COMPONENTS=(nodejs meshcentral cloudflared)
+NPM_QUIET_FLAGS="--no-fund --no-audit --no-update-notifier"
+MESH_START_WAIT=15   # seconds to wait for meshcentral.service after an update
 # ------------------------------------------------------------------------- --
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; BLUE='\033[0;34m'; NC='\033[0m'
 log_ok()   { echo -e "${GREEN}[+]${NC} $*"; }
@@ -588,7 +595,7 @@ install_meshcentral() {
   chown -R "${MESH_USER}:${MESH_USER}" "$MESH_DIR"
   if [[ ! -f "${MESH_DIR}/node_modules/meshcentral/package.json" ]]; then
     log_info "Installing MeshCentral into ${MESH_DIR} (npm, as ${MESH_USER})..."
-    if ! sudo -u "$MESH_USER" -H bash -c "cd '$MESH_DIR' && npm install meshcentral"; then
+    if ! sudo -u "$MESH_USER" -H bash -c "cd '$MESH_DIR' && npm install meshcentral ${NPM_QUIET_FLAGS}"; then
       log_err "npm install meshcentral failed."
       return
     fi
@@ -1065,7 +1072,8 @@ update_nodejs() {
   before=$(node -v 2>/dev/null)
   log_info "Checking for a newer Node.js ${NODE_MAJOR}.x package..."
   apt-get update -qq >/dev/null
-  apt-get install --only-upgrade -y nodejs >/dev/null
+  DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a \
+    apt-get install --only-upgrade -y nodejs >/dev/null
   after=$(node -v 2>/dev/null)
   if [[ "$before" != "$after" ]]; then
     log_ok "Node.js updated ${before} -> ${after}."
@@ -1076,6 +1084,18 @@ update_nodejs() {
   else
     log_ok "Node.js already at latest packaged ${NODE_MAJOR}.x (${after})."
   fi
+}
+wait_mesh_active() {
+  # MeshCentral may reinstall on-demand modules npm just pruned, so give it
+  # a moment, then make sure it is still up (not crash-looping).
+  local i
+  for ((i = 0; i < MESH_START_WAIT; i++)); do
+    sleep 1
+    systemctl is-active --quiet meshcentral.service || continue
+    sleep 3
+    systemctl is-active --quiet meshcentral.service && return 0
+  done
+  return 1
 }
 update_meshcentral() {
   if [[ ! -f "${MESH_DIR}/node_modules/meshcentral/package.json" ]]; then
@@ -1095,11 +1115,15 @@ update_meshcentral() {
   fi
   log_info "Newer MeshCentral available (${latest}, currently ${cur}) — installing..."
   systemctl stop meshcentral.service >/dev/null 2>&1 || true
-  if sudo -u "$MESH_USER" -H bash -c "cd '$MESH_DIR' && npm install meshcentral"; then
+  if sudo -u "$MESH_USER" -H bash -c "cd '$MESH_DIR' && npm install meshcentral ${NPM_QUIET_FLAGS}"; then
     chown -R "${MESH_USER}:${MESH_USER}" "$MESH_DIR"
     systemctl start meshcentral.service
-    sleep 2
-    log_ok "MeshCentral updated to $(meshcentral_version)."
+    if wait_mesh_active; then
+      log_ok "MeshCentral updated to $(meshcentral_version)."
+    else
+      log_err "MeshCentral $(meshcentral_version) installed but meshcentral.service is not active."
+      log_err "Check: journalctl -u meshcentral -n 50 --no-pager"
+    fi
   else
     log_err "npm install meshcentral failed during update. Attempting to start the previous version..."
     systemctl start meshcentral.service >/dev/null 2>&1 || true
@@ -1114,7 +1138,8 @@ update_cloudflared() {
   before=$(cloudflared --version 2>/dev/null | head -n1)
   log_info "Checking for a newer cloudflared package..."
   apt-get update -qq >/dev/null
-  apt-get install --only-upgrade -y cloudflared >/dev/null
+  DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a \
+    apt-get install --only-upgrade -y cloudflared >/dev/null
   after=$(cloudflared --version 2>/dev/null | head -n1)
   if [[ "$before" != "$after" ]]; then
     log_info "cloudflared upgraded, restarting connector..."
@@ -1689,7 +1714,7 @@ for c in "${ALL_COMPONENTS[@]}"; do
   fi
 done
 if [[ $UPDATE_MODE -eq 1 ]]; then
-  echo
+  print_status_report
   log_ok "Update pass complete. (meshcentral v${SCRIPT_VERSION})"
 else
   print_status_report
