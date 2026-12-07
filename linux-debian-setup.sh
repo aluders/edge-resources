@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# UBUNTU / DEBIAN BASELINE SETUP v3.1
+# UBUNTU / DEBIAN BASELINE SETUP v3.2
 # ==============================================================================
 #
 # WHAT IT DOES
@@ -30,6 +30,12 @@
 #                Idempotent: re-running pulls latest and reinstalls deps
 #                but leaves an existing config.ini/tautulli.db alone. No
 #                snap detection or migration logic — assumes a fresh box.
+#   pihole_versioncheck - re-runs `pihole updatechecker` 90s after every boot
+#                via a systemd timer. Pi-hole's own @reboot cron job fires
+#                before the network/DNS is up (Pi-hole itself is this box's
+#                resolver), so the GitHub lookup fails and the admin footer
+#                says "versions file is incomplete". Skipped (n/a) when
+#                Pi-hole isn't installed.
 #   debloat    - purges Ubuntu-default services this box doesn't use (apport,
 #                avahi-daemon, modemmanager, multipath-tools, open-iscsi,
 #                lxd-installer, snapd) and masks the dnscrypt-proxy-resolvconf
@@ -54,7 +60,8 @@
 #   -h, --help        Show usage and exit
 #
 #   LIST is a comma-separated list drawn from: dns, pihole, dnscrypt,
-#   pihole_upstream, fastfetch, speedtest, tautulli, debloat
+#   pihole_upstream, pihole_versioncheck, fastfetch, speedtest, tautulli,
+#   debloat
 #
 # USAGE
 # -----
@@ -114,7 +121,8 @@
 #     comparing versions; it never calls the deep status_<c>/install_<c>
 #     config-repair path. If a component isn't installed, --update just
 #     says so and leaves it — run without --update to install/repair it.
-#     dns, pihole_upstream and debloat have no versioned artifact at all, so
+#     dns, pihole_upstream, pihole_versioncheck and debloat have no versioned
+#     artifact at all, so
 #     --update skips them entirely (they're excluded from
 #     UPDATABLE_COMPONENTS) — use a normal run to check/repair their
 #     config instead. For the same reason, --update does not print the
@@ -139,6 +147,13 @@
 #
 # VERSION HISTORY
 # ----------------
+#   v3.2 - New `pihole_versioncheck` component: installs
+#          pihole-updatechecker.service + .timer (OnBootSec=90) so the
+#          Pi-hole version file is refreshed once DNS is actually up. Fixes
+#          the "versions file is incomplete" footer (all GITHUB_* = null in
+#          /etc/pihole/versions) seen after reboots. Separate component so
+#          it can never trigger Pi-hole's interactive installer; n/a without
+#          Pi-hole; excluded from --update.
 #   v3.1 - New `debloat` component: purges apport, avahi-daemon, modemmanager,
 #          multipath-tools, open-iscsi, lxd-installer and (when no real snaps
 #          remain) snapd, then autoremoves; masks the failing
@@ -321,7 +336,7 @@
 set -uo pipefail
 
 # ------------------------------------------------------------------ CONFIG --
-SCRIPT_VERSION="3.1"
+SCRIPT_VERSION="3.2"
 DNSCRYPT_SERVER_NAMES="cloudflare-family"
 DNSCRYPT_TOML="/etc/dnscrypt-proxy/dnscrypt-proxy.toml"
 DNSCRYPT_SOCKET_OVERRIDE_DIR="/etc/systemd/system/dnscrypt-proxy.socket.d"
@@ -335,9 +350,9 @@ TAUTULLI_DATA_DIR="${TAUTULLI_DIR}/data"
 TAUTULLI_USER="tautulli"
 TAUTULLI_REPO="https://github.com/Tautulli/Tautulli.git"
 TAUTULLI_PORT="8181"
-ALL_COMPONENTS=(dns pihole dnscrypt pihole_upstream fastfetch speedtest tautulli debloat)
+ALL_COMPONENTS=(dns pihole dnscrypt pihole_upstream pihole_versioncheck fastfetch speedtest tautulli debloat)
 # Subset with an actual versioned artifact to check/update. dns,
-# pihole_upstream and debloat are pure config-state (no version to compare
+# pihole_upstream, pihole_versioncheck and debloat are pure config-state (no version to compare
 # against), so they're excluded from --update entirely rather than reporting
 # a no-op "nothing to do" every run.
 UPDATABLE_COMPONENTS=(pihole dnscrypt fastfetch speedtest tautulli)
@@ -362,7 +377,9 @@ UBUNTU / DEBIAN BASELINE SETUP (v${SCRIPT_VERSION})
 
 Installs/repairs: dns (stub-listener disable), pihole, dnscrypt-proxy
 (cloudflare-family @ 127.0.0.1:5053), fastfetch, Ookla speedtest, tautulli
-(native, no snap), debloat (removes unused Ubuntu-default services).
+(native, no snap), pihole_versioncheck (fixes the Pi-hole "versions file is
+incomplete" footer after reboot), debloat (removes unused Ubuntu-default
+services).
 Idempotent - safe to re-run.
 
 Flags:
@@ -648,6 +665,70 @@ install_pihole_upstream() {
   else
     log_err "Could not verify Pi-hole upstream change. Current upstreams line(s) in ${PIHOLE_TOML}:"
     grep -n -B1 -A1 'upstreams' "$PIHOLE_TOML" 2>/dev/null | sed 's/^/    /'
+  fi
+}
+
+# ==============================================================================
+# COMPONENT: pihole_versioncheck (refresh Pi-hole's version file after boot)
+# ==============================================================================
+# Pi-hole's cron.d has `@reboot ... pihole updatechecker reboot`, which runs
+# before DNS works here (Pi-hole is the resolver, behind dnscrypt-proxy), so
+# the GitHub lookup fails and /etc/pihole/versions is left with GITHUB_*=null.
+# A timer 90s after boot re-runs the check once everything is up. Pi-hole's own
+# cron entries are left alone so Pi-hole updates can't clobber this.
+PIHOLE_VC_SERVICE="/etc/systemd/system/pihole-updatechecker.service"
+PIHOLE_VC_TIMER="/etc/systemd/system/pihole-updatechecker.timer"
+
+na_pihole_versioncheck() { ! status_pihole; }
+
+render_pihole_vc_service() {
+  cat <<EOF
+[Unit]
+Description=Pi-hole version check (after boot)
+After=pihole-FTL.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=$(command -v pihole) updatechecker
+EOF
+}
+
+render_pihole_vc_timer() {
+  cat <<EOF
+[Unit]
+Description=Pi-hole version check 90s after boot
+
+[Timer]
+OnBootSec=90
+
+[Install]
+WantedBy=timers.target
+EOF
+}
+
+status_pihole_versioncheck() {
+  na_pihole_versioncheck && return 0
+  [[ -f "$PIHOLE_VC_SERVICE" && -f "$PIHOLE_VC_TIMER" ]] || return 1
+  render_pihole_vc_service | cmp -s - "$PIHOLE_VC_SERVICE" || return 1
+  render_pihole_vc_timer | cmp -s - "$PIHOLE_VC_TIMER" || return 1
+  systemctl is-enabled --quiet pihole-updatechecker.timer 2>/dev/null
+}
+
+install_pihole_versioncheck() {
+  log_info "Installing post-boot Pi-hole version check (pihole-updatechecker.timer)..."
+  render_pihole_vc_service > "$PIHOLE_VC_SERVICE"
+  render_pihole_vc_timer > "$PIHOLE_VC_TIMER"
+  systemctl daemon-reload
+  systemctl enable --now pihole-updatechecker.timer >/dev/null 2>&1 \
+    || log_warn "Could not enable pihole-updatechecker.timer."
+  # Refresh the versions file right now so the admin footer is correct
+  # immediately rather than after the next reboot.
+  pihole updatechecker >/dev/null 2>&1 || log_warn "pihole updatechecker failed (no network/DNS yet?)."
+  if status_pihole_versioncheck; then
+    log_ok "Pi-hole version check will run 90s after each boot."
+  else
+    log_err "pihole-updatechecker timer did not verify — check: systemctl status pihole-updatechecker.timer"
   fi
 }
 
@@ -1141,7 +1222,7 @@ for c in "${ALL_COMPONENTS[@]}"; do
   component_selected "$c" || continue
   if [[ $UPDATE_MODE -eq 1 ]]; then
     if ! component_updatable "$c"; then
-      # No versioned artifact to check (dns, pihole_upstream). Only worth a
+      # No versioned artifact to check (dns, pihole_upstream, pihole_versioncheck, debloat). Only worth a
       # line if the person explicitly asked for it via --only; otherwise
       # it's silently excluded from the update pass rather than printing a
       # no-op "nothing to do" for something that was never a version check.
