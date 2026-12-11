@@ -53,21 +53,22 @@
 # =====================================================================
 #
 # CHANGELOG (newest first)
+#   1.4  - Build check compares as [version], not [double]: a 3-digit UBR (19045.963) read as newer than 19045.6456, so an unpatched box could pass the baseline and target checks. Removed the unused -Fix / ESU_FIX / $ESUFix switch (fixes have always applied with no prompt).
 #   1.3  - Build behind 19045.7727 installs KB5129236 from the local MSU or the Update Catalog via wusa, then tells you to re-run. WaaS cache prints a summary instead of every build. Fixes apply with no prompt.
 #   1.2  - Logs and the WaaSAssessment backup go to C:\ProgramData\EdgeTools, not ProgramData\VCC.
 #   1.1  - Commercial license check queries the three ESU activation IDs instead of enumerating SoftwareLicensingProduct. The full scan hangs with no output. Update history is capped at 20 seconds.
 #   1.0  - Initial release. Commercial MAK + consumer enrollment, prep KBs, WaaSAssessment reset, WSUS/pause/services, year-1 expiry warning. Win11 pane called out as unrelated.
 # =====================================================================
 
-$ScriptVersion = '1.3'
+$ScriptVersion = '1.4'
 # ---------------------------------------------------------------------
 # CONFIG
 # ---------------------------------------------------------------------
 $ScriptDate    = '2026-10-07'
-$RefBuild      = 19045.7727          # KB5129236, September 14 2026 OOB
+$RefBuild      = [version]'19045.7727'   # KB5129236, September 14 2026 OOB
 $TargetKb      = 'KB5129236'
 $MsuName       = 'windows10.0-kb5129236-x64.msu'
-$FloorBuild    = 19045.6456          # KB5066791, October 2025 baseline
+$FloorBuild    = [version]'19045.6456'   # KB5066791, October 2025 baseline
 
 $EsuYears = [ordered]@{
     'Year1' = 'f520e45e-7413-4a34-a497-d2765967d094'  # ends 2026-10-13
@@ -87,13 +88,6 @@ $LicenseStatusMap = @{
     5 = 'Notification'
     6 = 'ExtendedGrace'
 }
-
-$DoFix = $false
-if ($env:ESU_FIX -eq '1') { $DoFix = $true }
-if (Get-Variable -Name ESUFix -Scope Global -ErrorAction SilentlyContinue) {
-    if ($ESUFix) { $DoFix = $true }
-}
-if ($args -match '(?i)^-Fix$') { $DoFix = $true }
 
 $LogDir  = Join-Path $env:ProgramData 'EdgeTools'
 $Stamp   = Get-Date -Format 'yyyyMMdd-HHmmss'
@@ -167,7 +161,9 @@ Write-Head 'Platform'
 $os = Get-CimInstance Win32_OperatingSystem
 $cv = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
 $buildStr = '{0}.{1}' -f $cv.CurrentBuildNumber, $cv.UBR
-$buildNum = [double]('{0}.{1}' -f $cv.CurrentBuildNumber, $cv.UBR)
+# [version] compares build and UBR as separate whole numbers. As a
+# [double], 19045.963 read as newer than 19045.6456.
+$buildNum = [version]('{0}.{1}' -f $cv.CurrentBuildNumber, $cv.UBR)
 $caption  = $os.Caption
 $version  = $cv.DisplayVersion
 if (-not $version) { $version = $cv.ReleaseId }
