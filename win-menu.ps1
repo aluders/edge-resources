@@ -76,7 +76,7 @@ $Config = @{
         @{ name = 'Chrome Search Fix'; url = 'https://chrome.vcc.net'; admin = $false; group = 'Software' }
         @{ name = 'DNS Clear Cache'; url = 'https://dns.vcc.net'; admin = $true  }
         @{ name = 'Encompass Print Fix'; url = 'https://encompass.vcc.net'; admin = $true; group = 'Software' }
-        @{ name = 'GWSMO Limit'; url = 'https://gwsmo.vcc.net'; admin = $true; group = 'Software' }
+        @{ name = 'GWSMO Limit'; url = 'https://gwsmo.vcc.net'; admin = $false; group = 'Software' }
         @{ name = 'GYB Backup and Restore'; url = 'https://gyb.vcc.net'; admin = $false; group = 'Software' }
         @{ name = 'Network Scanner'; url = 'https://netscan.vcc.net'; admin = $false  }
         @{ name = 'Network Scanner Advanced'; url = 'https://netscan.vcc.net'; admin = $true  }
