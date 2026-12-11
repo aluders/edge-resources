@@ -1,5 +1,5 @@
 # ============================================================================
-# gyb-toolkit.ps1 v3.5
+# gyb-toolkit.ps1 v3.6
 # ----------------------------------------------------------------------------
 # All-in-one setup + runner for GYB (Got Your Back): backs up Google Workspace
 # mailboxes using a domain-wide-delegated service account (no per-mailbox
@@ -95,6 +95,9 @@
 #   keeps (GYB, key, logs, scratch files) lives under %LOCALAPPDATA%\EdgeTools.
 #
 # CHANGELOG (newest first)
+#   3.6  Sleep stays blocked until the PowerShell window is closed rather than
+#        being released when the run ends, so the window doubles as a
+#        keep-awake tool.
 #   3.5  Renamed from Backup-GYBMailboxes.ps1 to gyb-toolkit.ps1, since it now
 #        backs up and restores both Workspace and Gmail accounts.
 #   3.4  Status lines read as plain sentences ("Sleep blocked until this run
@@ -255,7 +258,7 @@ param(
     [switch]$Help
 )
 
-$ScriptVersion = '3.5'
+$ScriptVersion = '3.6'
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 # How we were launched decides how we finish. A saved .ps1 can safely "exit" with a code
@@ -303,7 +306,7 @@ public static extern uint SetThreadExecutionState(uint esFlags);
         }
         $flags = if ($On) { [uint32]2147483649 } else { [uint32]2147483648 }
         if ([EdgeTools.Power]::SetThreadExecutionState($flags) -eq 0) { throw 'call returned 0' }
-        if ($On) { Write-Status 'Sleep blocked until this run finishes' Success }
+        if ($On) { Write-Status 'Sleep blocked until this window is closed' Success }
     } catch {
         if ($On) { Write-Status "Couldn't block sleep: $($_.Exception.Message)" Warn }
     }
@@ -2248,7 +2251,7 @@ function Invoke-GYBBackupMain {
         $script:GybExitCode = 1
     }
     finally {
-        Set-KeepAwake $false
+        # Sleep stays blocked on purpose: Windows drops the block when this window closes.
         if ($transcriptStarted) { try { Stop-Transcript | Out-Null } catch {} }
     }
 }
