@@ -22,6 +22,7 @@
 # =====================================================================
 #
 # CHANGELOG (newest first)
+#   3.7  - Sub-menus: optional group = 'Name' on a tool nests it in a cascading sub-menu (first: Software); gets past Explorer's 16-entry-per-menu limit
 #   3.6  - Admin entries go through a local Start-EdgeElevated.ps1: elevated Windows Terminal if wt.exe exists, otherwise the same elevated powershell.exe handoff as before
 #   3.5  - Classic right-click toggle moved out of the installer into its own tool (https://right-click.vcc.net)
 #   3.4  - Classic right-click toggle uses only {86ca1aa0-34aa-4e8b-a509-50c905bae2a2}
@@ -52,7 +53,7 @@
 param(
     [switch]$Uninstall
 )
-$ScriptVersion = "3.6"
+$ScriptVersion = "3.7"
 # ---------------------------------------------------------------------
 # CONFIG
 # ---------------------------------------------------------------------
@@ -72,18 +73,21 @@ $Config = @{
     Tools = @(
         @{ name = 'CTT Toolbox'; url = 'https://christitus.com/win'; admin = $true }
         @{ name = 'Backblaze Upload'; url = 'https://backblaze.vcc.net'; admin = $false  }
-        @{ name = 'Chrome Search Fix'; url = 'https://chrome.vcc.net'; admin = $false }
+        @{ name = 'Chrome Search Fix'; url = 'https://chrome.vcc.net'; admin = $false; group = 'Software' }
         @{ name = 'DNS Clear Cache'; url = 'https://dns.vcc.net'; admin = $true  }
-        @{ name = 'Encompass Print Fix'; url = 'https://encompass.vcc.net'; admin = $true  }
+        @{ name = 'Encompass Print Fix'; url = 'https://encompass.vcc.net'; admin = $true; group = 'Software' }
         @{ name = 'Network Scanner'; url = 'https://netscan.vcc.net'; admin = $false  }
         @{ name = 'Network Scanner Advanced'; url = 'https://netscan.vcc.net'; admin = $true  }
         @{ name = 'PDF Clear Metadata'; url = 'https://pdf.vcc.net'; admin = $false }
         @{ name = 'Print Spooler Clear'; url = 'https://spooler.vcc.net'; admin = $true  }
-        @{ name = 'QB Entitlement Reset'; url = 'https://qb-reset.vcc.net'; admin = $true  }
+        @{ name = 'QB Entitlement Reset'; url = 'https://qb-reset.vcc.net'; admin = $true; group = 'Software' }
         @{ name = 'Windows Update Reset'; url = 'https://wu.vcc.net'; admin = $true  }
         @{ name = 'Toggle Classic Right Click'; url = 'https://right-click.vcc.net'; admin = $false }
         # Add more tools here. Push to GitHub, then click "Refresh Tool
         # List" (or re-run the installer) on each machine to pick it up.
+        # Optional: group = 'Name' puts the tool in a sub-menu of that name
+        # (sub-menus appear above the ungrouped tools). Explorer shows at
+        # most 16 entries per menu level, top level and each sub-menu alike.
     )
 }
 # ---------------------------------------------------------------------
@@ -236,29 +240,54 @@ function Install-EdgeToolsMenu {
         # Elevation (and Terminal-vs-conhost) handled by Start-EdgeElevated.ps1.
         $psAdminCmd = "powershell.exe -ExecutionPolicy Bypass -File `"$($Config.ElevatorPath)`" -Path `"%V`""
         Set-Item -Path $psAdminCmdKey -Value $psAdminCmd
-        # --- tools, alphabetical ---
-        $lastToolKey = $null
-        foreach ($tool in $Tools) {
-            $safeName = ($tool.name -replace '[^a-zA-Z0-9]', '')
-            $itemKey = "$shellKey\{0:D2}_{1}" -f $menuIndex, $safeName
+        function New-ToolEntry {
+            # Writes one tool verb under $ParentShell and returns its key path.
+            param([string]$ParentShell, [int]$Index, [hashtable]$Tool)
+            $safeName = ($Tool.name -replace '[^a-zA-Z0-9]', '')
+            $itemKey = "$ParentShell\{0:D2}_{1}" -f $Index, $safeName
             New-Item -Path $itemKey -Force | Out-Null
+            Set-ItemProperty -Path $itemKey -Name 'MUIVerb' -Value $Tool.name
             Set-ItemProperty -Path $itemKey -Name 'Icon' -Value $Config.Icon
-            $menuIndex++
-            $lastToolKey = $itemKey
             $cmdKey = "$itemKey\command"
             New-Item -Path $cmdKey -Force | Out-Null
-            if ($tool.admin -eq $true) {
-                Set-ItemProperty -Path $itemKey -Name 'MUIVerb' -Value $tool.name
+            if ($Tool.admin -eq $true) {
                 Set-ItemProperty -Path $itemKey -Name 'HasLUAShield' -Value ''
                 # Elevation (and Terminal-vs-conhost) handled by Start-EdgeElevated.ps1.
-                $adminCmd = "powershell.exe -ExecutionPolicy Bypass -File `"$($Config.ElevatorPath)`" -ToolUrl `"$($tool.url)`" -Path `"%V`""
-                Set-Item -Path $cmdKey -Value $adminCmd
+                $cmd = "powershell.exe -ExecutionPolicy Bypass -File `"$($Config.ElevatorPath)`" -ToolUrl `"$($Tool.url)`" -Path `"%V`""
             }
             else {
-                Set-ItemProperty -Path $itemKey -Name 'MUIVerb' -Value $tool.name
-                $normalCmd = "powershell.exe -NoExit -ExecutionPolicy Bypass -File `"$($Config.LauncherPath)`" -ToolUrl `"$($tool.url)`" -Path `"%V`""
-                Set-Item -Path $cmdKey -Value $normalCmd
+                $cmd = "powershell.exe -NoExit -ExecutionPolicy Bypass -File `"$($Config.LauncherPath)`" -ToolUrl `"$($Tool.url)`" -Path `"%V`""
             }
+            Set-Item -Path $cmdKey -Value $cmd
+            return $itemKey
+        }
+        $lastToolKey = $null
+        # --- sub-menus (tools with a 'group'), in order of first appearance ---
+        # Explorer shows at most 16 entries per static cascading menu, so
+        # grouping is what lets the list grow. Each sub-menu is a nested
+        # cascade: MUIVerb + empty SubCommands + its own shell key.
+        $groups = @($Tools | Where-Object { $_.group } | ForEach-Object { $_.group } | Select-Object -Unique)
+        foreach ($group in $groups) {
+            $safeGroup = ($group -replace '[^a-zA-Z0-9]', '')
+            $groupKey = "$shellKey\{0:D2}_Group_{1}" -f $menuIndex, $safeGroup
+            New-Item -Path $groupKey -Force | Out-Null
+            Set-ItemProperty -Path $groupKey -Name 'MUIVerb' -Value $group
+            Set-ItemProperty -Path $groupKey -Name 'Icon' -Value $Config.Icon
+            Set-ItemProperty -Path $groupKey -Name 'SubCommands' -Value ''
+            $menuIndex++
+            $lastToolKey = $groupKey
+            $groupShell = "$groupKey\shell"
+            New-Item -Path $groupShell -Force | Out-Null
+            $subIndex = 0
+            foreach ($tool in ($Tools | Where-Object { $_.group -eq $group })) {
+                New-ToolEntry -ParentShell $groupShell -Index $subIndex -Tool $tool | Out-Null
+                $subIndex++
+            }
+        }
+        # --- ungrouped tools, top level ---
+        foreach ($tool in ($Tools | Where-Object { -not $_.group })) {
+            $lastToolKey = New-ToolEntry -ParentShell $shellKey -Index $menuIndex -Tool $tool
+            $menuIndex++
         }
         # ECF_SEPARATORAFTER on the last tool - divider between the tools
         # and the Refresh/Remove management entries.
