@@ -3,10 +3,10 @@
 # ============================================================
 # Windows Update toolkit. Run with no arguments for a menu:
 #
-#   1) Reset Windows Update + disk cleanup
-#   2) Same as 1, plus DISM component store cleanup (slow)
-#   3) Hide an update by KB
-#   4) Unhide an update by KB
+#   1) Reset Windows Update - then asks whether to run the
+#      disk cleanup stage, and whether to include DISM
+#   2) Hide an update by KB
+#   3) Unhide an update by KB
 #
 # RESET
 #   Phase 1 stops the services that hold the update cache
@@ -17,7 +17,8 @@
 #     cryptsvc         -> catroot2
 #     dosvc            -> Delivery Optimization (cleared in
 #                         phase 2, needs dosvc running)
-#   Phase 2 reclaims disk space with services back up:
+#   Phase 2 (asked y/n from the menu) reclaims disk space
+#   with services back up:
 #   Delivery Optimization cache, Windows + per-user temp
 #   folders, crash dumps, WER report queues, and optionally a
 #   DISM component store cleanup.
@@ -44,7 +45,7 @@
 # USAGE:
 #   irm wu.vcc.net | iex                  menu
 #   .\wu-toolkit.ps1                      menu
-#   .\wu-toolkit.ps1 -Action Reset        reset, no menu
+#   .\wu-toolkit.ps1 -Action Reset        reset + cleanup, no prompts
 #   .\wu-toolkit.ps1 -Action Reset -ComponentCleanup
 #   .\wu-toolkit.ps1 -Action Reset -TempAgeHours 0
 #   .\wu-toolkit.ps1 -Action Hide -KB 5129195
@@ -56,6 +57,11 @@
 #     & ([scriptblock]::Create((irm wu.vcc.net))) -Action Hide -KB 5129195
 #
 # CHANGELOG (newest first):
+#   v1.2 - Menu simplified to Reset / Hide / Unhide. Disk cleanup is
+#          now a stage of Reset: after the services restart it asks
+#          [Y/n] to clean, then [y/N] for DISM. -Action Reset still
+#          runs cleanup without prompting (DISM with
+#          -ComponentCleanup). Cleanup moved to Invoke-DiskCleanup.
 #   v1.1 - Fixed "attribute cannot be added because variable Action
 #          ... would no longer be valid" under irm | iex. Dropped
 #          [ValidateSet] on -Action; the value is checked in MAIN.
@@ -89,7 +95,7 @@ param(
 # ============================================================
 # CONFIG
 # ============================================================
-$ScriptVersion   = "1.1"
+$ScriptVersion   = "1.2"
 $ClearCrashDumps = $true          # MEMORY.DMP, Minidump, LiveKernelReports, WER queues
 
 # Stop order. usosvc first - it can trigger wuauserv back up.
@@ -259,10 +265,92 @@ function Clear-Folder {
 }
 
 # ============================================================
+# ACTION: DISK CLEANUP (stage of reset, runs with services up)
+# ============================================================
+function Invoke-DiskCleanup {
+    param([switch]$ComponentCleanup)
+
+    Write-Section "Disk Cleanup"
+
+    # Delivery Optimization cache - the cmdlet talks to dosvc, so
+    # this runs after restart rather than against a fixed path.
+    if (Get-Command -Name Delete-DeliveryOptimizationCache -ErrorAction SilentlyContinue) {
+        try {
+            Delete-DeliveryOptimizationCache -Force -ErrorAction Stop | Out-Null
+            Write-Status "Cleared Delivery Optimization cache" "Success"
+        }
+        catch {
+            Write-Status "Could not clear Delivery Optimization cache: $($_.Exception.Message)" "Warn"
+        }
+    }
+
+    # Leftover .bak copies from Reset-WindowsUpdate v1.0/v1.1 runs.
+    Clear-Folder -Path "$env:SystemRoot\SoftwareDistribution.bak" -RemoveFolder
+    Clear-Folder -Path "$env:SystemRoot\System32\catroot2.bak" -RemoveFolder
+
+    # Temp folders
+    if ($TempAgeHours -gt 0) {
+        Write-Status "Temp: leaving files modified in the last $TempAgeHours hour(s)" "Info"
+    }
+
+    $tempPaths = @("$env:SystemRoot\Temp")
+    $tempPaths += @(Get-CimInstance -ClassName Win32_UserProfile -ErrorAction SilentlyContinue |
+        Where-Object { -not $_.Special -and $_.LocalPath } |
+        ForEach-Object { Join-Path $_.LocalPath "AppData\Local\Temp" })
+
+    foreach ($path in $tempPaths) {
+        Clear-Folder -Path $path -AgeHours $TempAgeHours
+    }
+
+    # Crash dumps + error reports
+    if ($ClearCrashDumps) {
+        $dumpFile = "$env:SystemRoot\MEMORY.DMP"
+        if (Test-Path -LiteralPath $dumpFile) {
+            $len = (Get-Item -LiteralPath $dumpFile -Force).Length
+            Remove-Item -LiteralPath $dumpFile -Force -ErrorAction SilentlyContinue
+            if (Test-Path -LiteralPath $dumpFile) {
+                Write-Status "Could not delete $dumpFile" "Warn"
+            }
+            else {
+                Write-Status "Deleted $dumpFile - $(Format-Size $len)" "Success"
+            }
+        }
+
+        $dumpFolders = @(
+            "$env:SystemRoot\Minidump",
+            "$env:SystemRoot\LiveKernelReports",
+            "$env:ProgramData\Microsoft\Windows\WER\ReportArchive",
+            "$env:ProgramData\Microsoft\Windows\WER\ReportQueue",
+            "$env:ProgramData\Microsoft\Windows\WER\Temp"
+        )
+        foreach ($path in $dumpFolders) {
+            Clear-Folder -Path $path
+        }
+    }
+
+    # Component store (optional)
+    if ($ComponentCleanup) {
+        # Removes superseded WinSxS components. Installed updates stay
+        # uninstallable (no /ResetBase).
+        Write-Status "Running DISM StartComponentCleanup - can take 5-20 minutes..." "Info"
+        & dism.exe /Online /Cleanup-Image /StartComponentCleanup | Out-Null
+        if ($LASTEXITCODE -eq 0) {
+            Write-Status "Component store cleanup complete" "Success"
+        }
+        else {
+            Write-Status "DISM exited with code $LASTEXITCODE" "Warn"
+        }
+    }
+}
+
+# ============================================================
 # ACTION: RESET
 # ============================================================
 function Invoke-Reset {
-    param([switch]$ComponentCleanup)
+    param(
+        [switch]$Prompt,              # menu run: ask before disk cleanup
+        [switch]$ComponentCleanup     # -Action run: include DISM
+    )
 
     Write-Section "Reset: Pre-flight"
 
@@ -345,76 +433,22 @@ function Invoke-Reset {
     }
 
     # ---------- Phase 2: disk cleanup ----------
-    Write-Section "Disk Cleanup"
-
-    # Delivery Optimization cache - the cmdlet talks to dosvc, so
-    # this runs after restart rather than against a fixed path.
-    if (Get-Command -Name Delete-DeliveryOptimizationCache -ErrorAction SilentlyContinue) {
-        try {
-            Delete-DeliveryOptimizationCache -Force -ErrorAction Stop | Out-Null
-            Write-Status "Cleared Delivery Optimization cache" "Success"
-        }
-        catch {
-            Write-Status "Could not clear Delivery Optimization cache: $($_.Exception.Message)" "Warn"
-        }
-    }
-
-    # Leftover .bak copies from Reset-WindowsUpdate v1.0/v1.1 runs.
-    Clear-Folder -Path "$env:SystemRoot\SoftwareDistribution.bak" -RemoveFolder
-    Clear-Folder -Path "$env:SystemRoot\System32\catroot2.bak" -RemoveFolder
-
-    # Temp folders
-    if ($TempAgeHours -gt 0) {
-        Write-Status "Temp: leaving files modified in the last $TempAgeHours hour(s)" "Info"
-    }
-
-    $tempPaths = @("$env:SystemRoot\Temp")
-    $tempPaths += @(Get-CimInstance -ClassName Win32_UserProfile -ErrorAction SilentlyContinue |
-        Where-Object { -not $_.Special -and $_.LocalPath } |
-        ForEach-Object { Join-Path $_.LocalPath "AppData\Local\Temp" })
-
-    foreach ($path in $tempPaths) {
-        Clear-Folder -Path $path -AgeHours $TempAgeHours
-    }
-
-    # Crash dumps + error reports
-    if ($ClearCrashDumps) {
-        $dumpFile = "$env:SystemRoot\MEMORY.DMP"
-        if (Test-Path -LiteralPath $dumpFile) {
-            $len = (Get-Item -LiteralPath $dumpFile -Force).Length
-            Remove-Item -LiteralPath $dumpFile -Force -ErrorAction SilentlyContinue
-            if (Test-Path -LiteralPath $dumpFile) {
-                Write-Status "Could not delete $dumpFile" "Warn"
-            }
-            else {
-                Write-Status "Deleted $dumpFile - $(Format-Size $len)" "Success"
-            }
-        }
-
-        $dumpFolders = @(
-            "$env:SystemRoot\Minidump",
-            "$env:SystemRoot\LiveKernelReports",
-            "$env:ProgramData\Microsoft\Windows\WER\ReportArchive",
-            "$env:ProgramData\Microsoft\Windows\WER\ReportQueue",
-            "$env:ProgramData\Microsoft\Windows\WER\Temp"
-        )
-        foreach ($path in $dumpFolders) {
-            Clear-Folder -Path $path
+    # Menu run asks; -Action Reset always cleans (DISM only with
+    # -ComponentCleanup) so unattended runs never wait on input.
+    $doCleanup = $true
+    $doDism    = [bool]$ComponentCleanup
+    if ($Prompt) {
+        Write-Host ""
+        $answer    = Read-Host "Clear temp folders, crash dumps and the Delivery Optimization cache? [Y/n]"
+        $doCleanup = (-not $answer) -or ($answer -match '^(y|yes)$')
+        if ($doCleanup) {
+            $answer = Read-Host "Also run DISM component store cleanup (5-20 min)? [y/N]"
+            $doDism = $answer -match '^(y|yes)$'
         }
     }
 
-    # Component store (optional)
-    if ($ComponentCleanup) {
-        # Removes superseded WinSxS components. Installed updates stay
-        # uninstallable (no /ResetBase).
-        Write-Status "Running DISM StartComponentCleanup - can take 5-20 minutes..." "Info"
-        & dism.exe /Online /Cleanup-Image /StartComponentCleanup | Out-Null
-        if ($LASTEXITCODE -eq 0) {
-            Write-Status "Component store cleanup complete" "Success"
-        }
-        else {
-            Write-Status "DISM exited with code $LASTEXITCODE" "Warn"
-        }
+    if ($doCleanup) {
+        Invoke-DiskCleanup -ComponentCleanup:$doDism
     }
 
     # ---------- Summary ----------
@@ -551,21 +585,19 @@ if ($Action) {
 $quit = $false
 while (-not $quit) {
     Write-Host ""
-    Write-Host "  1) Reset Windows Update + disk cleanup" -ForegroundColor White
-    Write-Host "  2) Reset + DISM component cleanup (slow)" -ForegroundColor White
-    Write-Host "  3) Hide an update (KB)" -ForegroundColor White
-    Write-Host "  4) Unhide an update (KB)" -ForegroundColor White
+    Write-Host "  1) Reset Windows Update" -ForegroundColor White
+    Write-Host "  2) Hide an update (KB)" -ForegroundColor White
+    Write-Host "  3) Unhide an update (KB)" -ForegroundColor White
     Write-Host "  Q) Quit" -ForegroundColor White
     Write-Host ""
 
     $choice = "$(Read-Host 'Select')".Trim().ToUpper()
     switch ($choice) {
-        "1"     { Invoke-Reset }
-        "2"     { Invoke-Reset -ComponentCleanup }
-        "3"     { Invoke-KBVisibility }
-        "4"     { Invoke-KBVisibility -Unhide }
+        "1"     { Invoke-Reset -Prompt }
+        "2"     { Invoke-KBVisibility }
+        "3"     { Invoke-KBVisibility -Unhide }
         "Q"     { $quit = $true }
-        default { Write-Status "Pick 1-4 or Q." "Warn" }
+        default { Write-Status "Pick 1-3 or Q." "Warn" }
     }
 }
 
