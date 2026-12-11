@@ -1,5 +1,5 @@
 # ============================================================================
-# Backup-GYBMailboxes.ps1 v3.2
+# Backup-GYBMailboxes.ps1 v3.3
 # ----------------------------------------------------------------------------
 # All-in-one setup + runner for GYB (Got Your Back): backs up Google Workspace
 # mailboxes using a domain-wide-delegated service account (no per-mailbox
@@ -15,7 +15,9 @@
 #   3. Test-authenticates against one mailbox before doing real work.
 #   4. Backs up each mailbox you give it, one GYB folder per user, with a
 #      log file and a pass/fail summary at the end.
-#   5. Restore mode: lists the backups you've made, lets you pair each one
+#   5. Gmail backup: backs up personal Gmail accounts through a one-time
+#      browser sign-in per account.
+#   6. Restore mode: lists the backups you've made, lets you pair each one
 #      with a personal Gmail or Workspace account (optionally adding a label),
 #      signs those accounts in up front, checks free space, then restores
 #      them in turn.
@@ -57,9 +59,16 @@
 #   .\Backup-GYBMailboxes.ps1 -Help
 #       Show this usage block and exit.
 #
+# BACK UP PERSONAL GMAIL
+#   .\Backup-GYBMailboxes.ps1 -Mode GmailBackup
+#       (or option 2 at the start) Pick signed-in Gmail accounts or type new
+#       ones; new or expired sign-ins are done up front, then each is backed
+#       up like a Workspace mailbox. Uses the same one-time sign-in setup as
+#       restores (below).
+#
 # RESTORE TO GMAIL OR WORKSPACE
 #   .\Backup-GYBMailboxes.ps1 -Mode Restore
-#       (or choose option 2 at the start of an interactive run)
+#       (or choose option 3 at the start of an interactive run)
 #       Lists backups from every folder you've backed up to, then for each one
 #       you pick asks which Gmail account to restore into and an optional label
 #       to add. Original labels (Inbox, Sent, etc.) are always kept. Accounts
@@ -86,6 +95,15 @@
 #   keeps (GYB, key, logs, scratch files) lives under %LOCALAPPDATA%\EdgeTools.
 #
 # CHANGELOG (newest first)
+#   3.3  Back up personal Gmail accounts too (start menu option 2, or -Mode
+#        GmailBackup), using the same saved browser sign-ins as restores.
+#        Sign-ins now ask for GYB's "Backup And Restore" permission so one
+#        sign-in does both; older restore-only sign-ins are redone when first
+#        used for a backup. Messages Google skips with "service unavailable"
+#        (503) errors are now counted on the progress line instead of
+#        flooding the screen, and a mailbox that finished with skipped
+#        messages is run once more automatically to pick them up. The start
+#        menu is now 1) Workspace backup 2) Gmail backup 3) Restore.
 #   3.2  Restores can now go into Google Workspace accounts as well as
 #        personal Gmail: an address in a Workspace domain set up here restores
 #        through that domain's service account, and an unknown domain can be
@@ -232,7 +250,7 @@ param(
     [switch]$Help
 )
 
-$ScriptVersion = '3.2'
+$ScriptVersion = '3.3'
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 # How we were launched decides how we finish. A saved .ps1 can safely "exit" with a code
@@ -245,6 +263,8 @@ $BoundParamNames     = @($PSBoundParameters.Keys)
 $script:GybExitCode  = 0
 $script:DirectoryPullWorked = $false
 $script:LastDirectoryAdmin  = $null
+$script:StreamSkipped       = 0
+$script:LastProgressLine    = ''
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -293,7 +313,7 @@ function Write-Check {
 function Show-Usage {
     Write-Host @"
 Backup-GYBMailboxes.ps1 v$ScriptVersion
-GYB installer + Workspace mailbox backups + restores into Gmail or Workspace
+GYB installer + Workspace and Gmail backups + restores into Gmail or Workspace
 
   .\Backup-GYBMailboxes.ps1
       Interactive: install GYB if needed, run setup wizard if needed,
@@ -305,6 +325,7 @@ GYB installer + Workspace mailbox backups + restores into Gmail or Workspace
   .\Backup-GYBMailboxes.ps1 -Domain example.com -PullFromDirectory
   .\Backup-GYBMailboxes.ps1 -SkipBackup
   .\Backup-GYBMailboxes.ps1 -Reauthorize
+  .\Backup-GYBMailboxes.ps1 -Mode GmailBackup
   .\Backup-GYBMailboxes.ps1 -Mode Restore
   .\Backup-GYBMailboxes.ps1 -Help
 
@@ -313,7 +334,7 @@ Remote (no saved copy):
   & ([scriptblock]::Create((irm gyb.vcc.net))) -PullFromDirectory -DirectoryAdmin admin@domain.com
 
 Parameters:
-  -Mode               Backup or Restore (asked at the start if left out; any
+  -Mode               Backup, GmailBackup or Restore (asked at the start if left out; any
                        backup-only parameter below implies Backup)
   -Domain             Workspace domain to use (picks or creates its folder
                        under %LOCALAPPDATA%\EdgeTools\gyb-domains without asking)
@@ -1130,13 +1151,31 @@ function Write-GYBOutputLine {
     # "backed up N of M messages", "restoring N messages (x/y)") into one overwritten
     # status line, while milestone/stage lines ("Using backup folder...", "GYB needs
     # to...") still print normally. $InProgress tracks whether the cursor is mid-overwrite.
+    # Messages Google refuses mid-run (GYB prints "<HttpError 503 ...>" while backing up, or
+    # "ERROR: ... Skipping message restore." while restoring) are counted in
+    # $script:StreamSkipped and shown on the progress line rather than printed; GYB's own
+    # retry chatter ("Temp error ... Backing off", "attempt 1/10") is hidden the same way.
+    # The log file still gets every line.
     param([string]$Line, [ref]$InProgress)
 
     if ([string]::IsNullOrWhiteSpace($Line)) { return }
     $Line = $Line.Trim()
 
-    if ($Line -match '^(Got \d+ Message IDs|back(ed|ing) up \d+ of \d+ messages|restor(ing|ed) .*\(\d+/\d+\))$') {
-        Write-Host ("`r" + $Line.PadRight(80)) -NoNewline
+    $isProgress = $Line -match '^(Got \d+ Message IDs|back(ed|ing) up \d+ of \d+ messages|refreshed \d+ of \d+ messages|restor(ing|ed) .*\(\d+/\d+\))$'
+    if ($Line -match '^<HttpError \d+' -or $Line -match 'Skipping message restore') {
+        $script:StreamSkipped++
+        $Line = $script:LastProgressLine
+        $isProgress = $true
+    } elseif ($Line -match '^(Temp error|attempt \d+/\d+)') {
+        return
+    } elseif ($isProgress) {
+        $script:LastProgressLine = $Line
+    }
+
+    if ($isProgress) {
+        $shown = $Line
+        if ($script:StreamSkipped -gt 0) { $shown += "  - Google busy, $($script:StreamSkipped) skipped" }
+        Write-Host ("`r" + $shown.PadRight(80)) -NoNewline
         $InProgress.Value = $true
     } else {
         if ($InProgress.Value) {
@@ -1154,6 +1193,8 @@ function Invoke-GYBStreamed {
     param([string]$GybExe, [string[]]$Arguments, [string]$LogFile)
 
     $inProgress = $false
+    $script:StreamSkipped = 0
+    $script:LastProgressLine = ''
     & $GybExe @Arguments 2>&1 |
         Tee-Object -FilePath $LogFile -Append |
         ForEach-Object {
@@ -1173,6 +1214,21 @@ function Invoke-GYBStreamed {
     return $code
 }
 
+function Invoke-GYBWithRerun {
+    # Runs GYB once; if it finished but Google skipped some messages (503s and the like), runs
+    # it once more - GYB only redoes what's missing, so the second pass is short. Returns
+    # @{ ExitCode; Skipped } where Skipped is what was still skipped after the last pass.
+    param([string]$GybExe, [string[]]$Arguments, [string]$LogFile, [string]$What)
+    $code = Invoke-GYBStreamed -GybExe $GybExe -Arguments $Arguments -LogFile $LogFile
+    $skipped = $script:StreamSkipped
+    if ($code -eq 0 -and $skipped -gt 0) {
+        Write-Status "$skipped messages were skipped while Google was busy - running $What once more to pick them up" Warn
+        $code = Invoke-GYBStreamed -GybExe $GybExe -Arguments $Arguments -LogFile $LogFile
+        $skipped = $script:StreamSkipped
+    }
+    return @{ ExitCode = $code; Skipped = $skipped }
+}
+
 function Write-RunSummary {
     # Prints the end-of-run table. Row by row rather than via Format-Table, which can come out
     # blank when the console width can't be detected (seen when output is redirected or run
@@ -1181,10 +1237,10 @@ function Write-RunSummary {
     Write-Host ''
     Write-Status '=== Summary ===' Info
     $width = [Math]::Max($ItemHeader.Length, ($Results | ForEach-Object { $_.Item.Length } | Measure-Object -Maximum).Maximum)
-    Write-Host ("  {0,-$width}  {1,-6}  {2}" -f $ItemHeader, 'Status', 'Elapsed')
+    Write-Host ("  {0,-$width}  {1,-7}  {2}" -f $ItemHeader, 'Status', 'Elapsed')
     foreach ($r in $Results) {
-        $color = if ($r.Status -eq 'OK') { 'Green' } else { 'Red' }
-        Write-Host ("  {0,-$width}  {1,-6}  {2}" -f $r.Item, $r.Status, $r.Elapsed) -ForegroundColor $color
+        $color = switch ($r.Status) { 'OK' { 'Green' } 'PARTIAL' { 'Yellow' } default { 'Red' } }
+        Write-Host ("  {0,-$width}  {1,-7}  {2}" -f $r.Item, $r.Status, $r.Elapsed) -ForegroundColor $color
     }
     Write-Host ''
 }
@@ -1205,7 +1261,8 @@ function Add-BackupRoot {
 }
 
 function Invoke-GYBBackups {
-    param([string]$GybExe, [string[]]$MailboxList, [string]$BackupRoot, [string]$ConfigFolder)
+    # -Personal backs up through saved Gmail sign-ins instead of a domain's service account.
+    param([string]$GybExe, [string[]]$MailboxList, [string]$BackupRoot, [string]$ConfigFolder, [switch]$Personal)
 
     New-Item -ItemType Directory -Path $BackupRoot -Force | Out-Null
     Add-BackupRoot -Root $BackupRoot
@@ -1222,12 +1279,18 @@ function Invoke-GYBBackups {
 
         $folder = Join-Path $BackupRoot "GYB-GMail-Backup-$mailbox"
         $start = Get-Date
-        $exitCode = Invoke-GYBStreamed -GybExe $GybExe -LogFile $logFile -Arguments @(
-            '--email', $mailbox, '--service-account', '--config-folder', $ConfigFolder,
-            '--action', 'backup', '--local-folder', $folder)
+        $gybArgs = @('--email', $mailbox)
+        if (-not $Personal) { $gybArgs += '--service-account' }
+        $gybArgs += @('--config-folder', $ConfigFolder, '--action', 'backup', '--local-folder', $folder)
+        $run = Invoke-GYBWithRerun -GybExe $GybExe -Arguments $gybArgs -LogFile $logFile -What 'this mailbox'
+        $exitCode = $run.ExitCode
         $elapsed = (Get-Date) - $start
 
-        if ($exitCode -eq 0) {
+        if ($exitCode -eq 0 -and $run.Skipped -gt 0) {
+            Write-Status "$mailbox finished with $($run.Skipped) messages still skipped (Google busy) - run it again later to pick them up" Warn
+            $status = 'PARTIAL'
+            $script:GybExitCode = 1
+        } elseif ($exitCode -eq 0) {
             Write-Status "$mailbox done in $([int]$elapsed.TotalMinutes)m $($elapsed.Seconds)s" Success
             $status = 'OK'
         } else {
@@ -1245,9 +1308,9 @@ function Invoke-GYBBackups {
 
     Write-RunSummary -Results $results -ItemHeader 'Mailbox'
 
-    $failCount = @($results | Where-Object { $_.Status -eq 'FAILED' }).Count
+    $failCount = @($results | Where-Object { $_.Status -ne 'OK' }).Count
     if ($failCount -gt 0) {
-        Write-Status "$failCount of $($results.Count) mailboxes failed - just re-run the script, GYB backups are incremental so it'll pick up where it left off" Warn
+        Write-Status "$failCount of $($results.Count) mailboxes didn't finish cleanly - just re-run the script, GYB backups are incremental so it'll pick up where it left off" Warn
     } else {
         Write-Status "All $($results.Count) mailboxes backed up successfully" Success
     }
@@ -1454,7 +1517,7 @@ function Test-PersonalSignIn {
     }
     try {
         $resp = Invoke-RestMethod -Uri 'https://oauth2.googleapis.com/token' -Method Post -Body $body -ErrorAction Stop
-        return @{ State = 'Valid'; Token = $resp.access_token }
+        return @{ State = 'Valid'; Token = $resp.access_token; Scope = "$($resp.scope)" }
     } catch {
         $text = Get-HttpErrorBody -ErrorRecord $_
         if ($text) {
@@ -1479,6 +1542,58 @@ function Get-GmailStorage {
     } catch { return $null }
 }
 
+function Test-PersonalScope {
+    # Whether a sign-in's granted permissions (Google returns them with every token refresh)
+    # allow backups or restores. Restore-only sign-ins (gmail.insert) can't back up.
+    # An empty scope string means Google didn't say, so it's given the benefit of the doubt.
+    param([string]$Scope, [ValidateSet('Backup', 'Restore')][string]$Need)
+    if (-not $Scope) { return $true }
+    $full = $Scope -match 'mail\.google\.com/|gmail\.modify'
+    if ($Need -eq 'Backup') { return ($full -or $Scope -match 'gmail\.readonly') }
+    return ($full -or $Scope -match 'gmail\.insert')
+}
+
+function Confirm-PersonalAccess {
+    # Makes sure each Gmail address has a working sign-in with the permission needed, signing
+    # in new, expired or under-permissioned accounts now so the long runs afterwards can go
+    # unattended. Returns @{ Tokens = @{address = access token}; Failed = @(addresses) }.
+    param([string]$GybExe, [string]$PersonalDir, [string[]]$Emails, [ValidateSet('Backup', 'Restore')][string]$Need)
+    $tokens = @{}
+    $failed = @()
+    foreach ($t in $Emails) {
+        $check = Test-PersonalSignIn -PersonalDir $PersonalDir -Email $t
+        $needSignIn = $false
+        $renewing = $false
+        switch ($check.State) {
+            'Valid' {
+                if (Test-PersonalScope -Scope $check.Scope -Need $Need) {
+                    Write-Check 'Gmail sign-in' "$t signed in"; $tokens[$t] = $check.Token
+                } else {
+                    Write-Check 'Gmail sign-in' "$t - signed in for restores only, signing in again with backup permission" 'Warn'
+                    $needSignIn = $true; $renewing = $true
+                }
+            }
+            'Unknown' { Write-Check 'Gmail sign-in' "$t - couldn't confirm with Google, continuing" 'Warn' }
+            'Expired' {
+                Write-Check 'Gmail sign-in' "$t - saved sign-in has expired, signing in again" 'Warn'
+                $needSignIn = $true; $renewing = $true
+            }
+            'Missing' { $needSignIn = $true }
+        }
+        if ($needSignIn) {
+            $cfg = Join-Path $PersonalDir "$t.cfg"
+            if (Test-Path $cfg) { Move-Item -Path $cfg -Destination "$cfg.old" -Force }
+            if (-not (Get-PersonalClient -PersonalDir $PersonalDir)) { Invoke-PersonalClientSetup -PersonalDir $PersonalDir }
+            if (Invoke-PersonalSignIn -GybExe $GybExe -PersonalDir $PersonalDir -Email $t -AlreadyTestUser:$renewing) {
+                $tokens[$t] = (Test-PersonalSignIn -PersonalDir $PersonalDir -Email $t).Token
+            } else {
+                $failed += $t
+            }
+        }
+    }
+    return @{ Tokens = $tokens; Failed = $failed }
+}
+
 function Invoke-PersonalSignIn {
     # Adds the account as a test user, then hands the console to GYB for its permissions
     # menu and browser sign-in. GYB writes <address>.cfg when it succeeds.
@@ -1500,7 +1615,7 @@ function Invoke-PersonalSignIn {
 
     Write-Host ''
     Write-Host '  Next GYB shows a menu of permissions. Type each number and press Enter:'
-    Write-Host '    2   Gmail Restore Only'
+    Write-Host '    0   Gmail Backup And Restore (one sign-in covers both)'
     Write-Host '    5   turns OFF Groups Restore (personal accounts don''t have it)'
     Write-Host '    7   Continue   (leave 6, Storage Quota, on - it powers the free-space check)'
     Write-Host "  Then a browser opens. Sign in as $Email, click Continue on 'Google hasn't"
@@ -1772,30 +1887,11 @@ function Invoke-RestoreFlow {
     }
 
     # Personal targets: saved browser sign-ins, renewed or created as needed.
-    foreach ($t in @($pairs | Where-Object { $_.Kind -eq 'Personal' } | ForEach-Object { $_.Target } | Select-Object -Unique)) {
-        $check = Test-PersonalSignIn -PersonalDir $personalDir -Email $t
-        $needSignIn = $false
-        $renewing = $false
-        switch ($check.State) {
-            'Valid'   { Write-Check 'Gmail sign-in' "$t signed in"; $tokens[$t] = $check.Token }
-            'Unknown' { Write-Check 'Gmail sign-in' "$t - couldn't confirm with Google, continuing" 'Warn' }
-            'Expired' {
-                Write-Check 'Gmail sign-in' "$t - saved sign-in has expired, signing in again" 'Warn'
-                $cfg = Join-Path $personalDir "$t.cfg"
-                Move-Item -Path $cfg -Destination "$cfg.expired" -Force
-                $needSignIn = $true
-                $renewing = $true
-            }
-            'Missing' { $needSignIn = $true }
-        }
-        if ($needSignIn) {
-            if (-not (Get-PersonalClient -PersonalDir $personalDir)) { Invoke-PersonalClientSetup -PersonalDir $personalDir }
-            if (Invoke-PersonalSignIn -GybExe $GybExe -PersonalDir $personalDir -Email $t -AlreadyTestUser:$renewing) {
-                $tokens[$t] = (Test-PersonalSignIn -PersonalDir $personalDir -Email $t).Token
-            } else {
-                $failedTargets += $t
-            }
-        }
+    $personalTargets = @($pairs | Where-Object { $_.Kind -eq 'Personal' } | ForEach-Object { $_.Target } | Select-Object -Unique)
+    if ($personalTargets.Count -gt 0) {
+        $access = Confirm-PersonalAccess -GybExe $GybExe -PersonalDir $personalDir -Emails $personalTargets -Need 'Restore'
+        foreach ($k in $access.Tokens.Keys) { $tokens[$k] = $access.Tokens[$k] }
+        $failedTargets += $access.Failed
     }
     if ($failedTargets.Count -gt 0) {
         Write-Status "Skipping restores into $($failedTargets -join ', ') - access couldn't be confirmed. Re-run to try again." Warn
@@ -1864,10 +1960,15 @@ function Invoke-RestoreFlow {
         if ($p.Label) { $gybArgs += @('--label-restored', $p.Label) }
 
         $start = Get-Date
-        $exitCode = Invoke-GYBStreamed -GybExe $GybExe -Arguments $gybArgs -LogFile $logFile
+        $run = Invoke-GYBWithRerun -GybExe $GybExe -Arguments $gybArgs -LogFile $logFile -What 'this restore'
+        $exitCode = $run.ExitCode
         $elapsed = (Get-Date) - $start
 
-        if ($exitCode -eq 0) {
+        if ($exitCode -eq 0 -and $run.Skipped -gt 0) {
+            Write-Status "Finished with $($run.Skipped) messages still skipped - run it again later; GYB resumes and only sends what's missing" Warn
+            $status = 'PARTIAL'
+            $script:GybExitCode = 1
+        } elseif ($exitCode -eq 0) {
             Write-Status "Done in $([int]$elapsed.TotalMinutes)m $($elapsed.Seconds)s" Success
             $status = 'OK'
         } else {
@@ -1883,9 +1984,9 @@ function Invoke-RestoreFlow {
     }
 
     Write-RunSummary -Results $results -ItemHeader 'Restore'
-    $failCount = @($results | Where-Object { $_.Status -eq 'FAILED' }).Count
+    $failCount = @($results | Where-Object { $_.Status -ne 'OK' }).Count
     if ($failCount -gt 0) {
-        Write-Status "$failCount of $($results.Count) restores failed - re-run and pick the same backups and accounts; GYB resumes where it stopped" Warn
+        Write-Status "$failCount of $($results.Count) restores didn't finish cleanly - re-run and pick the same backups and accounts; GYB resumes where it stopped" Warn
     } else {
         Write-Status "All $($results.Count) restores finished" Success
     }
@@ -1938,8 +2039,12 @@ function Resolve-RunMode {
     # -Mode wins; any backup-only parameter means Backup (keeps existing scheduled tasks and
     # shortcuts working unchanged); otherwise ask.
     if ($Mode) {
-        if ($Mode -in @('Backup', 'Restore')) { return (Get-Culture).TextInfo.ToTitleCase($Mode.ToLowerInvariant()) }
-        throw "-Mode must be Backup or Restore (got '$Mode')"
+        switch -Regex ($Mode) {
+            '^backup$'                 { return 'Backup' }
+            '^(gmailbackup|gmail)$'    { return 'GmailBackup' }
+            '^restore$'                { return 'Restore' }
+        }
+        throw "-Mode must be Backup, GmailBackup or Restore (got '$Mode')"
     }
     $backupOnly = @('Mailboxes', 'MailboxListPath', 'PullFromDirectory', 'Domain', 'SkipBackup', 'Reauthorize', 'DirectoryAdmin', 'TestMailbox')
     if (@($BoundParamNames | Where-Object { $backupOnly -contains $_ }).Count -gt 0) { return 'Backup' }
@@ -1947,13 +2052,68 @@ function Resolve-RunMode {
     Write-Host ''
     Write-Status 'What do you want to do?' Info
     Write-Host '    1) Back up Workspace mailboxes'
-    Write-Host '    2) Restore backups into Gmail accounts'
+    Write-Host '    2) Back up personal Gmail accounts'
+    Write-Host '    3) Restore backups into Gmail or Workspace accounts'
     while ($true) {
         $choice = (Read-Host 'Choose [1]').Trim()
         if (-not $choice -or $choice -eq '1') { return 'Backup' }
-        if ($choice -eq '2') { return 'Restore' }
-        Write-Status 'Enter 1 or 2' Warn
+        if ($choice -eq '2') { return 'GmailBackup' }
+        if ($choice -eq '3') { return 'Restore' }
+        Write-Status 'Enter 1, 2 or 3' Warn
     }
+}
+
+function Invoke-GmailBackupFlow {
+    # Backs up personal Gmail accounts through their saved browser sign-ins.
+    param([string]$GybExe)
+
+    $personalDir = Get-PersonalDir
+    New-Item -ItemType Directory -Path $personalDir -Force | Out-Null
+    $accounts = @(Get-PersonalAccounts -PersonalDir $personalDir)
+
+    # 1. Which accounts: numbers from the signed-in list and/or typed addresses
+    Write-Host ''
+    if ($accounts.Count -gt 0) {
+        Write-Status 'Gmail accounts already signed in:' Info
+        for ($i = 0; $i -lt $accounts.Count; $i++) { Write-Host ('  {0,3}) {1}' -f ($i + 1), $accounts[$i]) }
+        $prompt = 'Which accounts? (numbers like 1,3 and/or addresses, comma separated)'
+    } else {
+        $prompt = 'Gmail addresses to back up (comma separated)'
+    }
+    $targets = @()
+    while ($targets.Count -eq 0) {
+        $in = (Read-Host $prompt).Trim()
+        if (-not $in) { Write-Status 'Nothing selected - no backups run' Warn; return }
+        foreach ($part in $in -split ',') {
+            $part = $part.Trim()
+            if (-not $part) { continue }
+            if ($part -match '^[^@\s]+@[^@\s]+\.[^@\s]+$') { $targets += $part.ToLowerInvariant() }
+            elseif ($part -match '\d') { $targets += @(ConvertFrom-SelectionText -Text $part -Max $accounts.Count | ForEach-Object { $accounts[$_ - 1] }) }
+            else { Write-Status "'$part' isn't a number from the list or an email address - skipped" Warn }
+        }
+        $targets = @($targets | Select-Object -Unique)
+    }
+
+    # 2. Sign-ins with backup permission, all up front
+    Write-Host ''
+    Write-Status 'Checking Gmail sign-ins' Info
+    $access = Confirm-PersonalAccess -GybExe $GybExe -PersonalDir $personalDir -Emails $targets -Need 'Backup'
+    if ($access.Failed.Count -gt 0) {
+        Write-Status "Skipping $($access.Failed -join ', ') - sign-in didn't complete. Re-run to try again." Warn
+        $script:GybExitCode = 1
+        $targets = @($targets | Where-Object { $access.Failed -notcontains $_ })
+        if ($targets.Count -eq 0) { return }
+    }
+
+    # 3. Where to save, then back up
+    $destination = $BackupRoot
+    if (-not $BackupRootWasPassed) {
+        Write-Host ''
+        $customRoot = Read-Host "Where should backups be saved? [$destination]"
+        if (-not [string]::IsNullOrWhiteSpace($customRoot)) { $destination = $customRoot.Trim('"') }
+    }
+    Write-Status "Backups will be saved under: $destination" Info
+    Invoke-GYBBackups -GybExe $GybExe -MailboxList $targets -BackupRoot $destination -ConfigFolder $personalDir -Personal
 }
 
 function Invoke-BackupFlow {
@@ -2078,6 +2238,8 @@ function Invoke-GYBBackupMain {
         $runMode = Resolve-RunMode
         if ($runMode -eq 'Restore') {
             Invoke-RestoreFlow -GybExe $gybExe
+        } elseif ($runMode -eq 'GmailBackup') {
+            Invoke-GmailBackupFlow -GybExe $gybExe
         } else {
             Invoke-BackupFlow -GybExe $gybExe
         }
