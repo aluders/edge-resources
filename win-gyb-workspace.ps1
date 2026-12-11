@@ -1,5 +1,5 @@
 # ============================================================================
-# Backup-GYBMailboxes.ps1 v3.3
+# gyb-toolkit.ps1 v3.5
 # ----------------------------------------------------------------------------
 # All-in-one setup + runner for GYB (Got Your Back): backs up Google Workspace
 # mailboxes using a domain-wide-delegated service account (no per-mailbox
@@ -33,41 +33,41 @@
 #   - Outbound HTTPS to github.com, accounts.google.com, *.googleapis.com
 #
 # USAGE
-#   .\Backup-GYBMailboxes.ps1
+#   .\gyb-toolkit.ps1
 #       Interactive. Installs GYB if needed, runs the setup wizard if
 #       needed, then prompts for mailboxes to back up.
 #
-#   .\Backup-GYBMailboxes.ps1 -Mailboxes user1@domain.com,user2@domain.com
+#   .\gyb-toolkit.ps1 -Mailboxes user1@domain.com,user2@domain.com
 #       Non-interactive mailbox list. Setup wizard still runs if not yet
 #       configured.
 #
-#   .\Backup-GYBMailboxes.ps1 -MailboxListPath C:\lists\mailboxes.txt
+#   .\gyb-toolkit.ps1 -MailboxListPath C:\lists\mailboxes.txt
 #       One address per line in the file. Blank lines and lines starting
 #       with # are ignored.
 #
-#   .\Backup-GYBMailboxes.ps1 -Domain example.com -PullFromDirectory
+#   .\gyb-toolkit.ps1 -Domain example.com -PullFromDirectory
 #       Use (or set up) the example.com domain without the domain prompt.
 #       Each Workspace domain keeps its own key and saved admin under
 #       %LOCALAPPDATA%\EdgeTools\gyb-domains\<domain>.
 #
-#   .\Backup-GYBMailboxes.ps1 -SkipBackup
+#   .\gyb-toolkit.ps1 -SkipBackup
 #       Only run prerequisite / service account setup, no backups.
 #
-#   .\Backup-GYBMailboxes.ps1 -Reauthorize
+#   .\gyb-toolkit.ps1 -Reauthorize
 #       Force the service-account wizard again even if a key already exists.
 #
-#   .\Backup-GYBMailboxes.ps1 -Help
+#   .\gyb-toolkit.ps1 -Help
 #       Show this usage block and exit.
 #
 # BACK UP PERSONAL GMAIL
-#   .\Backup-GYBMailboxes.ps1 -Mode GmailBackup
+#   .\gyb-toolkit.ps1 -Mode GmailBackup
 #       (or option 2 at the start) Pick signed-in Gmail accounts or type new
 #       ones; new or expired sign-ins are done up front, then each is backed
 #       up like a Workspace mailbox. Uses the same one-time sign-in setup as
 #       restores (below).
 #
 # RESTORE TO GMAIL OR WORKSPACE
-#   .\Backup-GYBMailboxes.ps1 -Mode Restore
+#   .\gyb-toolkit.ps1 -Mode Restore
 #       (or choose option 3 at the start of an interactive run)
 #       Lists backups from every folder you've backed up to, then for each one
 #       you pick asks which Gmail account to restore into and an optional label
@@ -95,6 +95,11 @@
 #   keeps (GYB, key, logs, scratch files) lives under %LOCALAPPDATA%\EdgeTools.
 #
 # CHANGELOG (newest first)
+#   3.5  Renamed from Backup-GYBMailboxes.ps1 to gyb-toolkit.ps1, since it now
+#        backs up and restores both Workspace and Gmail accounts.
+#   3.4  Status lines read as plain sentences ("Sleep blocked until this run
+#        finishes", "GYB is up to date") instead of a label column with the
+#        value set off to the side.
 #   3.3  Back up personal Gmail accounts too (start menu option 2, or -Mode
 #        GmailBackup), using the same saved browser sign-ins as restores.
 #        Sign-ins now ask for GYB's "Backup And Restore" permission so one
@@ -250,7 +255,7 @@ param(
     [switch]$Help
 )
 
-$ScriptVersion = '3.3'
+$ScriptVersion = '3.5'
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 # How we were launched decides how we finish. A saved .ps1 can safely "exit" with a code
@@ -298,36 +303,30 @@ public static extern uint SetThreadExecutionState(uint esFlags);
         }
         $flags = if ($On) { [uint32]2147483649 } else { [uint32]2147483648 }
         if ([EdgeTools.Power]::SetThreadExecutionState($flags) -eq 0) { throw 'call returned 0' }
-        if ($On) { Write-Check 'Sleep' 'blocked until this run finishes' }
+        if ($On) { Write-Status 'Sleep blocked until this run finishes' Success }
     } catch {
-        if ($On) { Write-Check 'Sleep' "couldn't block sleep: $($_.Exception.Message)" 'Warn' }
+        if ($On) { Write-Status "Couldn't block sleep: $($_.Exception.Message)" Warn }
     }
-}
-
-function Write-Check {
-    # One aligned checklist line, e.g. "[+] GYB            1.97 at C:\...\gyb".
-    param([string]$Label, [string]$Value, [ValidateSet('Success', 'Info', 'Warn', 'Error')][string]$Type = 'Success')
-    Write-Status ('{0,-15}{1}' -f $Label, $Value) $Type
 }
 
 function Show-Usage {
     Write-Host @"
-Backup-GYBMailboxes.ps1 v$ScriptVersion
+gyb-toolkit.ps1 v$ScriptVersion
 GYB installer + Workspace and Gmail backups + restores into Gmail or Workspace
 
-  .\Backup-GYBMailboxes.ps1
+  .\gyb-toolkit.ps1
       Interactive: install GYB if needed, run setup wizard if needed,
       then prompt for mailboxes.
 
-  .\Backup-GYBMailboxes.ps1 -Mailboxes user1@domain.com,user2@domain.com
-  .\Backup-GYBMailboxes.ps1 -MailboxListPath C:\lists\mailboxes.txt
-  .\Backup-GYBMailboxes.ps1 -PullFromDirectory -DirectoryAdmin admin@domain.com
-  .\Backup-GYBMailboxes.ps1 -Domain example.com -PullFromDirectory
-  .\Backup-GYBMailboxes.ps1 -SkipBackup
-  .\Backup-GYBMailboxes.ps1 -Reauthorize
-  .\Backup-GYBMailboxes.ps1 -Mode GmailBackup
-  .\Backup-GYBMailboxes.ps1 -Mode Restore
-  .\Backup-GYBMailboxes.ps1 -Help
+  .\gyb-toolkit.ps1 -Mailboxes user1@domain.com,user2@domain.com
+  .\gyb-toolkit.ps1 -MailboxListPath C:\lists\mailboxes.txt
+  .\gyb-toolkit.ps1 -PullFromDirectory -DirectoryAdmin admin@domain.com
+  .\gyb-toolkit.ps1 -Domain example.com -PullFromDirectory
+  .\gyb-toolkit.ps1 -SkipBackup
+  .\gyb-toolkit.ps1 -Reauthorize
+  .\gyb-toolkit.ps1 -Mode GmailBackup
+  .\gyb-toolkit.ps1 -Mode Restore
+  .\gyb-toolkit.ps1 -Help
 
 Remote (no saved copy):
   irm gyb.vcc.net | iex
@@ -374,7 +373,7 @@ function Set-GYBNoUpdateCheck {
     param([string]$GybExe)
     $flag = Join-Path (Split-Path $GybExe -Parent) 'noupdatecheck.txt'
     if (-not (Test-Path $flag)) {
-        Set-Content -Path $flag -Value 'Created by Backup-GYBMailboxes.ps1, which checks for updates itself.' -ErrorAction SilentlyContinue
+        Set-Content -Path $flag -Value 'Created by gyb-toolkit.ps1, which checks for updates itself.' -ErrorAction SilentlyContinue
     }
 }
 
@@ -390,7 +389,7 @@ function Get-GYBVersion {
 }
 
 function Get-LatestGYBRelease {
-    $headers = @{ 'User-Agent' = 'Backup-GYBMailboxes-Script' }
+    $headers = @{ 'User-Agent' = 'gyb-toolkit' }
     return Invoke-RestMethod -Uri 'https://api.github.com/repos/GAM-team/got-your-back/releases/latest' -Headers $headers
 }
 
@@ -695,7 +694,7 @@ function Set-DomainKey {
     }
     Invoke-DelegationStep -KeyJson $keyResult.Json -DomainName $DomainProfile.Name
     Set-DomainKeyStatus -Dir $configFolder -ClientEmail $keyResult.Json.client_email -State 'pending'
-    Write-Check 'Service acct' "$($keyResult.Json.client_email)  (saved for $($DomainProfile.Name), not verified yet)"
+    Write-Status "Service account $($keyResult.Json.client_email) saved for $($DomainProfile.Name) (not verified yet)" Success
     return $keyResult.Json
 }
 
@@ -709,14 +708,14 @@ function Get-DomainKeyReady {
     if ((Test-Path $keyFile) -and -not $Force) {
         $key = Test-ServiceAccountKeyFile -Path $keyFile
         if (-not $key) {
-            Write-Check 'Service acct' "oauth2service.json for $($DomainProfile.Name) isn't valid - choose a key" 'Warn'
+            Write-Status "The saved key for $($DomainProfile.Name) isn't valid - choose a key" Warn
             return (Set-DomainKey -DomainProfile $DomainProfile -DomainsRoot $DomainsRoot)
         }
         if (Test-DomainKeyVerified -Dir $DomainProfile.Dir -ClientEmail $key.client_email) {
-            Write-Check 'Service acct' $key.client_email
+            Write-Status "Service account: $($key.client_email)" Success
             return $key
         }
-        Write-Check 'Service acct' "$($key.client_email)  (not verified yet)" 'Warn'
+        Write-Status "Service account $($key.client_email) hasn't been verified yet" Warn
         $keep = (Read-Host "  This key hasn't worked for $($DomainProfile.Name) yet. Keep it? [Y/n]").Trim()
         if ($keep -match '^[nN]') { return (Set-DomainKey -DomainProfile $DomainProfile -DomainsRoot $DomainsRoot) }
         return $key
@@ -744,7 +743,7 @@ function Move-LegacyGYBKey {
     New-Item -ItemType Directory -Path $target -Force | Out-Null
     Move-Item -Path $legacyKey -Destination $target -Force
     if (Test-Path $legacyAdmin) { Move-Item -Path $legacyAdmin -Destination $target -Force }
-    Write-Check 'Moved key' "existing setup is now the '$name' domain" 'Info'
+    Write-Status "Moved the existing key into the '$name' domain" Info
 }
 
 function Select-DomainProfile {
@@ -1099,7 +1098,7 @@ function Get-MailboxList {
             $adminFile = Join-Path $KeyFolder 'directory-admin.txt'
             if (-not $DirectoryAdmin -and (Test-Path $adminFile)) {
                 $DirectoryAdmin = (Get-Content $adminFile -Raw).Trim()
-                Write-Check 'Dir. admin' "$DirectoryAdmin (saved)"
+                Write-Status "Directory admin: $DirectoryAdmin (saved)" Success
             }
             if (-not $DirectoryAdmin) {
                 $DirectoryAdmin = Read-Host "  $DomainName super admin email to use for the directory lookup"
@@ -1425,7 +1424,7 @@ function Invoke-PersonalClientSetup {
         if ($typed -match '^[a-z][a-z0-9-]{4,28}[a-z0-9]$') { $projectId = $typed }
         else { Write-Status "That doesn't look like a project ID - it's the lowercase ID shown in the console's project picker" Warn }
     }
-    Write-Check 'Project' $projectId
+    Write-Status "Project: $projectId" Success
 
     Write-Status 'Step 1: Enable the Gmail API (skip if it already says API Enabled)' Info
     $url = "https://console.cloud.google.com/apis/library/gmail.googleapis.com?project=$projectId"
@@ -1475,8 +1474,8 @@ function Invoke-PersonalClientSetup {
             $clientSecret = (Read-Host '  Client secret').Trim()
         }
         $valid = Test-OAuthClient -ClientId $clientId -ClientSecret $clientSecret
-        if ($valid -eq $true) { Write-Check 'Sign-in client' 'Google accepted the client ID and secret'; break }
-        if ($null -eq $valid) { Write-Check 'Sign-in client' "couldn't confirm it with Google - continuing anyway" 'Warn'; break }
+        if ($valid -eq $true) { Write-Status 'Google accepted the sign-in client ID and secret' Success; break }
+        if ($null -eq $valid) { Write-Status "Couldn't confirm the sign-in client with Google - continuing anyway" Warn; break }
         Write-Status 'Google rejected that client ID or secret - check for extra spaces and try again' Error
         $clientId = $null; $clientSecret = $null
     }
@@ -1494,7 +1493,7 @@ function Invoke-PersonalClientSetup {
         }
     }
     Write-Utf8NoBom -Path (Join-Path $PersonalDir 'client_secrets.json') -Text ($data | ConvertTo-Json -Depth 4)
-    Write-Check 'Sign-in client' "saved for project $projectId"
+    Write-Status "Sign-in client saved for project $projectId" Success
 }
 
 function Test-PersonalSignIn {
@@ -1567,15 +1566,15 @@ function Confirm-PersonalAccess {
         switch ($check.State) {
             'Valid' {
                 if (Test-PersonalScope -Scope $check.Scope -Need $Need) {
-                    Write-Check 'Gmail sign-in' "$t signed in"; $tokens[$t] = $check.Token
+                    Write-Status "$t is signed in" Success; $tokens[$t] = $check.Token
                 } else {
-                    Write-Check 'Gmail sign-in' "$t - signed in for restores only, signing in again with backup permission" 'Warn'
+                    Write-Status "$t is signed in for restores only - signing in again with backup permission" Warn
                     $needSignIn = $true; $renewing = $true
                 }
             }
-            'Unknown' { Write-Check 'Gmail sign-in' "$t - couldn't confirm with Google, continuing" 'Warn' }
+            'Unknown' { Write-Status "Couldn't confirm $t's sign-in with Google - continuing" Warn }
             'Expired' {
-                Write-Check 'Gmail sign-in' "$t - saved sign-in has expired, signing in again" 'Warn'
+                Write-Status "$t's sign-in has expired - signing in again" Warn
                 $needSignIn = $true; $renewing = $true
             }
             'Missing' { $needSignIn = $true }
@@ -1630,10 +1629,10 @@ function Invoke-PersonalSignIn {
 
     $check = Test-PersonalSignIn -PersonalDir $PersonalDir -Email $Email
     if ($check.State -eq 'Valid' -or ($check.State -eq 'Unknown' -and (Test-Path (Join-Path $PersonalDir "$Email.cfg")))) {
-        Write-Check 'Gmail sign-in' "$Email signed in"
+        Write-Status "$Email is signed in" Success
         return $true
     }
-    Write-Check 'Gmail sign-in' "$Email didn't finish signing in" 'Error'
+    Write-Status "$Email didn't finish signing in" Error
     return $false
 }
 
@@ -1859,7 +1858,7 @@ function Invoke-RestoreFlow {
     # target mailbox itself. A key that isn't authorized there can be swapped on the spot.
     foreach ($domain in @($pairs | Where-Object { $_.Kind -eq 'Workspace' } | ForEach-Object { ConvertTo-DomainName $_.Target } | Select-Object -Unique)) {
         $domainProfile = Select-DomainProfile -DomainsRoot $domainsRoot -Domain $domain
-        Write-Check 'Domain' "$domain$(if ($domainProfile.IsNew) { '  (new - setting it up)' })"
+        Write-Status "Domain: $domain$(if ($domainProfile.IsNew) { ' (new - setting it up)' })" Success
         $key = Get-DomainKeyReady -DomainProfile $domainProfile -DomainsRoot $domainsRoot
         if ($domainProfile.IsNew) { Invoke-DriveApiStep -ProjectId $key.project_id }
         $domainTargets = @($pairs | Where-Object { $_.Kind -eq 'Workspace' -and (ConvertTo-DomainName $_.Target) -eq $domain } | ForEach-Object { $_.Target } | Select-Object -Unique)
@@ -1867,7 +1866,7 @@ function Invoke-RestoreFlow {
             $ok = $false
             for ($try = 1; $try -le 2 -and -not $ok; $try++) {
                 if ((Test-GYBAuth -GybExe $GybExe -TestEmail $t -ConfigFolder $domainProfile.Dir) -eq 0) { $ok = $true; break }
-                Write-Check 'Access' "$t - the service account couldn't open this mailbox" 'Error'
+                Write-Status "The service account couldn't open $t" Error
                 Write-Host '  Common causes: the address doesn''t exist, the key isn''t authorized in this domain, or delegation is still propagating.'
                 if ($try -eq 1) {
                     $next = (Read-Host '  (R)etry, choose a different (K)ey for this domain, or (S)kip it? [R]').Trim()
@@ -1877,7 +1876,7 @@ function Invoke-RestoreFlow {
             }
             if ($ok) {
                 Set-DomainKeyStatus -Dir $domainProfile.Dir -ClientEmail $key.client_email
-                Write-Check 'Access' "$t via $($key.client_email)"
+                Write-Status "$t is reachable through $($key.client_email)" Success
                 $workspaceKeys[$t] = $key
             } else {
                 $failedTargets += $t
@@ -1923,14 +1922,14 @@ function Invoke-RestoreFlow {
         $isWorkspace = $workspaceKeys.ContainsKey($t)
         $storage = if ($isWorkspace) { Get-WorkspaceStorage -Key $workspaceKeys[$t] -Email $t } else { Get-GmailStorage -AccessToken $tokens[$t] }
         if ($storage -and -not $storage.Limit) {
-            Write-Check 'Storage' "$t - no storage limit reported, needs up to $(Format-Bytes $needed)"
+            Write-Status "$t reports no storage limit - needs up to $(Format-Bytes $needed)" Success
         } elseif ($storage) {
             $free = $storage.Limit - $storage.Usage
             $detail = "{0} free of {1}, needs up to {2}" -f (Format-Bytes $free), (Format-Bytes $storage.Limit), (Format-Bytes $needed)
-            if ($needed -gt $free) { Write-Check 'Storage' "$t - NOT ENOUGH SPACE: $detail" 'Warn' }
-            else { Write-Check 'Storage' "$t - $detail" }
+            if ($needed -gt $free) { Write-Status "$t may not have enough space: $detail" Warn }
+            else { Write-Status "$t has $detail" Success }
         } else {
-            Write-Check 'Storage' "$t - couldn't check free space, needs up to $(Format-Bytes $needed)" 'Info'
+            Write-Status "Couldn't check free space on $t - needs up to $(Format-Bytes $needed)" Info
             if ($isWorkspace -and $workspaceKeys[$t].project_id) {
                 Write-Host "  To check it next time, turn on the Google Drive API for project $($workspaceKeys[$t].project_id):" -ForegroundColor DarkGray
                 Write-Host "  https://console.cloud.google.com/apis/library/drive.googleapis.com?project=$($workspaceKeys[$t].project_id)" -ForegroundColor DarkGray
@@ -2004,8 +2003,8 @@ function Initialize-GYB {
     if ($gybExe) {
         Set-GYBNoUpdateCheck -GybExe $gybExe
         $installedVersion = Get-GYBVersion -GybExe $gybExe
-        $shownVersion = if ($installedVersion) { "$installedVersion" } else { 'installed (version unknown)' }
-        Write-Check 'GYB' "$shownVersion  ($(Split-Path $gybExe -Parent))"
+        $shownVersion = if ($installedVersion) { "$installedVersion" } else { '(version unknown)' }
+        Write-Status "GYB $shownVersion installed ($(Split-Path $gybExe -Parent))" Success
 
         if (-not $SkipUpdateCheck) {
             try {
@@ -2014,18 +2013,18 @@ function Initialize-GYB {
                 try { $latestVersion = [version]($latestRelease.tag_name.TrimStart('v')) } catch {}
 
                 if ($installedVersion -and $latestVersion -and $latestVersion -gt $installedVersion) {
-                    Write-Check 'GYB update' "$latestVersion is available" 'Warn'
+                    Write-Status "GYB $latestVersion is available" Warn
                     $doUpdate = Read-Host '  Update now? (y/n)'
                     if ($doUpdate -eq 'y') {
                         $gybExe = Install-GYB -InstallDir $InstallDir -Release $latestRelease -TempDir $TempDir
                         Set-GYBNoUpdateCheck -GybExe $gybExe
-                        Write-Check 'GYB' "updated to $(Get-GYBVersion -GybExe $gybExe)"
+                        Write-Status "GYB updated to $(Get-GYBVersion -GybExe $gybExe)" Success
                     }
                 } elseif ($latestVersion) {
-                    Write-Check 'GYB update' 'already on the latest release'
+                    Write-Status 'GYB is up to date' Success
                 }
             } catch {
-                Write-Check 'GYB update' "couldn't reach GitHub - keeping the installed version" 'Warn'
+                Write-Status "Couldn't reach GitHub to check for GYB updates - keeping the installed version" Warn
             }
         }
     } else {
@@ -2126,7 +2125,7 @@ function Invoke-BackupFlow {
 
     $domainProfile = Select-DomainProfile -DomainsRoot $domainsRoot -Domain $Domain
     $configFolder = $domainProfile.Dir
-    Write-Check 'Domain' $domainProfile.Name
+    Write-Status "Domain: $($domainProfile.Name)" Success
     $saJson = Get-DomainKeyReady -DomainProfile $domainProfile -DomainsRoot $domainsRoot -Force:$Reauthorize
 
     if ($SkipBackup) {
@@ -2228,9 +2227,9 @@ function Invoke-GYBBackupMain {
         Write-Status "Could not start session log: $($_.Exception.Message)" Warn
     }
 
-    Write-Host "Backup-GYBMailboxes.ps1 v$ScriptVersion" -ForegroundColor DarkGray
+    Write-Host "gyb-toolkit.ps1 v$ScriptVersion" -ForegroundColor DarkGray
     Write-Host ''
-    if ($transcriptStarted) { Write-Check 'Session log' $sessionLog 'Info' }
+    if ($transcriptStarted) { Write-Status "Session log: $sessionLog" Info }
     Set-KeepAwake $true
 
     try {
