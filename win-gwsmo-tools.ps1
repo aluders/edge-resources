@@ -1,36 +1,58 @@
 # ==============================================================================
-# Set-GwsmoMailboxSize.ps1
-# Sets the Google Workspace Sync for Microsoft Outlook (GWSMO) local mailbox
-# size limit through the MaxStorePstSizeMegaBytes registry value.
+# gwsmo-tools.ps1
+# Google Workspace Sync for Microsoft Outlook (GWSMO) maintenance tools.
 #
 # Usage:
 #   irm gwsmo.vcc.net | iex
 #
+# Tools:
+#   1) Set local mailbox size limit
+#      Writes MaxStorePstSizeMegaBytes (DWORD, MB) to
+#      HKCU:\Software\Google\Google Apps Sync\EmailSync. Applies to the
+#      primary mailbox and any delegated mailboxes the user opens. While the
+#      value is set, GWSMO hides "Set mailbox size limit" in its tray menu;
+#      [R] removes the value and hands control back to the tray. Mail beyond
+#      the limit stays in Gmail; it just isn't kept in the local PST. For
+#      32-bit Outlook on 64-bit Windows, the value is also written to the
+#      Wow6432Node path, as Google's documentation describes.
+#
+#   2) Disable Outlook roaming signatures
+#      Outlook's roaming signatures store signatures in the Exchange mailbox.
+#      GWSMO doesn't implement this, so signatures fail to save or get
+#      overwritten. Writes both value names (current and legacy, same setting)
+#      as DWORD 1 to HKCU:\Software\Microsoft\Office\<ver>\Outlook\Setup:
+#        DisableRoamingSignatures
+#        DisableRoamingSignaturesTemporaryToggle
+#      Warns if a GPO/Intune policy value under HKCU:\SOFTWARE\Policies\...
+#      sets roaming signatures on, since policy takes precedence. Policy keys
+#      are never modified.
+#
 # Notes:
-#   - Run as the logged-in user, non-elevated. The setting lives in HKCU, so
-#     running as SYSTEM or another admin account would set the wrong user.
-#   - Applies to the primary mailbox and any delegated mailboxes the user opens.
-#   - While the value is set, GWSMO hides "Set mailbox size limit" in its tray
-#     menu. Choose [R] to remove the value and hand control back to the tray.
-#   - Mail beyond the limit stays in Gmail; it just isn't kept in the local PST.
-#   - For 32-bit Outlook on 64-bit Windows, the value is also written to the
-#     Wow6432Node path, as Google's documentation describes.
+#   - Run as the logged-in user, non-elevated. Both tools write to HKCU, so
+#     running as SYSTEM or another admin account would change the wrong user.
+#   - GWSMO only works with classic Outlook, so that's all this targets.
+#   - Outlook is closed gracefully (never force-killed) to protect the PST.
 #
 # Changelog:
-#   1.0 - Initial release
+#   1.0 - Combined Set-GwsmoMailboxSize.ps1 (1.0) and the roaming signatures
+#         script (1.3) behind a menu. Signatures: graceful Outlook restart
+#         instead of Stop-Process -Force, skips values already set, policy
+#         warning only when a policy value actually enables roaming, no
+#         'exit' that would close an irm|iex session.
 # ==============================================================================
 
 & {
 
 # ---- CONFIG ------------------------------------------------------------------
-$Version    = '1.0'
-$MinGB      = 1
-$MaxGB      = 49    # Outlook's default PST cap is 50 GB; stay under it
-$RegPath    = 'HKCU:\Software\Google\Google Apps Sync\EmailSync'
-$RegPathWow = 'HKCU:\Software\Wow6432Node\Google\Google Apps Sync\EmailSync'
-$ValueName  = 'MaxStorePstSizeMegaBytes'
-$PstRoot    = Join-Path $env:LOCALAPPDATA 'Google\Google Apps Sync'
-$CloseWait  = 30    # seconds to wait for Outlook to close
+$Version       = '1.0'
+$MinGB         = 1
+$MaxGB         = 49    # Outlook's default PST cap is 50 GB; stay under it
+$RegPath       = 'HKCU:\Software\Google\Google Apps Sync\EmailSync'
+$RegPathWow    = 'HKCU:\Software\Wow6432Node\Google\Google Apps Sync\EmailSync'
+$ValueName     = 'MaxStorePstSizeMegaBytes'
+$PstRoot       = Join-Path $env:LOCALAPPDATA 'Google\Google Apps Sync'
+$SigValueNames = @('DisableRoamingSignatures', 'DisableRoamingSignaturesTemporaryToggle')
+$CloseWait     = 30    # seconds to wait for Outlook to close
 # ------------------------------------------------------------------------------
 
 function Write-Ok   ($m) { Write-Host "[+] $m" -ForegroundColor Green }
@@ -50,20 +72,175 @@ function Get-OutlookBitness {
     return $null
 }
 
-function Get-LimitMB ($path) {
-    (Get-ItemProperty -Path $path -Name $ValueName -ErrorAction SilentlyContinue).$ValueName
+function Get-RegValue ($path, $name) {
+    (Get-ItemProperty -Path $path -Name $name -ErrorAction SilentlyContinue).$name
 }
 
 function Format-GB ($bytes) { '{0:N1} GB' -f ($bytes / 1GB) }
 
-Write-Host ""
-Write-Host "GWSMO Mailbox Size Limit v$Version" -ForegroundColor White
-Write-Host ""
+function Close-Outlook {
+    # Returns $true if Outlook is no longer running
+    $ol = Get-Process -Name OUTLOOK -ErrorAction SilentlyContinue
+    if (-not $ol) { return $true }
+    $ol | ForEach-Object { $_.CloseMainWindow() | Out-Null }
+    $ol | Wait-Process -Timeout $CloseWait -ErrorAction SilentlyContinue
+    if (Get-Process -Name OUTLOOK -ErrorAction SilentlyContinue) {
+        Write-Warn "Outlook didn't close within $CloseWait seconds. Close it manually; changes apply next launch."
+        return $false
+    }
+    Write-Ok "Outlook closed."
+    return $true
+}
+
+function Start-Outlook {
+    Start-Process outlook.exe -ErrorAction SilentlyContinue
+    Write-Ok "Outlook started."
+}
+
+# ---- Tool 1: Mailbox size limit ----------------------------------------------
+function Invoke-MailboxSize {
+    Write-Host ""
+    Write-Host "Local Mailbox Size Limit" -ForegroundColor White
+
+    $targets = @($RegPath)
+    if ($UseWow) { $targets += $RegPathWow }
+
+    $current = Get-RegValue $RegPath $ValueName
+    if ($null -eq $current -and $UseWow) { $current = Get-RegValue $RegPathWow $ValueName }
+    if ($null -ne $current) {
+        Write-Info ("Current limit: {0} MB ({1:N1} GB, set by registry)" -f $current, ($current / 1024))
+    } else {
+        Write-Info "Current limit: not set in registry (GWSMO tray setting applies)"
+    }
+
+    $psts = Get-ChildItem -Path $PstRoot -Recurse -Filter *.pst -ErrorAction SilentlyContinue
+    $largestPst = 0
+    foreach ($p in $psts) {
+        Write-Info "PST: $($p.FullName) ($(Format-GB $p.Length))"
+        if ($p.Length -gt $largestPst) { $largestPst = $p.Length }
+    }
+    if (-not $psts) { Write-Info "No GWSMO PST files found under $PstRoot" }
+
+    $mode = $null
+    $gb   = 0
+    while (-not $mode) {
+        $in = Read-Host "Limit in GB ($MinGB-$MaxGB), R to remove, or Enter to go back"
+        if ([string]::IsNullOrWhiteSpace($in)) { Write-Info "No changes made."; return }
+        $in = $in.Trim()
+        if ($in -match '^[Rr]$') {
+            $mode = 'remove'
+        } elseif ([int]::TryParse($in, [ref]$gb) -and $gb -ge $MinGB -and $gb -le $MaxGB) {
+            $mode = 'set'
+        } else {
+            Write-Warn "Enter a whole number from $MinGB to $MaxGB."
+        }
+    }
+
+    $mb = $gb * 1024
+    if ($mode -eq 'set' -and $current -eq $mb) { Write-Ok "Limit is already $gb GB. Nothing to change."; return }
+    if ($mode -eq 'remove' -and $null -eq $current) { Write-Ok "No registry limit is set. Nothing to remove."; return }
+
+    $reopen = $false
+    if (Get-Process -Name OUTLOOK -ErrorAction SilentlyContinue) {
+        Write-Warn "Outlook is running and should be closed while the limit changes."
+        $a = Read-Host "Close Outlook now? [Y/n]"
+        if ($a -notmatch '^[Nn]') {
+            $reopen = Close-Outlook
+        } else {
+            Write-Warn "Leaving Outlook open. The change applies next time Outlook starts."
+        }
+    }
+
+    if ($mode -eq 'set') {
+        foreach ($t in $targets) {
+            if (-not (Test-Path $t)) { New-Item -Path $t -Force | Out-Null }
+            New-ItemProperty -Path $t -Name $ValueName -PropertyType DWord -Value $mb -Force | Out-Null
+            Write-Ok "Set $ValueName = $mb ($gb GB) in $t"
+        }
+        if ($largestPst -gt ($gb * 1GB)) {
+            Write-Warn "The PST is already $(Format-GB $largestPst), larger than the new limit."
+            Write-Warn "The file won't shrink on its own. Compact it in Outlook to reclaim disk space."
+        }
+    } else {
+        foreach ($t in @($RegPath, $RegPathWow)) {
+            if ($null -ne (Get-RegValue $t $ValueName)) {
+                Remove-ItemProperty -Path $t -Name $ValueName -ErrorAction SilentlyContinue
+                Write-Ok "Removed $ValueName from $t"
+            }
+        }
+        Write-Info "The GWSMO tray menu's 'Set mailbox size limit' option is available again."
+    }
+
+    if ($reopen) {
+        $a = Read-Host "Reopen Outlook? [Y/n]"
+        if ($a -notmatch '^[Nn]') { Start-Outlook }
+    }
+}
+
+# ---- Tool 2: Roaming signatures ----------------------------------------------
+function Invoke-RoamingSignatures {
+    Write-Host ""
+    Write-Host "Disable Roaming Signatures" -ForegroundColor White
+
+    $versions = Get-ChildItem 'HKCU:\Software\Microsoft\Office' -ErrorAction SilentlyContinue |
+        Where-Object { $_.PSChildName -match '^\d+\.\d+$' } |
+        Select-Object -ExpandProperty PSChildName
+    if (-not $versions) { Write-Err "No Office versions found in this user's registry."; return }
+    Write-Info "Office version(s): $($versions -join ', ')"
+
+    $changed = $false
+    foreach ($v in $versions) {
+        # Policy values take precedence; warn only if one actually enables roaming
+        $policyPath  = "HKCU:\SOFTWARE\Policies\Microsoft\Office\$v\Outlook\Setup"
+        $policyValue = Get-RegValue $policyPath 'DisableRoamingSignatures'
+        if ($null -ne $policyValue) {
+            if ($policyValue -eq 1) {
+                Write-Info "Office ${v}: policy already disables roaming signatures."
+            } else {
+                Write-Warn "Office ${v}: a GPO/Intune policy enables roaming signatures ($policyPath)."
+                Write-Warn "Policy overrides this fix. Change it in GPO/Intune."
+            }
+        }
+
+        $path = "HKCU:\Software\Microsoft\Office\$v\Outlook\Setup"
+        foreach ($name in $SigValueNames) {
+            if ((Get-RegValue $path $name) -eq 1) {
+                Write-Ok "Office ${v}: $name already set."
+                continue
+            }
+            try {
+                if (-not (Test-Path $path)) { New-Item -Path $path -Force -ErrorAction Stop | Out-Null }
+                New-ItemProperty -Path $path -Name $name -PropertyType DWord -Value 1 -Force -ErrorAction Stop | Out-Null
+                Write-Ok "Office ${v}: set $name = 1"
+                $changed = $true
+            } catch {
+                Write-Err "Office ${v}: failed to set $name in $path"
+            }
+        }
+    }
+
+    if (-not $changed) { Write-Ok "Nothing to change."; return }
+
+    if (Get-Process -Name OUTLOOK -ErrorAction SilentlyContinue) {
+        $a = Read-Host "Restart Outlook now to apply? [Y/n]"
+        if ($a -notmatch '^[Nn]') {
+            if (Close-Outlook) { Start-Outlook }
+        } else {
+            Write-Warn "Changes apply next time Outlook starts."
+        }
+    } else {
+        Write-Info "Outlook isn't running. Changes apply next launch."
+    }
+}
 
 # ---- Preflight ---------------------------------------------------------------
+Write-Host ""
+Write-Host "GWSMO Tools v$Version" -ForegroundColor White
+Write-Host ""
+
 $id = [Security.Principal.WindowsIdentity]::GetCurrent()
 if ($id.IsSystem) {
-    Write-Err "Running as SYSTEM. Run this as the user whose mailbox you're changing."
+    Write-Err "Running as SYSTEM. Run this as the user whose Outlook you're changing."
     return
 }
 Write-Info "User: $($id.Name)"
@@ -71,115 +248,25 @@ Write-Info "User: $($id.Name)"
 $gwsmoInstalled = (Test-Path 'HKCU:\Software\Google\Google Apps Sync') -or
                   (Test-Path "${env:ProgramFiles(x86)}\Google\Google Apps Sync") -or
                   (Test-Path "$env:ProgramFiles\Google\Google Apps Sync")
-if (-not $gwsmoInstalled) {
-    Write-Warn "GWSMO doesn't appear to be installed or set up for this user."
-    $a = Read-Host "Continue anyway? [y/N]"
-    if ($a -notmatch '^[Yy]') { Write-Info "Cancelled. No changes made."; return }
-}
+if (-not $gwsmoInstalled) { Write-Warn "GWSMO doesn't appear to be installed or set up for this user." }
 
 $bitness = Get-OutlookBitness
-$useWow  = ($bitness -eq 'x86') -and [Environment]::Is64BitOperatingSystem
+$UseWow = ($bitness -eq 'x86') -and [Environment]::Is64BitOperatingSystem
 if ($bitness) { Write-Info "Outlook: $bitness" } else { Write-Warn "Couldn't detect Outlook bitness." }
 
-$targets = @($RegPath)
-if ($useWow) { $targets += $RegPathWow }
-
-# ---- Current state -----------------------------------------------------------
-$current = Get-LimitMB $RegPath
-if ($null -eq $current -and $useWow) { $current = Get-LimitMB $RegPathWow }
-if ($null -ne $current) {
-    Write-Info ("Current limit: {0} MB ({1:N1} GB, set by registry)" -f $current, ($current / 1024))
-} else {
-    Write-Info "Current limit: not set in registry (GWSMO tray setting applies)"
-}
-
-$psts = Get-ChildItem -Path $PstRoot -Recurse -Filter *.pst -ErrorAction SilentlyContinue
-$largestPst = 0
-foreach ($p in $psts) {
-    Write-Info "PST: $($p.FullName) ($(Format-GB $p.Length))"
-    if ($p.Length -gt $largestPst) { $largestPst = $p.Length }
-}
-if (-not $psts) { Write-Info "No GWSMO PST files found under $PstRoot" }
-
-Write-Host ""
-
-# ---- Prompt ------------------------------------------------------------------
-$mode = $null
-while (-not $mode) {
-    $in = Read-Host "Limit in GB ($MinGB-$MaxGB), R to remove, or Enter to cancel"
-    if ([string]::IsNullOrWhiteSpace($in)) { Write-Info "Cancelled. No changes made."; return }
-    $in = $in.Trim()
-    $gb = 0
-    if ($in -match '^[Rr]$') {
-        $mode = 'remove'
-    } elseif ([int]::TryParse($in, [ref]$gb) -and $gb -ge $MinGB -and $gb -le $MaxGB) {
-        $mode = 'set'
-    } else {
-        Write-Warn "Enter a whole number from $MinGB to $MaxGB."
+# ---- Menu --------------------------------------------------------------------
+while ($true) {
+    Write-Host ""
+    Write-Host "  1) Set local mailbox size limit"
+    Write-Host "  2) Disable Outlook roaming signatures"
+    Write-Host "  Q) Quit"
+    $choice = Read-Host "Select"
+    switch -Regex ($choice) {
+        '^1$'     { Invoke-MailboxSize }
+        '^2$'     { Invoke-RoamingSignatures }
+        '^[Qq]?$' { Write-Ok "Done."; return }
+        default   { Write-Warn "Choose 1, 2 or Q." }
     }
 }
-
-$mb = $gb * 1024
-if ($mode -eq 'set' -and $current -eq $mb) {
-    Write-Ok "Limit is already $gb GB. Nothing to change."
-    return
-}
-if ($mode -eq 'remove' -and $null -eq $current) {
-    Write-Ok "No registry limit is set. Nothing to remove."
-    return
-}
-
-# ---- Close Outlook -----------------------------------------------------------
-$wasRunning = $false
-$ol = Get-Process -Name OUTLOOK -ErrorAction SilentlyContinue
-if ($ol) {
-    Write-Warn "Outlook is running and should be closed while the limit changes."
-    $a = Read-Host "Close Outlook now? [Y/n]"
-    if ($a -notmatch '^[Nn]') {
-        $wasRunning = $true
-        $ol | ForEach-Object { $_.CloseMainWindow() | Out-Null }
-        $ol | Wait-Process -Timeout $CloseWait -ErrorAction SilentlyContinue
-        if (Get-Process -Name OUTLOOK -ErrorAction SilentlyContinue) {
-            Write-Warn "Outlook didn't close within $CloseWait seconds. Close it manually; the change applies next launch."
-            $wasRunning = $false
-        } else {
-            Write-Ok "Outlook closed."
-        }
-    } else {
-        Write-Warn "Leaving Outlook open. The change applies next time Outlook starts."
-    }
-}
-
-# ---- Apply -------------------------------------------------------------------
-if ($mode -eq 'set') {
-    foreach ($t in $targets) {
-        if (-not (Test-Path $t)) { New-Item -Path $t -Force | Out-Null }
-        New-ItemProperty -Path $t -Name $ValueName -PropertyType DWord -Value $mb -Force | Out-Null
-        Write-Ok "Set $ValueName = $mb ($gb GB) in $t"
-    }
-    if ($largestPst -gt ($gb * 1GB)) {
-        Write-Warn "The PST is already $(Format-GB $largestPst), larger than the new limit."
-        Write-Warn "The file won't shrink on its own. Compact it in Outlook to reclaim disk space."
-    }
-} else {
-    foreach ($t in @($RegPath, $RegPathWow)) {
-        if ($null -ne (Get-LimitMB $t)) {
-            Remove-ItemProperty -Path $t -Name $ValueName -ErrorAction SilentlyContinue
-            Write-Ok "Removed $ValueName from $t"
-        }
-    }
-    Write-Info "The GWSMO tray menu's 'Set mailbox size limit' option is available again."
-}
-
-# ---- Reopen Outlook ----------------------------------------------------------
-if ($wasRunning) {
-    $a = Read-Host "Reopen Outlook? [Y/n]"
-    if ($a -notmatch '^[Nn]') {
-        Start-Process outlook.exe -ErrorAction SilentlyContinue
-        Write-Ok "Outlook started."
-    }
-}
-
-Write-Ok "Done."
 
 }
