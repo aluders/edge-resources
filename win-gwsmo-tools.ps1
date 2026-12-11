@@ -34,6 +34,10 @@
 #   - Outlook is closed gracefully (never force-killed) to protect the PST.
 #
 # Changelog:
+#   1.2 - Removed Outlook bitness output. Detection still runs silently so
+#         32-bit Outlook gets the Wow6432Node mailbox size value.
+#   1.1 - Header and menu styled to match WU Toolkit: blue rule bars, cyan
+#         title, bright white menu items, blank line above the Select prompt.
 #   1.0 - Combined Set-GwsmoMailboxSize.ps1 (1.0) and the roaming signatures
 #         script (1.3) behind a menu. Signatures: graceful Outlook restart
 #         instead of Stop-Process -Force, skips values already set, policy
@@ -44,7 +48,7 @@
 & {
 
 # ---- CONFIG ------------------------------------------------------------------
-$Version       = '1.0'
+$Version       = '1.2'
 $MinGB         = 1
 $MaxGB         = 49    # Outlook's default PST cap is 50 GB; stay under it
 $RegPath       = 'HKCU:\Software\Google\Google Apps Sync\EmailSync'
@@ -235,7 +239,9 @@ function Invoke-RoamingSignatures {
 
 # ---- Preflight ---------------------------------------------------------------
 Write-Host ""
-Write-Host "GWSMO Tools v$Version" -ForegroundColor White
+Write-Host ('=' * 60) -ForegroundColor Blue
+Write-Host "GWSMO TOOLS V$Version" -ForegroundColor Cyan
+Write-Host ('=' * 60) -ForegroundColor Blue
 Write-Host ""
 
 $id = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -252,14 +258,14 @@ if (-not $gwsmoInstalled) { Write-Warn "GWSMO doesn't appear to be installed or 
 
 $bitness = Get-OutlookBitness
 $UseWow = ($bitness -eq 'x86') -and [Environment]::Is64BitOperatingSystem
-if ($bitness) { Write-Info "Outlook: $bitness" } else { Write-Warn "Couldn't detect Outlook bitness." }
 
 # ---- Menu --------------------------------------------------------------------
 while ($true) {
     Write-Host ""
-    Write-Host "  1) Set local mailbox size limit"
-    Write-Host "  2) Disable Outlook roaming signatures"
-    Write-Host "  Q) Quit"
+    Write-Host "  1) Set local mailbox size limit" -ForegroundColor White
+    Write-Host "  2) Disable Outlook roaming signatures" -ForegroundColor White
+    Write-Host "  Q) Quit" -ForegroundColor White
+    Write-Host ""
     $choice = Read-Host "Select"
     switch -Regex ($choice) {
         '^1$'     { Invoke-MailboxSize }
