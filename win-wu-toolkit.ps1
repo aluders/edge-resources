@@ -57,6 +57,8 @@
 #     & ([scriptblock]::Create((irm wu.vcc.net))) -Action Hide -KB 5129195
 #
 # CHANGELOG (newest first):
+#   v1.5 - Section headers match netscan: DarkCyan bars, Cyan title
+#          (magenta was hard to read).
 #   v1.4 - Section titles magenta instead of green, so they don't
 #          share a color with [+] success lines.
 #   v1.3 - Section titles are green instead of white.
@@ -98,7 +100,7 @@ param(
 # ============================================================
 # CONFIG
 # ============================================================
-$ScriptVersion   = "1.4"
+$ScriptVersion   = "1.5"
 $ClearCrashDumps = $true          # MEMORY.DMP, Minidump, LiveKernelReports, WER queues
 
 # Stop order. usosvc first - it can trigger wuauserv back up.
@@ -134,9 +136,10 @@ function Write-Section {
     param([string]$Label)
     $bar = "=" * 60
     Write-Host ""
-    Write-Host $bar -ForegroundColor DarkGray
-    Write-Host $Label.ToUpper() -ForegroundColor Magenta
-    Write-Host $bar -ForegroundColor DarkGray
+    # Same pairing as netscan: DarkCyan rules, Cyan title.
+    Write-Host $bar -ForegroundColor DarkCyan
+    Write-Host $Label.ToUpper() -ForegroundColor Cyan
+    Write-Host $bar -ForegroundColor DarkCyan
 }
 
 function Test-Admin {
