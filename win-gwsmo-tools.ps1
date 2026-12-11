@@ -253,13 +253,13 @@ if ($id.IsSystem) {
 }
 Write-Info "User: $($id.Name)"
 
+$olExe = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\OUTLOOK.EXE' -ErrorAction SilentlyContinue).'(default)'
+if ($olExe -and (Test-Path ($olExe.Trim('"')))) { Write-Info "Outlook: installed" } else { Write-Warn "Outlook: not found" }
+
 $gwsmoInstalled = (Test-Path 'HKCU:\Software\Google\Google Apps Sync') -or
                   (Test-Path "${env:ProgramFiles(x86)}\Google\Google Apps Sync") -or
                   (Test-Path "$env:ProgramFiles\Google\Google Apps Sync")
 if ($gwsmoInstalled) { Write-Info "GWSMO: installed" } else { Write-Warn "GWSMO: not found" }
-
-$olExe = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\OUTLOOK.EXE' -ErrorAction SilentlyContinue).'(default)'
-if ($olExe -and (Test-Path ($olExe.Trim('"')))) { Write-Info "Outlook: installed" } else { Write-Warn "Outlook: not found" }
 
 $bitness = Get-OutlookBitness
 $UseWow = ($bitness -eq 'x86') -and [Environment]::Is64BitOperatingSystem
