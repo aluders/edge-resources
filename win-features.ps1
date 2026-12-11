@@ -15,6 +15,7 @@
 # Requires: Administrator (relaunches itself elevated if started without it)
 #
 # Changelog:
+#   1.3 - Main menu status details changed from DarkYellow to DarkCyan.
 #   1.2 - Menu options shown as 1) / R) / Q) / B) like the other tools;
 #         R/Q/B in white with a separator line above Select.
 #   1.1 - Main menu: status details shown in DarkYellow for easier scanning
@@ -34,7 +35,7 @@
 $ErrorActionPreference = 'Stop'
 
 # --- CONFIG ------------------------------------------------------------------
-$ScriptVersion  = '1.2'
+$ScriptVersion  = '1.3'
 $ScriptUrl      = 'win-features.vcc.net'          # used when relaunching elevated
 
 $RdpDaysDefault = 30                              # RDP report: default days to scan
@@ -123,7 +124,7 @@ function Write-MenuItem {
     param([string]$Key, [string]$Label, [scriptblock]$Check)
     Write-Host "  $Key) " -NoNewline
     Write-Host $Label -ForegroundColor White
-    if ($Check) { Write-ItemStatus (Get-SafeStatus $Check) -DetailColor 'DarkYellow' }
+    if ($Check) { Write-ItemStatus (Get-SafeStatus $Check) -DetailColor 'DarkCyan' }
 }
 
 function Read-YesNo {
@@ -330,13 +331,13 @@ function Write-RdpPreview {
         return
     }
     if (($p.Success + $p.Failed) -eq 0) {
-        Write-Host "$pad$($p.Days) days - no RDP logons" -ForegroundColor DarkYellow
+        Write-Host "$pad$($p.Days) days - no RDP logons" -ForegroundColor DarkCyan
         return
     }
     $ipText = if ($p.IPs -eq 1) { '1 IP' } else { "$($p.IPs) IPs" }
-    Write-Host "$pad$($p.Days) days - $($p.Success) successful, " -ForegroundColor DarkYellow -NoNewline
-    Write-Host "$($p.Failed) failed" -ForegroundColor $(if ($p.Failed) { 'Yellow' } else { 'DarkYellow' }) -NoNewline
-    Write-Host " from $ipText" -ForegroundColor DarkYellow
+    Write-Host "$pad$($p.Days) days - $($p.Success) successful, " -ForegroundColor DarkCyan -NoNewline
+    Write-Host "$($p.Failed) failed" -ForegroundColor $(if ($p.Failed) { 'Yellow' } else { 'DarkCyan' }) -NoNewline
+    Write-Host " from $ipText" -ForegroundColor DarkCyan
 }
 
 function Invoke-RdpReport {
