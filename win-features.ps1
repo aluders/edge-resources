@@ -10,11 +10,14 @@
 #   POWER          Hibernate / Fast Startup
 #
 # Usage:
-#   irm win-features.vcc.net | iex
+#   irm features.vcc.net | iex
 #
-# Requires: Administrator (relaunches itself elevated if started without it)
+# Requires: Administrator privileges
 #
 # Changelog:
+#   1.5 - Removed self-elevation (Defender flags elevated irm | iex relaunch);
+#         now shows a short Run as Administrator message instead. URL is
+#         features.vcc.net.
 #   1.4 - Fixed hiberfil.sys always showing as missing (locked file; now found
 #         via a directory listing instead of Get-Item).
 #   1.3 - Main menu status details changed from DarkYellow to DarkCyan.
@@ -37,8 +40,7 @@
 $ErrorActionPreference = 'Stop'
 
 # --- CONFIG ------------------------------------------------------------------
-$ScriptVersion  = '1.4'
-$ScriptUrl      = 'win-features.vcc.net'          # used when relaunching elevated
+$ScriptVersion  = '1.5'
 
 $RdpDaysDefault = 30                              # RDP report: default days to scan
 $RdpMaxEvents   = 5000                            # RDP report: cap per log query
@@ -861,12 +863,8 @@ function Invoke-HibernateMenu {
 # MAIN
 # ============================================================================
 if (-not (Test-IsAdmin)) {
-    Write-Status 'Administrator rights required. Relaunching elevated...' -Type Warn
-    $exe  = if ($PSVersionTable.PSEdition -eq 'Core') { 'pwsh.exe' } else { 'powershell.exe' }
-    $launchArgs = if ($PSCommandPath) { "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`"" }
-                  else                { "-NoProfile -ExecutionPolicy Bypass -Command `"irm $ScriptUrl | iex`"" }
-    try   { Start-Process -FilePath $exe -Verb RunAs -ArgumentList $launchArgs }
-    catch { Write-Status 'Elevation was cancelled.' -Type Error }
+    Write-Status 'Administrator privileges required.' -Type Error
+    Write-Status 'Launch PowerShell as Administrator and try again.' -Type Warn
     return
 }
 
