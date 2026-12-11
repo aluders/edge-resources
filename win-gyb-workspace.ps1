@@ -1,5 +1,5 @@
 # ============================================================================
-# Backup-GYBMailboxes.ps1 v3.1
+# Backup-GYBMailboxes.ps1 v3.2
 # ----------------------------------------------------------------------------
 # All-in-one setup + runner for GYB (Got Your Back): backs up Google Workspace
 # mailboxes using a domain-wide-delegated service account (no per-mailbox
@@ -16,8 +16,9 @@
 #   4. Backs up each mailbox you give it, one GYB folder per user, with a
 #      log file and a pass/fail summary at the end.
 #   5. Restore mode: lists the backups you've made, lets you pair each one
-#      with a personal Gmail account (optionally adding a label), signs those
-#      accounts in up front, checks free space, then restores them in turn.
+#      with a personal Gmail or Workspace account (optionally adding a label),
+#      signs those accounts in up front, checks free space, then restores
+#      them in turn.
 #
 #   Re-running is safe: steps already done are skipped, and GYB's own
 #   incremental backup means an interrupted run just picks up where it left
@@ -56,7 +57,7 @@
 #   .\Backup-GYBMailboxes.ps1 -Help
 #       Show this usage block and exit.
 #
-# RESTORE TO PERSONAL GMAIL
+# RESTORE TO GMAIL OR WORKSPACE
 #   .\Backup-GYBMailboxes.ps1 -Mode Restore
 #       (or choose option 2 at the start of an interactive run)
 #       Lists backups from every folder you've backed up to, then for each one
@@ -65,7 +66,10 @@
 #       not yet signed in get a browser sign-in before anything uploads, so the
 #       restores themselves run unattended. Re-running resumes: GYB skips mail
 #       it already restored into that account.
-#   First restore only: a one-time walkthrough creates the Google sign-in
+#   Addresses in a Workspace domain set up here restore through that domain's
+#   service account (no sign-in needed); a domain not set up yet can be added
+#   during the restore.
+#   First restore to personal Gmail only: a one-time walkthrough creates the Google sign-in
 #   client GYB needs for personal accounts, in a Cloud project you choose.
 #   Each Gmail account is then added as a test user and signed in once. Saved
 #   under %LOCALAPPDATA%\EdgeTools\gyb-personal. Sign-ins made this way expire
@@ -82,6 +86,16 @@
 #   keeps (GYB, key, logs, scratch files) lives under %LOCALAPPDATA%\EdgeTools.
 #
 # CHANGELOG (newest first)
+#   3.2  Restores can now go into Google Workspace accounts as well as
+#        personal Gmail: an address in a Workspace domain set up here restores
+#        through that domain's service account, and an unknown domain can be
+#        set up on the spot. Free-space check now covers Workspace targets too
+#        (uses the drive.appdata scope already delegated; needs the Drive API
+#        on in the project). Keys are now marked verified once they work; an
+#        unverified key is shown as such and you're asked whether to keep it,
+#        and a "client not authorized" failure offers to choose a different key
+#        and retry instead of stopping. New-service-account walkthrough also
+#        enables the Drive API.
 #   3.1  Blocks idle sleep for the whole run (same method as the Backblaze
 #        script, no admin needed), released when the run ends, fails or is
 #        stopped with Ctrl+C. The screen can still turn off.
@@ -218,7 +232,7 @@ param(
     [switch]$Help
 )
 
-$ScriptVersion = '3.1'
+$ScriptVersion = '3.2'
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 # How we were launched decides how we finish. A saved .ps1 can safely "exit" with a code
@@ -229,6 +243,8 @@ $ScriptFolder        = if ($RunningAsFile) { $PSScriptRoot } else { $null }
 $BackupRootWasPassed = $PSBoundParameters.ContainsKey('BackupRoot')
 $BoundParamNames     = @($PSBoundParameters.Keys)
 $script:GybExitCode  = 0
+$script:DirectoryPullWorked = $false
+$script:LastDirectoryAdmin  = $null
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -277,7 +293,7 @@ function Write-Check {
 function Show-Usage {
     Write-Host @"
 Backup-GYBMailboxes.ps1 v$ScriptVersion
-GYB installer + Workspace mailbox backups + restores into personal Gmail
+GYB installer + Workspace mailbox backups + restores into Gmail or Workspace
 
   .\Backup-GYBMailboxes.ps1
       Interactive: install GYB if needed, run setup wizard if needed,
@@ -465,7 +481,7 @@ function Invoke-CreateServiceAccountFlow {
     Write-Status '=== Creating a new service account ===' Info
     Write-Host ''
 
-    Write-Host '  Use the Google account that owns (or will own) the Cloud project for steps 1-4.'
+    Write-Host '  Use the Google account that owns (or will own) the Cloud project for steps 1-5.'
     Write-Host ''
 
     Write-Status 'Step 1: Create a Google Cloud project, or select one you already use for GYB' Info
@@ -485,7 +501,12 @@ function Invoke-CreateServiceAccountFlow {
     Start-Process 'https://console.cloud.google.com/apis/library/admin.googleapis.com'
     Read-Host "  Press Enter once you've clicked Enable (or it already says API Enabled)" | Out-Null
 
-    Write-Status 'Step 4: Create a service account + JSON key' Info
+    Write-Status 'Step 4: Enable the Google Drive API for that project (used for free-space checks on restores)' Info
+    Write-Host '  Opening: https://console.cloud.google.com/apis/library/drive.googleapis.com'
+    Start-Process 'https://console.cloud.google.com/apis/library/drive.googleapis.com'
+    Read-Host "  Press Enter once you've clicked Enable (or it already says API Enabled)" | Out-Null
+
+    Write-Status 'Step 5: Create a service account + JSON key' Info
     Write-Host '  Opening: https://console.cloud.google.com/iam-admin/serviceaccounts'
     Write-Host "  - Create Service Account, name it e.g. 'GYB Backup'"
     Write-Host '  - Skip granting it a role, click Done'
@@ -596,10 +617,90 @@ function Get-DomainProfiles {
             Dir         = $dir.FullName
             KeyFile     = $keyFile
             ClientEmail = $key.client_email
+            ProjectId   = $key.project_id
             Admin       = $admin
+            Verified    = (Test-DomainKeyVerified -Dir $dir.FullName -ClientEmail $key.client_email)
         }
     }
     return $profiles
+}
+
+function Test-DomainKeyVerified {
+    # A domain's key counts as verified once it has worked (pre-flight test, directory pull
+    # or restore check). key-status.txt holds the service account's email and 'verified' or
+    # 'pending', so swapping in a different key starts it over as pending. Domains set up
+    # before v3.2 have no status file; a saved directory admin there proves the key worked.
+    param([string]$Dir, [string]$ClientEmail)
+    $statusFile = Join-Path $Dir 'key-status.txt'
+    if (Test-Path $statusFile) {
+        $lines = @(Get-Content $statusFile | ForEach-Object { $_.Trim() })
+        return ($lines.Count -ge 2 -and $lines[0] -eq $ClientEmail -and $lines[1] -eq 'verified')
+    }
+    return (Test-Path (Join-Path $Dir 'directory-admin.txt'))
+}
+
+function Set-DomainKeyStatus {
+    param([string]$Dir, [string]$ClientEmail, [ValidateSet('verified', 'pending')][string]$State = 'verified')
+    try { Set-Content -Path (Join-Path $Dir 'key-status.txt') -Value @($ClientEmail, $State) -ErrorAction Stop } catch {}
+}
+
+function Test-KeyMismatchError {
+    # Google's answers when a service account's Client ID isn't authorized in a domain.
+    param([string]$Message)
+    return ($Message -match 'unauthorized_client|not authorized|Client is unauthorized|access_denied')
+}
+
+function Set-DomainKey {
+    # Chooses (or creates) the service account key for one domain and walks through its
+    # delegation. Returns the key's parsed JSON. The new key starts out unverified.
+    param([object]$DomainProfile, [string]$DomainsRoot)
+
+    $configFolder = $DomainProfile.Dir
+    $keyFile = Join-Path $configFolder 'oauth2service.json'
+    Write-Host ''
+    Write-Status "Setting up the service account for $($DomainProfile.Name)" Info
+    New-Item -ItemType Directory -Path $configFolder -Force | Out-Null
+
+    $current = Test-ServiceAccountKeyFile -Path $keyFile
+    # Other domains' keys can be reused (but not the one being replaced); remote runs have no
+    # script folder, so the current folder is always searched too.
+    $otherDomains = @(Get-DomainProfiles -DomainsRoot $DomainsRoot | Where-Object {
+        $_.Name -ne $DomainProfile.Name -and (-not $current -or $_.ClientEmail -ne $current.client_email)
+    } | Sort-Object { -not $_.Verified }, Name | Group-Object ClientEmail | ForEach-Object { $_.Group[0] })
+    $keyResult = Get-ServiceAccountKey -SearchDirs @($ScriptFolder, (Get-Location).Path) -ReuseFrom $otherDomains
+    $sourceFull = (Resolve-Path $keyResult.Path).Path
+    if (-not (Test-Path $keyFile) -or $sourceFull -ne (Resolve-Path $keyFile).Path) {
+        Copy-Item -Path $keyResult.Path -Destination $keyFile -Force
+    }
+    Invoke-DelegationStep -KeyJson $keyResult.Json -DomainName $DomainProfile.Name
+    Set-DomainKeyStatus -Dir $configFolder -ClientEmail $keyResult.Json.client_email -State 'pending'
+    Write-Check 'Service acct' "$($keyResult.Json.client_email)  (saved for $($DomainProfile.Name), not verified yet)"
+    return $keyResult.Json
+}
+
+function Get-DomainKeyReady {
+    # Returns the parsed key for a domain, setting one up if it has none. A key that hasn't
+    # worked yet is shown as unverified and you're asked whether to keep it. -Force replaces
+    # it regardless (-Reauthorize).
+    param([object]$DomainProfile, [string]$DomainsRoot, [switch]$Force)
+
+    $keyFile = Join-Path $DomainProfile.Dir 'oauth2service.json'
+    if ((Test-Path $keyFile) -and -not $Force) {
+        $key = Test-ServiceAccountKeyFile -Path $keyFile
+        if (-not $key) {
+            Write-Check 'Service acct' "oauth2service.json for $($DomainProfile.Name) isn't valid - choose a key" 'Warn'
+            return (Set-DomainKey -DomainProfile $DomainProfile -DomainsRoot $DomainsRoot)
+        }
+        if (Test-DomainKeyVerified -Dir $DomainProfile.Dir -ClientEmail $key.client_email) {
+            Write-Check 'Service acct' $key.client_email
+            return $key
+        }
+        Write-Check 'Service acct' "$($key.client_email)  (not verified yet)" 'Warn'
+        $keep = (Read-Host "  This key hasn't worked for $($DomainProfile.Name) yet. Keep it? [Y/n]").Trim()
+        if ($keep -match '^[nN]') { return (Set-DomainKey -DomainProfile $DomainProfile -DomainsRoot $DomainsRoot) }
+        return $key
+    }
+    return (Set-DomainKey -DomainProfile $DomainProfile -DomainsRoot $DomainsRoot)
 }
 
 function Move-LegacyGYBKey {
@@ -872,9 +973,15 @@ function Get-HttpErrorDetail {
 }
 
 function Get-DirectoryAccessToken {
-    # Signs a JWT as the service account (impersonating $ImpersonateEmail) and exchanges
-    # it for an access token scoped to read the Workspace directory.
     param([string]$ClientEmail, [string]$PrivateKeyPem, [string]$ImpersonateEmail)
+    return (Get-ServiceAccountToken -ClientEmail $ClientEmail -PrivateKeyPem $PrivateKeyPem `
+        -ImpersonateEmail $ImpersonateEmail -Scope 'https://www.googleapis.com/auth/admin.directory.user.readonly')
+}
+
+function Get-ServiceAccountToken {
+    # Signs a JWT as the service account (impersonating $ImpersonateEmail) and exchanges
+    # it for an access token with the given delegated scope.
+    param([string]$ClientEmail, [string]$PrivateKeyPem, [string]$ImpersonateEmail, [string]$Scope)
 
     $rsa = Get-RSAFromServiceAccountKey -Pem $PrivateKeyPem
     $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
@@ -882,7 +989,7 @@ function Get-DirectoryAccessToken {
     $header = '{"alg":"RS256","typ":"JWT"}'
     $claims = @{
         iss   = $ClientEmail
-        scope = 'https://www.googleapis.com/auth/admin.directory.user.readonly'
+        scope = $Scope
         aud   = 'https://oauth2.googleapis.com/token'
         iat   = $now
         exp   = $now + 3600
@@ -977,11 +1084,18 @@ function Get-MailboxList {
                 $DirectoryAdmin = Read-Host "  $DomainName super admin email to use for the directory lookup"
             }
 
+            $script:LastDirectoryAdmin = $DirectoryAdmin
             Write-Status "Pulling mailbox list from the Workspace directory (as $DirectoryAdmin)..." Info
             try {
                 $directoryUsers = Get-DirectoryMailboxes -ClientEmail $ClientEmail -PrivateKeyPem $PrivateKeyPem -ImpersonateEmail $DirectoryAdmin
             } catch {
-                Write-Status "Directory pull failed: $($_.Exception.Message)" Error
+                $msg = $_.Exception.Message
+                Write-Status "Directory pull failed: $msg" Error
+                if (Test-KeyMismatchError $msg) {
+                    # Caught by the backup flow, which offers to choose a different key.
+                    Write-Host "  This service account's Client ID isn't authorized in the $DomainName Admin console."
+                    throw "KEYMISMATCH: $msg"
+                }
                 Write-Host "  Likely causes:"
                 Write-Host "  - Admin SDK API not enabled for this project: https://console.cloud.google.com/apis/library/admin.googleapis.com"
                 Write-Host "  - https://www.googleapis.com/auth/admin.directory.user.readonly missing from this"
@@ -990,6 +1104,7 @@ function Get-MailboxList {
                 throw
             }
             Set-Content -Path $adminFile -Value $DirectoryAdmin
+            $script:DirectoryPullWorked = $true
             $directoryUsers | ForEach-Object { $pool.Add($_) }
             Write-Status "Found $($pool.Count) mailboxes in the directory" Success
         } else {
@@ -997,7 +1112,9 @@ function Get-MailboxList {
             while ($true) {
                 $entry = Read-Host '  Mailbox'
                 if ([string]::IsNullOrWhiteSpace($entry)) { break }
-                $pool.Add($entry.Trim())
+                $entry = $entry.Trim()
+                if ($entry -notmatch '^[^@\s]+@[^@\s]+\.[^@\s]+$') { Write-Status "'$entry' isn't an email address - skipped" Warn; continue }
+                $pool.Add($entry)
             }
         }
     }
@@ -1523,6 +1640,54 @@ function Select-BackupsToRestore {
     }
 }
 
+function Resolve-RestoreTargetKind {
+    # Decides how an address is restored into: 'Workspace' (a domain set up here, via its
+    # service account) or 'Personal' (browser sign-in). gmail.com is always Personal. A
+    # domain not set up here is asked about once per run; the answer is cached in $Cache.
+    param([string]$Email, [string]$DomainsRoot, [string]$PersonalDir, [hashtable]$Cache)
+    $domain = ConvertTo-DomainName $Email
+    if ($domain -in @('gmail.com', 'googlemail.com')) { return 'Personal' }
+    if ($Cache.ContainsKey($domain)) { return $Cache[$domain] }
+    if (@(Get-DomainProfiles -DomainsRoot $DomainsRoot | Where-Object { $_.Name -eq $domain }).Count -gt 0) { $kind = 'Workspace' }
+    elseif (Test-Path (Join-Path $PersonalDir "$Email.cfg")) { $kind = 'Personal' }
+    else {
+        Write-Host "     $domain isn't set up here yet. Is it:"
+        Write-Host '       1) A Google Workspace domain - set it up now (service account, no sign-in needed)'
+        Write-Host '       2) A personal Google account that uses its own address - sign in through a browser'
+        $kind = $null
+        while (-not $kind) {
+            $a = (Read-Host '     Choose [1]').Trim()
+            if (-not $a -or $a -eq '1') { $kind = 'Workspace' } elseif ($a -eq '2') { $kind = 'Personal' }
+            else { Write-Status 'Enter 1 or 2' Warn }
+        }
+    }
+    $Cache[$domain] = $kind
+    return $kind
+}
+
+function Get-WorkspaceStorage {
+    # Free storage for a Workspace user via the Drive API, impersonated through the domain's
+    # service account with the drive.appdata scope (already part of the delegated scopes).
+    # Needs the Drive API on in the key's project. Returns @{ Limit; Usage } or $null. With
+    # pooled storage Google reports the organization's figures.
+    param([object]$Key, [string]$Email)
+    try {
+        $token = Get-ServiceAccountToken -ClientEmail $Key.client_email -PrivateKeyPem $Key.private_key `
+            -ImpersonateEmail $Email -Scope 'https://www.googleapis.com/auth/drive.appdata'
+        return (Get-GmailStorage -AccessToken $token)
+    } catch { return $null }
+}
+
+function Invoke-DriveApiStep {
+    # Turning on the Drive API is what lets restores check a Workspace account's free space.
+    param([string]$ProjectId)
+    if (-not $ProjectId) { return }
+    $url = "https://console.cloud.google.com/apis/library/drive.googleapis.com?project=$ProjectId"
+    Write-Status "Enable the Google Drive API for project $ProjectId (used for the free-space check; skip if it already says API Enabled)" Info
+    Write-Host "  Opening: $url"; Start-Process $url
+    Read-Host '  Press Enter when done' | Out-Null
+}
+
 function Invoke-RestoreFlow {
     param([string]$GybExe)
 
@@ -1533,40 +1698,81 @@ function Invoke-RestoreFlow {
     $chosen = @(Select-BackupsToRestore)
     if ($chosen.Count -eq 0) { Write-Status 'Nothing selected - no restores run' Warn; return }
 
-    # 2. Which Gmail account (and optional label) for each backup
+    # 2. Which account (and optional label) for each backup
+    $domainsRoot = Join-Path $InstallDir 'gyb-domains'
     $accounts = @(Get-PersonalAccounts -PersonalDir $personalDir)
+    $workspaceDomains = @(Get-DomainProfiles -DomainsRoot $domainsRoot | ForEach-Object { $_.Name })
     Write-Host ''
     if ($accounts.Count -gt 0) {
         Write-Status 'Gmail accounts already signed in:' Info
         for ($i = 0; $i -lt $accounts.Count; $i++) { Write-Host ('  {0,3}) {1}' -f ($i + 1), $accounts[$i]) }
     }
-    Write-Status 'For each backup, enter the Gmail account to restore into - a number from the list, or an address.' Info
+    Write-Status 'For each backup, enter the account to restore into - a number from the list, or an address.' Info
+    if ($workspaceDomains.Count -gt 0) {
+        Write-Host "  Addresses in $($workspaceDomains -join ', ') restore through that domain's service account."
+    }
     Write-Host '  Original labels (Inbox, Sent, your labels) are kept. A label you enter is added on top.'
 
     $pairs = @()
     $previous = $null
+    $kindCache = @{}
     foreach ($b in $chosen) {
         Write-Host ''
         while ($true) {
-            $prompt = if ($previous) { "  $($b.Mailbox) -> Gmail account [$previous]" } else { "  $($b.Mailbox) -> Gmail account" }
+            $prompt = if ($previous) { "  $($b.Mailbox) -> account [$previous]" } else { "  $($b.Mailbox) -> account" }
             $in = (Read-Host $prompt).Trim()
             if (-not $in -and $previous) { $target = $previous; break }
             if ($in -match '^\d+$' -and [int]$in -ge 1 -and [int]$in -le $accounts.Count) { $target = $accounts[[int]$in - 1]; break }
             if ($in -match '^[^@\s]+@[^@\s]+\.[^@\s]+$') { $target = $in.ToLowerInvariant(); break }
-            Write-Status 'Enter a number from the list or a full Gmail address' Warn
+            Write-Status 'Enter a number from the list or a full email address' Warn
         }
+        $kind = Resolve-RestoreTargetKind -Email $target -DomainsRoot $domainsRoot -PersonalDir $personalDir -Cache $kindCache
         $label = (Read-Host '     Label for restored mail (Enter for none)').Trim()
-        $pairs += [PSCustomObject]@{ Backup = $b; Target = $target; Label = $label; Messages = 0; Bytes = [int64]0 }
+        $pairs += [PSCustomObject]@{ Backup = $b; Target = $target; Kind = $kind; ConfigDir = $null; Label = $label; Messages = 0; Bytes = [int64]0 }
         $previous = $target
     }
 
     # 3. Make sure every target account is signed in before any upload starts, so all the
     #    browser clicking happens now and the restores can run unattended afterwards.
     Write-Host ''
-    Write-Status 'Checking Gmail sign-ins' Info
+    Write-Status 'Checking access to each account' Info
     $tokens = @{}
+    $workspaceKeys = @{}
     $failedTargets = @()
-    foreach ($t in @($pairs | ForEach-Object { $_.Target } | Select-Object -Unique)) {
+
+    # Workspace targets: make sure the domain has a working key, testing it against the
+    # target mailbox itself. A key that isn't authorized there can be swapped on the spot.
+    foreach ($domain in @($pairs | Where-Object { $_.Kind -eq 'Workspace' } | ForEach-Object { ConvertTo-DomainName $_.Target } | Select-Object -Unique)) {
+        $domainProfile = Select-DomainProfile -DomainsRoot $domainsRoot -Domain $domain
+        Write-Check 'Domain' "$domain$(if ($domainProfile.IsNew) { '  (new - setting it up)' })"
+        $key = Get-DomainKeyReady -DomainProfile $domainProfile -DomainsRoot $domainsRoot
+        if ($domainProfile.IsNew) { Invoke-DriveApiStep -ProjectId $key.project_id }
+        $domainTargets = @($pairs | Where-Object { $_.Kind -eq 'Workspace' -and (ConvertTo-DomainName $_.Target) -eq $domain } | ForEach-Object { $_.Target } | Select-Object -Unique)
+        foreach ($t in $domainTargets) {
+            $ok = $false
+            for ($try = 1; $try -le 2 -and -not $ok; $try++) {
+                if ((Test-GYBAuth -GybExe $GybExe -TestEmail $t -ConfigFolder $domainProfile.Dir) -eq 0) { $ok = $true; break }
+                Write-Check 'Access' "$t - the service account couldn't open this mailbox" 'Error'
+                Write-Host '  Common causes: the address doesn''t exist, the key isn''t authorized in this domain, or delegation is still propagating.'
+                if ($try -eq 1) {
+                    $next = (Read-Host '  (R)etry, choose a different (K)ey for this domain, or (S)kip it? [R]').Trim()
+                    if ($next -match '^[sSnN]') { break }
+                    if ($next -match '^[kK]') { $key = Set-DomainKey -DomainProfile $domainProfile -DomainsRoot $domainsRoot }
+                }
+            }
+            if ($ok) {
+                Set-DomainKeyStatus -Dir $domainProfile.Dir -ClientEmail $key.client_email
+                Write-Check 'Access' "$t via $($key.client_email)"
+                $workspaceKeys[$t] = $key
+            } else {
+                $failedTargets += $t
+            }
+        }
+        foreach ($p in $pairs) { if ($domainTargets -contains $p.Target) { $p.ConfigDir = $domainProfile.Dir } }
+    }
+
+    # Personal targets: saved browser sign-ins, renewed or created as needed.
+    foreach ($t in @($pairs | Where-Object { $_.Kind -eq 'Personal' } | ForEach-Object { $_.Target } | Select-Object -Unique)) {
         $check = Test-PersonalSignIn -PersonalDir $personalDir -Email $t
         $needSignIn = $false
         $renewing = $false
@@ -1592,7 +1798,7 @@ function Invoke-RestoreFlow {
         }
     }
     if ($failedTargets.Count -gt 0) {
-        Write-Status "Skipping restores into $($failedTargets -join ', ') - sign-in didn't complete. Re-run to try again." Warn
+        Write-Status "Skipping restores into $($failedTargets -join ', ') - access couldn't be confirmed. Re-run to try again." Warn
         $script:GybExitCode = 1
         $pairs = @($pairs | Where-Object { $failedTargets -notcontains $_.Target })
         if ($pairs.Count -eq 0) { return }
@@ -1618,14 +1824,21 @@ function Invoke-RestoreFlow {
     Write-Host ''
     foreach ($t in @($pairs | ForEach-Object { $_.Target } | Select-Object -Unique)) {
         $needed = ($pairs | Where-Object { $_.Target -eq $t } | Measure-Object -Property Bytes -Sum).Sum
-        $storage = Get-GmailStorage -AccessToken $tokens[$t]
-        if ($storage -and $storage.Limit) {
+        $isWorkspace = $workspaceKeys.ContainsKey($t)
+        $storage = if ($isWorkspace) { Get-WorkspaceStorage -Key $workspaceKeys[$t] -Email $t } else { Get-GmailStorage -AccessToken $tokens[$t] }
+        if ($storage -and -not $storage.Limit) {
+            Write-Check 'Storage' "$t - no storage limit reported, needs up to $(Format-Bytes $needed)"
+        } elseif ($storage) {
             $free = $storage.Limit - $storage.Usage
             $detail = "{0} free of {1}, needs up to {2}" -f (Format-Bytes $free), (Format-Bytes $storage.Limit), (Format-Bytes $needed)
             if ($needed -gt $free) { Write-Check 'Storage' "$t - NOT ENOUGH SPACE: $detail" 'Warn' }
             else { Write-Check 'Storage' "$t - $detail" }
         } else {
             Write-Check 'Storage' "$t - couldn't check free space, needs up to $(Format-Bytes $needed)" 'Info'
+            if ($isWorkspace -and $workspaceKeys[$t].project_id) {
+                Write-Host "  To check it next time, turn on the Google Drive API for project $($workspaceKeys[$t].project_id):" -ForegroundColor DarkGray
+                Write-Host "  https://console.cloud.google.com/apis/library/drive.googleapis.com?project=$($workspaceKeys[$t].project_id)" -ForegroundColor DarkGray
+            }
         }
     }
 
@@ -1643,7 +1856,11 @@ function Invoke-RestoreFlow {
         $labelNote = if ($p.Label) { " (label `"$($p.Label)`")" } else { '' }
         Write-Status "[$i/$($pairs.Count)] Restoring $($p.Backup.Mailbox) into $($p.Target)$labelNote" Info
 
-        $gybArgs = @('--email', $p.Target, '--config-folder', $personalDir, '--action', 'restore', '--local-folder', $p.Backup.Folder)
+        if ($p.Kind -eq 'Workspace') {
+            $gybArgs = @('--email', $p.Target, '--service-account', '--config-folder', $p.ConfigDir, '--action', 'restore', '--local-folder', $p.Backup.Folder)
+        } else {
+            $gybArgs = @('--email', $p.Target, '--config-folder', $personalDir, '--action', 'restore', '--local-folder', $p.Backup.Folder)
+        }
         if ($p.Label) { $gybArgs += @('--label-restored', $p.Label) }
 
         $start = Get-Date
@@ -1749,33 +1966,8 @@ function Invoke-BackupFlow {
 
     $domainProfile = Select-DomainProfile -DomainsRoot $domainsRoot -Domain $Domain
     $configFolder = $domainProfile.Dir
-    $keyFile = Join-Path $configFolder 'oauth2service.json'
     Write-Check 'Domain' $domainProfile.Name
-
-    if ((Test-Path $keyFile) -and (-not $Reauthorize)) {
-        $existingKey = Test-ServiceAccountKeyFile -Path $keyFile
-        if (-not $existingKey) {
-            Write-Check 'Service acct' "oauth2service.json for $($domainProfile.Name) isn't valid - re-run with -Reauthorize" 'Error'
-            throw 'Invalid oauth2service.json'
-        }
-        Write-Check 'Service acct' $existingKey.client_email
-        $saJson = $existingKey
-    } else {
-        Write-Host ''
-        Write-Status "Setting up the service account for $($domainProfile.Name)" Info
-        New-Item -ItemType Directory -Path $configFolder -Force | Out-Null
-        # Other domains' keys can be reused; remote runs have no script folder, so the
-        # current folder is always searched too.
-        $otherDomains = @(Get-DomainProfiles -DomainsRoot $domainsRoot | Where-Object { $_.Name -ne $domainProfile.Name })
-        $keyResult = Get-ServiceAccountKey -SearchDirs @($ScriptFolder, (Get-Location).Path) -ReuseFrom $otherDomains
-        $sourceFull = (Resolve-Path $keyResult.Path).Path
-        if (-not (Test-Path $keyFile) -or $sourceFull -ne (Resolve-Path $keyFile).Path) {
-            Copy-Item -Path $keyResult.Path -Destination $keyFile -Force
-        }
-        Invoke-DelegationStep -KeyJson $keyResult.Json -DomainName $domainProfile.Name
-        $saJson = $keyResult.Json
-        Write-Check 'Service acct' "$($saJson.client_email)  (saved for $($domainProfile.Name))"
-    }
+    $saJson = Get-DomainKeyReady -DomainProfile $domainProfile -DomainsRoot $domainsRoot -Force:$Reauthorize
 
     if ($SkipBackup) {
         # No mailbox list needed for a setup-only run - test whatever address is given/typed.
@@ -1789,15 +1981,31 @@ function Invoke-BackupFlow {
             Write-Host '  Common causes: Client ID/scope mismatch, Gmail API not enabled yet, or delegation still propagating (wait 5-10 min).'
             $script:GybExitCode = 1; return
         }
+        Set-DomainKeyStatus -Dir $configFolder -ClientEmail $saJson.client_email
         Write-Status "Service account confirmed working (tested against $setupTest)" Success
         Write-Status '-SkipBackup set - setup complete, no backups run' Info
         return
     }
 
-    # Phase 3: gather mailboxes (may pull from -MailboxListPath, the Workspace directory, or typing)
-    $mailboxList = @(Get-MailboxList -Mailboxes $Mailboxes -MailboxListPath $MailboxListPath `
-        -PullFromDirectory:$PullFromDirectory -DirectoryAdmin $DirectoryAdmin `
-        -ClientEmail $saJson.client_email -PrivateKeyPem $saJson.private_key -KeyFolder $configFolder -DomainName $domainProfile.Name)
+    # Phase 3: gather mailboxes (may pull from -MailboxListPath, the Workspace directory, or typing).
+    # A directory pull that fails because the key isn't authorized offers a key swap and retries.
+    while ($true) {
+        try {
+            $mailboxList = @(Get-MailboxList -Mailboxes $Mailboxes -MailboxListPath $MailboxListPath `
+                -PullFromDirectory:$PullFromDirectory -DirectoryAdmin $DirectoryAdmin `
+                -ClientEmail $saJson.client_email -PrivateKeyPem $saJson.private_key -KeyFolder $configFolder -DomainName $domainProfile.Name)
+            break
+        } catch {
+            if ("$($_.Exception.Message)" -notlike 'KEYMISMATCH:*') { throw }
+            $swap = (Read-Host '  Choose a different key for this domain and try again? [Y/n]').Trim()
+            if ($swap -match '^[nN]') { $script:GybExitCode = 1; return }
+            $saJson = Set-DomainKey -DomainProfile $domainProfile -DomainsRoot $domainsRoot
+            # Retry the same directory pull with the same admin, without asking again.
+            $PullFromDirectory = $true
+            $DirectoryAdmin = $script:LastDirectoryAdmin
+        }
+    }
+    if ($script:DirectoryPullWorked) { Set-DomainKeyStatus -Dir $configFolder -ClientEmail $saJson.client_email }
 
     if ($mailboxList.Count -eq 0) {
         Write-Status 'No mailboxes selected - nothing to do' Warn
@@ -1823,8 +2031,9 @@ function Invoke-BackupFlow {
         if ($testResult -ne 0 -and $attempt -eq 1) {
             Write-Status "Test failed (exit code $testResult)." Error
             Write-Host '  Common causes: Client ID/scope mismatch, Gmail API not enabled yet, or delegation still propagating (wait 5-10 min).'
-            $retry = Read-Host '  Retry now? (y/n)'
-            if ($retry -ne 'y') { $script:GybExitCode = 1; return }
+            $retry = (Read-Host '  (R)etry, choose a different (K)ey, or (Q)uit? [R]').Trim()
+            if ($retry -match '^[qQnN]') { $script:GybExitCode = 1; return }
+            if ($retry -match '^[kK]') { $saJson = Set-DomainKey -DomainProfile $domainProfile -DomainsRoot $domainsRoot }
         }
     } while ($testResult -ne 0 -and $attempt -eq 1)
 
@@ -1832,6 +2041,7 @@ function Invoke-BackupFlow {
         Write-Status "Still failing after retry (exit code $testResult) - fix the setup above and re-run." Error
         $script:GybExitCode = 1; return
     }
+    Set-DomainKeyStatus -Dir $configFolder -ClientEmail $saJson.client_email
     Write-Status "Service account confirmed working (tested against $effectiveTest)" Success
 
     # Phase 5: run backups
