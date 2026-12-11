@@ -22,6 +22,7 @@
 # =====================================================================
 #
 # CHANGELOG (newest first)
+#   3.8  - Sub-menu (group) option removed: Explorer's 16-entry limit covers the whole Edge Tools cascade, nested items and sub-menu headers included, so groups added no room
 #   3.7  - Sub-menus: optional group = 'Name' on a tool nests it in a cascading sub-menu (first: Software); gets past Explorer's 16-entry-per-menu limit
 #   3.6  - Admin entries go through a local Start-EdgeElevated.ps1: elevated Windows Terminal if wt.exe exists, otherwise the same elevated powershell.exe handoff as before
 #   3.5  - Classic right-click toggle moved out of the installer into its own tool (https://right-click.vcc.net)
@@ -53,7 +54,7 @@
 param(
     [switch]$Uninstall
 )
-$ScriptVersion = "3.7"
+$ScriptVersion = "3.8"
 # ---------------------------------------------------------------------
 # CONFIG
 # ---------------------------------------------------------------------
@@ -75,22 +76,22 @@ $Config = @{
         @{ name = 'Backblaze Upload'; url = 'https://backblaze.vcc.net'; admin = $false  }
         @{ name = 'Chrome Search Fix'; url = 'https://chrome.vcc.net'; admin = $false }
         @{ name = 'DNS Clear Cache'; url = 'https://dns.vcc.net'; admin = $true  }
-        #@{ name = 'Encompass Print Fix'; url = 'https://encompass.vcc.net'; admin = $true; group = 'Software }
+        #@{ name = 'Encompass Print Fix'; url = 'https://encompass.vcc.net'; admin = $true }
         @{ name = 'GWSMO Limit'; url = 'https://gwsmo.vcc.net'; admin = $false }
         @{ name = 'GYB Backup and Restore'; url = 'https://gyb.vcc.net'; admin = $false }
         @{ name = 'Network Scanner'; url = 'https://netscan.vcc.net'; admin = $false  }
         #@{ name = 'Network Scanner Advanced'; url = 'https://netscan.vcc.net'; admin = $true  }
         @{ name = 'PDF Clear Metadata'; url = 'https://pdf.vcc.net'; admin = $false }
         @{ name = 'Print Spooler Clear'; url = 'https://spooler.vcc.net'; admin = $true  }
-        #@{ name = 'QB Entitlement Reset'; url = 'https://qb-reset.vcc.net'; admin = $true; group = 'Software' }
+        #@{ name = 'QB Entitlement Reset'; url = 'https://qb-reset.vcc.net'; admin = $true }
         @{ name = 'SSD Drive Wipe'; url = 'https://trim.vcc.net'; admin = $true }
         @{ name = 'Windows Update Reset'; url = 'https://wu.vcc.net'; admin = $true  }
         @{ name = 'Toggle Classic Right Click'; url = 'https://right-click.vcc.net'; admin = $false }
         # Add more tools here. Push to GitHub, then click "Refresh Tool
         # List" (or re-run the installer) on each machine to pick it up.
-        # Optional: group = 'Name' puts the tool in a sub-menu of that name
-        # (sub-menus appear above the ungrouped tools). Explorer shows at
-        # most 16 entries per menu level, top level and each sub-menu alike.
+        # Explorer shows at most 16 entries in the whole Edge Tools menu.
+        # PowerShell, PowerShell (Admin), Refresh and Remove use 4, which
+        # leaves room for 12 tools; anything past that is silently dropped.
     )
 }
 # ---------------------------------------------------------------------
@@ -264,31 +265,9 @@ function Install-EdgeToolsMenu {
             Set-Item -Path $cmdKey -Value $cmd
             return $itemKey
         }
+        # --- tools, in list order ---
         $lastToolKey = $null
-        # --- sub-menus (tools with a 'group'), in order of first appearance ---
-        # Explorer shows at most 16 entries per static cascading menu, so
-        # grouping is what lets the list grow. Each sub-menu is a nested
-        # cascade: MUIVerb + empty SubCommands + its own shell key.
-        $groups = @($Tools | Where-Object { $_.group } | ForEach-Object { $_.group } | Select-Object -Unique)
-        foreach ($group in $groups) {
-            $safeGroup = ($group -replace '[^a-zA-Z0-9]', '')
-            $groupKey = "$shellKey\{0:D2}_Group_{1}" -f $menuIndex, $safeGroup
-            New-Item -Path $groupKey -Force | Out-Null
-            Set-ItemProperty -Path $groupKey -Name 'MUIVerb' -Value $group
-            Set-ItemProperty -Path $groupKey -Name 'Icon' -Value $Config.Icon
-            Set-ItemProperty -Path $groupKey -Name 'SubCommands' -Value ''
-            $menuIndex++
-            $lastToolKey = $groupKey
-            $groupShell = "$groupKey\shell"
-            New-Item -Path $groupShell -Force | Out-Null
-            $subIndex = 0
-            foreach ($tool in ($Tools | Where-Object { $_.group -eq $group })) {
-                New-ToolEntry -ParentShell $groupShell -Index $subIndex -Tool $tool | Out-Null
-                $subIndex++
-            }
-        }
-        # --- ungrouped tools, top level ---
-        foreach ($tool in ($Tools | Where-Object { -not $_.group })) {
+        foreach ($tool in $Tools) {
             $lastToolKey = New-ToolEntry -ParentShell $shellKey -Index $menuIndex -Tool $tool
             $menuIndex++
         }
@@ -344,6 +323,9 @@ if ($Uninstall) {
 if ($Config.Tools.Count -eq 0) {
     Write-Status "No tools defined in `$Config.Tools - nothing to install." 'x'
     return
+}
+if ($Config.Tools.Count -gt 12) {
+    Write-Status "$($Config.Tools.Count) tools defined - Explorer shows 16 menu entries max, so the last $($Config.Tools.Count - 12) entr(ies) won't appear (Remove Edge Tools goes first)." '!'
 }
 Deploy-Launcher
 Deploy-Elevator
