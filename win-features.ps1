@@ -15,6 +15,8 @@
 # Requires: Administrator (relaunches itself elevated if started without it)
 #
 # Changelog:
+#   1.4 - Fixed hiberfil.sys always showing as missing (locked file; now found
+#         via a directory listing instead of Get-Item).
 #   1.3 - Main menu status details changed from DarkYellow to DarkCyan.
 #   1.2 - Menu options shown as 1) / R) / Q) / B) like the other tools;
 #         R/Q/B in white with a separator line above Select.
@@ -35,7 +37,7 @@
 $ErrorActionPreference = 'Stop'
 
 # --- CONFIG ------------------------------------------------------------------
-$ScriptVersion  = '1.3'
+$ScriptVersion  = '1.4'
 $ScriptUrl      = 'win-features.vcc.net'          # used when relaunching elevated
 
 $RdpDaysDefault = 30                              # RDP report: default days to scan
@@ -799,7 +801,10 @@ function Invoke-WifiMenu {
 # HIBERNATE / FAST STARTUP
 # ============================================================================
 function Get-HiberFile {
-    Get-Item -LiteralPath "$env:SystemDrive\hiberfil.sys" -Force -ErrorAction SilentlyContinue
+    # Get-Item/Test-Path report locked system files (hiberfil.sys, pagefile.sys)
+    # as missing; listing the drive root finds them.
+    Get-ChildItem -LiteralPath "$env:SystemDrive\" -Filter 'hiberfil.sys' -Force -ErrorAction SilentlyContinue |
+        Select-Object -First 1
 }
 
 function Get-HibernateStatus {
