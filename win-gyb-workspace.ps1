@@ -1,5 +1,5 @@
 # ============================================================================
-# Backup-GYBMailboxes.ps1 v3.0
+# Backup-GYBMailboxes.ps1 v3.1
 # ----------------------------------------------------------------------------
 # All-in-one setup + runner for GYB (Got Your Back): backs up Google Workspace
 # mailboxes using a domain-wide-delegated service account (no per-mailbox
@@ -82,6 +82,9 @@
 #   keeps (GYB, key, logs, scratch files) lives under %LOCALAPPDATA%\EdgeTools.
 #
 # CHANGELOG (newest first)
+#   3.1  Blocks idle sleep for the whole run (same method as the Backblaze
+#        script, no admin needed), released when the run ends, fails or is
+#        stopped with Ctrl+C. The screen can still turn off.
 #   3.0  Restore mode: restore backups into personal Gmail accounts, chosen at
 #        the start or with -Mode Restore. Lists backups from every folder
 #        backups were saved to (now remembered), shows where each was already
@@ -215,7 +218,7 @@ param(
     [switch]$Help
 )
 
-$ScriptVersion = '3.0'
+$ScriptVersion = '3.1'
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 # How we were launched decides how we finish. A saved .ps1 can safely "exit" with a code
@@ -241,6 +244,27 @@ function Write-Status {
         'Info'    { Write-Host "[*] $Message" -ForegroundColor Cyan }
         'Warn'    { Write-Host "[!] $Message" -ForegroundColor Yellow }
         'Error'   { Write-Host "[x] $Message" -ForegroundColor Red }
+    }
+}
+
+function Set-KeepAwake {
+    # Blocks idle sleep while this PowerShell process runs: ES_CONTINUOUS (0x80000000) |
+    # ES_SYSTEM_REQUIRED (0x1). No admin needed. The display can still turn off. Windows
+    # releases it automatically if the window is closed.
+    param([bool]$On)
+    if ($env:OS -ne 'Windows_NT') { return }
+    try {
+        if (-not ('EdgeTools.Power' -as [type])) {
+            Add-Type -Namespace EdgeTools -Name Power -MemberDefinition @'
+[DllImport("kernel32.dll")]
+public static extern uint SetThreadExecutionState(uint esFlags);
+'@
+        }
+        $flags = if ($On) { [uint32]2147483649 } else { [uint32]2147483648 }
+        if ([EdgeTools.Power]::SetThreadExecutionState($flags) -eq 0) { throw 'call returned 0' }
+        if ($On) { Write-Check 'Sleep' 'blocked until this run finishes' }
+    } catch {
+        if ($On) { Write-Check 'Sleep' "couldn't block sleep: $($_.Exception.Message)" 'Warn' }
     }
 }
 
@@ -1837,6 +1861,7 @@ function Invoke-GYBBackupMain {
     Write-Host "Backup-GYBMailboxes.ps1 v$ScriptVersion" -ForegroundColor DarkGray
     Write-Host ''
     if ($transcriptStarted) { Write-Check 'Session log' $sessionLog 'Info' }
+    Set-KeepAwake $true
 
     try {
         $gybExe = Initialize-GYB
@@ -1852,6 +1877,7 @@ function Invoke-GYBBackupMain {
         $script:GybExitCode = 1
     }
     finally {
+        Set-KeepAwake $false
         if ($transcriptStarted) { try { Stop-Transcript | Out-Null } catch {} }
     }
 }
