@@ -83,7 +83,7 @@ $Config = @{
         @{ name = 'PDF Clear Metadata'; url = 'https://pdf.vcc.net'; admin = $false }
         @{ name = 'Print Spooler Clear'; url = 'https://spooler.vcc.net'; admin = $true  }
         @{ name = 'QB Entitlement Reset'; url = 'https://qb-reset.vcc.net'; admin = $true; group = 'Software' }
-        @{ name = 'TrimWipe'; url = 'https://trim.vcc.net'; admin = $false }
+        @{ name = 'SSD Drive Wipe'; url = 'https://trim.vcc.net'; admin = $false }
         @{ name = 'Windows Update Reset'; url = 'https://wu.vcc.net'; admin = $true  }
         @{ name = 'Toggle Classic Right Click'; url = 'https://right-click.vcc.net'; admin = $false }
         # Add more tools here. Push to GitHub, then click "Refresh Tool
