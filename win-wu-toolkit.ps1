@@ -57,6 +57,9 @@
 #     & ([scriptblock]::Create((irm wu.vcc.net))) -Action Hide -KB 5129195
 #
 # CHANGELOG (newest first):
+#   v1.4 - Section titles magenta instead of green, so they don't
+#          share a color with [+] success lines.
+#   v1.3 - Section titles are green instead of white.
 #   v1.2 - Menu simplified to Reset / Hide / Unhide. Disk cleanup is
 #          now a stage of Reset: after the services restart it asks
 #          [Y/n] to clean, then [y/N] for DISM. -Action Reset still
@@ -95,7 +98,7 @@ param(
 # ============================================================
 # CONFIG
 # ============================================================
-$ScriptVersion   = "1.2"
+$ScriptVersion   = "1.4"
 $ClearCrashDumps = $true          # MEMORY.DMP, Minidump, LiveKernelReports, WER queues
 
 # Stop order. usosvc first - it can trigger wuauserv back up.
@@ -132,7 +135,7 @@ function Write-Section {
     $bar = "=" * 60
     Write-Host ""
     Write-Host $bar -ForegroundColor DarkGray
-    Write-Host $Label.ToUpper() -ForegroundColor White
+    Write-Host $Label.ToUpper() -ForegroundColor Magenta
     Write-Host $bar -ForegroundColor DarkGray
 }
 
