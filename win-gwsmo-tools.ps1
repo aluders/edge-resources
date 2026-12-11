@@ -34,6 +34,8 @@
 #   - Outlook is closed gracefully (never force-killed) to protect the PST.
 #
 # Changelog:
+#   1.3 - Added Outlook install check at startup (App Paths registry entry).
+#         GWSMO check now reports "installed" / "not found" to match.
 #   1.2 - Removed Outlook bitness output. Detection still runs silently so
 #         32-bit Outlook gets the Wow6432Node mailbox size value.
 #   1.1 - Header and menu styled to match WU Toolkit: blue rule bars, cyan
@@ -48,7 +50,7 @@
 & {
 
 # ---- CONFIG ------------------------------------------------------------------
-$Version       = '1.2'
+$Version       = '1.3'
 $MinGB         = 1
 $MaxGB         = 49    # Outlook's default PST cap is 50 GB; stay under it
 $RegPath       = 'HKCU:\Software\Google\Google Apps Sync\EmailSync'
@@ -254,7 +256,10 @@ Write-Info "User: $($id.Name)"
 $gwsmoInstalled = (Test-Path 'HKCU:\Software\Google\Google Apps Sync') -or
                   (Test-Path "${env:ProgramFiles(x86)}\Google\Google Apps Sync") -or
                   (Test-Path "$env:ProgramFiles\Google\Google Apps Sync")
-if (-not $gwsmoInstalled) { Write-Warn "GWSMO doesn't appear to be installed or set up for this user." }
+if ($gwsmoInstalled) { Write-Info "GWSMO: installed" } else { Write-Warn "GWSMO: not found" }
+
+$olExe = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\OUTLOOK.EXE' -ErrorAction SilentlyContinue).'(default)'
+if ($olExe -and (Test-Path ($olExe.Trim('"')))) { Write-Info "Outlook: installed" } else { Write-Warn "Outlook: not found" }
 
 $bitness = Get-OutlookBitness
 $UseWow = ($bitness -eq 'x86') -and [Environment]::Is64BitOperatingSystem
