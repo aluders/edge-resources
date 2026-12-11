@@ -22,6 +22,7 @@
 # =====================================================================
 #
 # CHANGELOG (newest first)
+#   3.6  - Admin entries go through a local Start-EdgeElevated.ps1: elevated Windows Terminal if wt.exe exists, otherwise the same elevated powershell.exe handoff as before
 #   3.5  - Classic right-click toggle moved out of the installer into its own tool (https://right-click.vcc.net)
 #   3.4  - Classic right-click toggle uses only {86ca1aa0-34aa-4e8b-a509-50c905bae2a2}
 #   3.3  - Added "Toggle Classic Right-Click" above Refresh: per-user enable/disable of the Win11 compact menu (both known CLSIDs), local script via -File, Explorer restarted only if it stays down
@@ -51,7 +52,7 @@
 param(
     [switch]$Uninstall
 )
-$ScriptVersion = "3.5"
+$ScriptVersion = "3.6"
 # ---------------------------------------------------------------------
 # CONFIG
 # ---------------------------------------------------------------------
@@ -59,6 +60,7 @@ $Config = @{
     InstallerUrl      = 'https://menu.vcc.net'   # used by the self-refresh menu entry
     LauncherPath      = Join-Path $env:LOCALAPPDATA 'EdgeTools\Invoke-EdgeTool.ps1'
     UninstallerPath   = Join-Path $env:LOCALAPPDATA 'EdgeTools\Uninstall-EdgeTools.ps1'
+    ElevatorPath      = Join-Path $env:LOCALAPPDATA 'EdgeTools\Start-EdgeElevated.ps1'
     InstallerLocalPath = Join-Path $env:LOCALAPPDATA 'EdgeTools\install-edge-tools-context-menu.ps1'
     MenuLabel    = 'Edge Tools'
     Icon         = 'powershell.exe'
@@ -102,16 +104,52 @@ function Deploy-Launcher {
     }
     $launcherContent = @'
 param(
-    [Parameter(Mandatory)][string]$ToolUrl,
+    [string]$ToolUrl,
     [Parameter(Mandatory)][string]$Path
 )
 Set-Location -LiteralPath $Path
-Write-Host "[*] Path: $Path" -ForegroundColor Cyan
-Write-Host "[*] Running $ToolUrl ..." -ForegroundColor Cyan
-Invoke-RestMethod $ToolUrl | Invoke-Expression
+# No -ToolUrl = plain "PowerShell (Admin)" prompt; just land in the folder.
+if ($ToolUrl) {
+    Write-Host "[*] Path: $Path" -ForegroundColor Cyan
+    Write-Host "[*] Running $ToolUrl ..." -ForegroundColor Cyan
+    Invoke-RestMethod $ToolUrl | Invoke-Expression
+}
 '@
     Set-Content -Path $Config.LauncherPath -Value $launcherContent -Encoding UTF8 -Force
     Write-Status "Launcher deployed to $($Config.LauncherPath)" '+'
+}
+function Deploy-Elevator {
+    # Every admin entry runs this helper, which picks the console host at
+    # click time: elevated Windows Terminal if wt.exe is available,
+    # otherwise elevated powershell.exe (conhost). Elevated processes don't
+    # get handed off to Terminal as the default terminal, which is why
+    # admin windows used to open in the blue conhost profile.
+    $elevatorContent = @'
+param(
+    [Parameter(Mandatory)][string]$Path,
+    [string]$ToolUrl
+)
+$launcher = Join-Path $PSScriptRoot 'Invoke-EdgeTool.ps1'
+# A drive root ("C:\") would end in \" on the command line, which escapes
+# the closing quote. "C:\." is the same folder without that problem.
+if ($Path.EndsWith('\')) { $Path += '.' }
+$psArgs = "-NoExit -ExecutionPolicy Bypass -File `"$launcher`" -Path `"$Path`""
+if ($ToolUrl) { $psArgs += " -ToolUrl `"$ToolUrl`"" }
+try {
+    if (Get-Command wt.exe -ErrorAction SilentlyContinue) {
+        # wt treats ';' as a new-tab separator; '\;' passes it through.
+        Start-Process wt.exe -Verb RunAs -ArgumentList ('powershell.exe ' + ($psArgs -replace ';', '\;'))
+    }
+    else {
+        Start-Process powershell.exe -Verb RunAs -ArgumentList $psArgs
+    }
+}
+catch {
+    # UAC prompt cancelled - nothing to do.
+}
+'@
+    Set-Content -Path $Config.ElevatorPath -Value $elevatorContent -Encoding UTF8 -Force
+    Write-Status "Elevation helper deployed to $($Config.ElevatorPath)" '+'
 }
 function Deploy-Uninstaller {
     # Deployed locally so "Remove Edge Tools" can run entirely offline via
@@ -195,9 +233,8 @@ function Install-EdgeToolsMenu {
         $menuIndex++
         $psAdminCmdKey = "$psAdminKey\command"
         New-Item -Path $psAdminCmdKey -Force | Out-Null
-        # NB: doubled single-quotes ('') around %V escape a literal quote
-        # inside the single-quoted -ArgumentList string - not a typo.
-        $psAdminCmd = "powershell.exe -Command `"Start-Process powershell.exe -Verb RunAs -ArgumentList '-NoExit -Command Set-Location -LiteralPath ''%V'''`""
+        # Elevation (and Terminal-vs-conhost) handled by Start-EdgeElevated.ps1.
+        $psAdminCmd = "powershell.exe -ExecutionPolicy Bypass -File `"$($Config.ElevatorPath)`" -Path `"%V`""
         Set-Item -Path $psAdminCmdKey -Value $psAdminCmd
         # --- tools, alphabetical ---
         $lastToolKey = $null
@@ -213,11 +250,8 @@ function Install-EdgeToolsMenu {
             if ($tool.admin -eq $true) {
                 Set-ItemProperty -Path $itemKey -Name 'MUIVerb' -Value $tool.name
                 Set-ItemProperty -Path $itemKey -Name 'HasLUAShield' -Value ''
-                # NB: \`" (backslash + quote) below is deliberate, not a typo -
-                # it embeds a literal quote inside the single-quoted
-                # -ArgumentList string without breaking out of the outer
-                # -Command string. Tested with paths containing spaces.
-                $adminCmd = "powershell.exe -Command `"Start-Process powershell.exe -Verb RunAs -ArgumentList '-NoExit -ExecutionPolicy Bypass -File \`"$($Config.LauncherPath)\`" -ToolUrl \`"$($tool.url)\`" -Path \`"%V\`"'`""
+                # Elevation (and Terminal-vs-conhost) handled by Start-EdgeElevated.ps1.
+                $adminCmd = "powershell.exe -ExecutionPolicy Bypass -File `"$($Config.ElevatorPath)`" -ToolUrl `"$($tool.url)`" -Path `"%V`""
                 Set-Item -Path $cmdKey -Value $adminCmd
             }
             else {
@@ -280,6 +314,7 @@ if ($Config.Tools.Count -eq 0) {
     return
 }
 Deploy-Launcher
+Deploy-Elevator
 Deploy-Uninstaller
 Remove-EdgeToolsMenu
 Install-EdgeToolsMenu -Tools $Config.Tools
