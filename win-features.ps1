@@ -15,6 +15,9 @@
 # Requires: Administrator (relaunches itself elevated if started without it)
 #
 # Changelog:
+#   1.1 - Main menu: status details shown in DarkYellow for easier scanning
+#         (submenus unchanged). RDP logon report gets a preview line on the
+#         main menu (default days), read at launch and on R Refresh.
 #   1.0 - Initial release. Merges rdp-report.vcc.net, ssh.vcc.net and
 #         wifipass.vcc.net; adds Remote Desktop, L2TP NAT-T and Hibernate.
 #         RDP report now catches NLA failures (RdpCoreTS 140) and sorts by
@@ -29,7 +32,7 @@
 $ErrorActionPreference = 'Stop'
 
 # --- CONFIG ------------------------------------------------------------------
-$ScriptVersion  = '1.0'
+$ScriptVersion  = '1.1'
 $ScriptUrl      = 'win-features.vcc.net'          # used when relaunching elevated
 
 $RdpDaysDefault = 30                              # RDP report: default days to scan
@@ -60,6 +63,9 @@ $FastStartupKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power'
 # Changes made this session that need a reboot (shown on the main menu).
 $RebootReasons  = New-Object System.Collections.Generic.List[string]
 
+# Values cached between menu redraws (RDP preview is only re-read on Refresh).
+$Cache          = @{ RdpPreview = $null }
+
 # --- Output helpers ----------------------------------------------------------
 function Write-Status {
     param(
@@ -88,10 +94,10 @@ function New-Status {
 }
 
 function Write-ItemStatus {
-    param($Status, [int]$Indent = 7)
+    param($Status, [int]$Indent = 7, [string]$DetailColor = 'DarkGray')
     $pad = ' ' * $Indent
     if ($Status.State -eq 'INFO') {
-        Write-Host "$pad$($Status.Detail)" -ForegroundColor DarkGray
+        Write-Host "$pad$($Status.Detail)" -ForegroundColor $DetailColor
         return
     }
     $color = switch ($Status.State) {
@@ -101,7 +107,7 @@ function Write-ItemStatus {
         default  { 'DarkGray' }
     }
     Write-Host "$pad$($Status.State)" -ForegroundColor $color -NoNewline
-    if ($Status.Detail) { Write-Host " - $($Status.Detail)" -ForegroundColor DarkGray }
+    if ($Status.Detail) { Write-Host " - $($Status.Detail)" -ForegroundColor $DetailColor }
     else                { Write-Host '' }
 }
 
@@ -115,7 +121,7 @@ function Write-MenuItem {
     param([string]$Key, [string]$Label, [scriptblock]$Check)
     Write-Host "  $Key  " -NoNewline
     Write-Host $Label -ForegroundColor White
-    if ($Check) { Write-ItemStatus (Get-SafeStatus $Check) }
+    if ($Check) { Write-ItemStatus (Get-SafeStatus $Check) -DetailColor 'DarkYellow' }
 }
 
 function Read-YesNo {
@@ -250,24 +256,14 @@ function Get-EventDataMap {
     $map
 }
 
-function Invoke-RdpReport {
-    Clear-Host
-    Write-Separator
-    Write-Host ' RDP Logon Report' -ForegroundColor White
-    Write-Separator
+function Get-RdpLogons {
+    # Collects RDP logon events for the last N days. Shared by the full report
+    # and the main-menu preview so both always agree.
+    param([int]$Days)
 
-    $in   = (Read-Host " Days to scan [$RdpDaysDefault]").Trim()
-    $days = $RdpDaysDefault
-    if ($in -and (-not [int]::TryParse($in, [ref]$days) -or $days -lt 1)) {
-        Write-Status 'Enter a whole number of days.' -Type Error
-        return
-    }
-
-    $start = (Get-Date).AddDays(-$days)
-    $ms    = [int64]$days * 86400000
-    Write-Status "Scanning logs for the last $days day(s)..."
-
-    $rows = New-Object System.Collections.Generic.List[object]
+    $start = (Get-Date).AddDays(-$Days)
+    $ms    = [int64]$Days * 86400000
+    $rows  = New-Object System.Collections.Generic.List[object]
 
     # Security log: 4624 success / 4625 failure, LogonType 10 (RDP) or 7 (reconnect).
     # Filtering on LogonType inside the query keeps MaxEvents from filling with
@@ -302,12 +298,68 @@ function Invoke-RdpReport {
         })
     }
 
+    [pscustomobject]@{
+        Rows   = $rows
+        Start  = $start
+        Capped = ($secEvents.Count -ge $RdpMaxEvents -or $nlaEvents.Count -ge $RdpMaxEvents)
+    }
+}
+
+function Update-RdpPreview {
+    try {
+        $rows = (Get-RdpLogons -Days $RdpDaysDefault).Rows
+        $Cache.RdpPreview = [pscustomobject]@{
+            Days    = $RdpDaysDefault
+            Success = @($rows | Where-Object { $_.Status -eq 'Success' }).Count
+            Failed  = @($rows | Where-Object { $_.Status -eq 'Failed' }).Count
+            IPs     = @($rows | Where-Object { $_.IP -ne '-' } | Select-Object -ExpandProperty IP -Unique).Count
+        }
+    }
+    catch {
+        $Cache.RdpPreview = $null
+    }
+}
+
+function Write-RdpPreview {
+    $pad = ' ' * 7
+    $p   = $Cache.RdpPreview
+    if (-not $p) {
+        Write-Host "${pad}preview unavailable" -ForegroundColor DarkGray
+        return
+    }
+    if (($p.Success + $p.Failed) -eq 0) {
+        Write-Host "$pad$($p.Days) days - no RDP logons" -ForegroundColor DarkYellow
+        return
+    }
+    $ipText = if ($p.IPs -eq 1) { '1 IP' } else { "$($p.IPs) IPs" }
+    Write-Host "$pad$($p.Days) days - $($p.Success) successful, " -ForegroundColor DarkYellow -NoNewline
+    Write-Host "$($p.Failed) failed" -ForegroundColor $(if ($p.Failed) { 'Yellow' } else { 'DarkYellow' }) -NoNewline
+    Write-Host " from $ipText" -ForegroundColor DarkYellow
+}
+
+function Invoke-RdpReport {
+    Clear-Host
+    Write-Separator
+    Write-Host ' RDP Logon Report' -ForegroundColor White
+    Write-Separator
+
+    $in   = (Read-Host " Days to scan [$RdpDaysDefault]").Trim()
+    $days = $RdpDaysDefault
+    if ($in -and (-not [int]::TryParse($in, [ref]$days) -or $days -lt 1)) {
+        Write-Status 'Enter a whole number of days.' -Type Error
+        return
+    }
+
+    Write-Status "Scanning logs for the last $days day(s)..."
+    $result = Get-RdpLogons -Days $days
+    $rows   = $result.Rows
+
     # Coverage warnings
     $oldest = Get-WinEvent -LogName Security -MaxEvents 1 -Oldest -ErrorAction SilentlyContinue
-    if ($oldest -and $oldest.TimeCreated -gt $start) {
+    if ($oldest -and $oldest.TimeCreated -gt $result.Start) {
         Write-Status ("Security log only goes back to {0:yyyy-MM-dd HH:mm}; older events have rolled off." -f $oldest.TimeCreated) -Type Warn
     }
-    if ($secEvents.Count -ge $RdpMaxEvents -or $nlaEvents.Count -ge $RdpMaxEvents) {
+    if ($result.Capped) {
         Write-Status "Hit the $RdpMaxEvents event cap; results may not cover all $days days." -Type Warn
     }
 
@@ -824,6 +876,7 @@ function Show-MainMenu {
     Write-Host ' REMOTE ACCESS' -ForegroundColor Cyan
     Write-MenuItem '1' 'Remote Desktop'   { Get-RdpStatus }
     Write-MenuItem '2' 'RDP logon report'
+    Write-RdpPreview
     Write-MenuItem '3' 'OpenSSH Server'   { Get-SshStatus }
     Write-Host ''
     Write-Host ' NETWORK' -ForegroundColor Cyan
@@ -840,6 +893,9 @@ function Show-MainMenu {
     Write-Separator
     Write-Host '  R Refresh   Q Quit' -ForegroundColor DarkGray
 }
+
+Write-Status 'Reading RDP logon history...'
+Update-RdpPreview
 
 while ($true) {
     Show-MainMenu
@@ -858,7 +914,8 @@ while ($true) {
             }
             return
         }
-        default { }   # R or anything else redraws (refreshes statuses)
+        'r' { Update-RdpPreview }
+        default { }   # anything else just redraws (live statuses re-read every time)
     }
 }
 
