@@ -1,0 +1,7 @@
+Fix on each Mac:
+
+Go to System Settings → Privacy & Security → Screen & System Audio Recording. On older macOS versions it's just "Screen Recording." Turn on meshagent. If it isn't listed, click +, press ⌘⇧G and add /usr/local/mesh_services/meshagent/meshagent.
+While you're in there, also turn on meshagent under Accessibility. Without it you'll see the screen but your mouse and keyboard won't do anything.
+Restart the agent so it picks up the permission, either by rebooting or from the MeshCentral terminal:
+
+sudo launchctl kickstart -k system/meshagent
