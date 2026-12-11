@@ -22,6 +22,7 @@
 # =====================================================================
 #
 # CHANGELOG (newest first)
+#   3.9  - PowerShell and PowerShell (Admin) now block system sleep while the window is open (process-scoped power request, released on close)
 #   3.8  - Sub-menu (group) option removed: Explorer's 16-entry limit covers the whole Edge Tools cascade, nested items and sub-menu headers included, so groups added no room
 #   3.7  - Sub-menus: optional group = 'Name' on a tool nests it in a cascading sub-menu (first: Software); gets past Explorer's 16-entry-per-menu limit
 #   3.6  - Admin entries go through a local Start-EdgeElevated.ps1: elevated Windows Terminal if wt.exe exists, otherwise the same elevated powershell.exe handoff as before
@@ -54,7 +55,7 @@
 param(
     [switch]$Uninstall
 )
-$ScriptVersion = "3.8"
+$ScriptVersion = "3.9"
 # ---------------------------------------------------------------------
 # CONFIG
 # ---------------------------------------------------------------------
@@ -116,7 +117,42 @@ param(
     [Parameter(Mandatory)][string]$Path
 )
 Set-Location -LiteralPath $Path
-# No -ToolUrl = plain "PowerShell (Admin)" prompt; just land in the folder.
+# No -ToolUrl = plain PowerShell / PowerShell (Admin) prompt: land in the
+# folder and keep the PC awake while the window is open. A power request is
+# tied to this process, so closing the window releases it - nothing to undo.
+if (-not $ToolUrl) {
+    try {
+        if (-not ('EdgeKeepAwake' -as [type])) {
+            Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class EdgeKeepAwake {
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct REASON_CONTEXT {
+        public uint Version;
+        public uint Flags;
+        [MarshalAs(UnmanagedType.LPWStr)] public string SimpleReasonString;
+    }
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern IntPtr PowerCreateRequest(ref REASON_CONTEXT context);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool PowerSetRequest(IntPtr handle, int requestType);
+    public static bool Start(string reason) {
+        // Version 0, Flags 1 = POWER_REQUEST_CONTEXT_SIMPLE_STRING
+        REASON_CONTEXT ctx = new REASON_CONTEXT { Version = 0, Flags = 1, SimpleReasonString = reason };
+        IntPtr h = PowerCreateRequest(ref ctx);
+        if (h == IntPtr.Zero || h == new IntPtr(-1)) { return false; }
+        // 1 = PowerRequestSystemRequired (system sleep only; the display can still turn off)
+        return PowerSetRequest(h, 1);
+    }
+}
+"@
+        }
+        if ([EdgeKeepAwake]::Start('Edge Tools PowerShell window is open')) {
+            Write-Host "[*] Sleep blocked while this window is open." -ForegroundColor Cyan
+        }
+    } catch {}
+}
 if ($ToolUrl) {
     Write-Host "[*] Path: $Path" -ForegroundColor Cyan
     Write-Host "[*] Running $ToolUrl ..." -ForegroundColor Cyan
@@ -228,7 +264,10 @@ function Install-EdgeToolsMenu {
         $menuIndex++
         $psCmdKey = "$psKey\command"
         New-Item -Path $psCmdKey -Force | Out-Null
-        $psCmd = "powershell.exe -NoExit -Command `"Set-Location -LiteralPath '%V'`""
+        # Runs the launcher with no -ToolUrl: cd to the folder + block sleep.
+        # -Command with '%V' (not -File with "%V") so a drive root like C:\
+        # doesn't end in \" and break the quoting.
+        $psCmd = "powershell.exe -NoExit -ExecutionPolicy Bypass -Command `"& \`"$($Config.LauncherPath)\`" -Path '%V'`""
         Set-Item -Path $psCmdKey -Value $psCmd
         $psAdminKey = "$shellKey\{0:D2}_PowerShellAdmin" -f $menuIndex
         New-Item -Path $psAdminKey -Force | Out-Null
