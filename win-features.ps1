@@ -15,6 +15,8 @@
 # Requires: Administrator (relaunches itself elevated if started without it)
 #
 # Changelog:
+#   1.2 - Menu options shown as 1) / R) / Q) / B) like the other tools;
+#         R/Q/B in white with a separator line above Select.
 #   1.1 - Main menu: status details shown in DarkYellow for easier scanning
 #         (submenus unchanged). RDP logon report gets a preview line on the
 #         main menu (default days), read at launch and on R Refresh.
@@ -32,7 +34,7 @@
 $ErrorActionPreference = 'Stop'
 
 # --- CONFIG ------------------------------------------------------------------
-$ScriptVersion  = '1.1'
+$ScriptVersion  = '1.2'
 $ScriptUrl      = 'win-features.vcc.net'          # used when relaunching elevated
 
 $RdpDaysDefault = 30                              # RDP report: default days to scan
@@ -119,7 +121,7 @@ function Get-SafeStatus {
 
 function Write-MenuItem {
     param([string]$Key, [string]$Label, [scriptblock]$Check)
-    Write-Host "  $Key  " -NoNewline
+    Write-Host "  $Key) " -NoNewline
     Write-Host $Label -ForegroundColor White
     if ($Check) { Write-ItemStatus (Get-SafeStatus $Check) -DetailColor 'DarkYellow' }
 }
@@ -172,10 +174,10 @@ function Invoke-Submenu {
         if ($Check) { Write-ItemStatus (Get-SafeStatus $Check) -Indent 1 }
         Write-Separator
         for ($i = 0; $i -lt $Actions.Count; $i++) {
-            Write-Host ("  {0}  {1}" -f ($i + 1), $Actions[$i].Label)
+            Write-Host ("  {0}) {1}" -f ($i + 1), $Actions[$i].Label)
         }
         Write-Host ''
-        Write-Host '  B Back' -ForegroundColor DarkGray
+        Write-Host '  B) Back' -ForegroundColor White
         Write-Separator
         $sel = (Read-Host ' Select').Trim()
         if ($sel -match '^[bBqQ]$') { return }
@@ -508,10 +510,10 @@ function Select-SshShell {
     }
 
     Write-Status "Current shell: $(Get-SshShellLabel)"
-    Write-Host '  1  PowerShell 5.1'
-    if ($pwsh) { Write-Host '  2  PowerShell 7' }
-    else       { Write-Host '  2  PowerShell 7 (not installed)' -ForegroundColor DarkGray }
-    Write-Host '  3  cmd (Windows default)'
+    Write-Host '  1) PowerShell 5.1'
+    if ($pwsh) { Write-Host '  2) PowerShell 7' }
+    else       { Write-Host '  2) PowerShell 7 (not installed)' -ForegroundColor DarkGray }
+    Write-Host '  3) cmd (Windows default)'
     $sel = (Read-Host ' Select').Trim()
 
     switch ($sel) {
@@ -891,7 +893,9 @@ function Show-MainMenu {
         Write-Status "Reboot required - you applied: $($RebootReasons -join ', ')" -Type Warn
     }
     Write-Separator
-    Write-Host '  R Refresh   Q Quit' -ForegroundColor DarkGray
+    Write-Host '  R) Refresh' -ForegroundColor White
+    Write-Host '  Q) Quit' -ForegroundColor White
+    Write-Separator
 }
 
 Write-Status 'Reading RDP logon history...'
