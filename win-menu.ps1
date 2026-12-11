@@ -85,7 +85,7 @@ $Config = @{
         @{ name = 'Print Spooler Clear'; url = 'https://spooler.vcc.net'; admin = $true  }
         #@{ name = 'QB Entitlement Reset'; url = 'https://qb-reset.vcc.net'; admin = $true }
         @{ name = 'SSD Drive Wipe'; url = 'https://trim.vcc.net'; admin = $true }
-        @{ name = 'Windows Update Reset'; url = 'https://wu.vcc.net'; admin = $true  }
+        @{ name = 'Windows Update Toolkit'; url = 'https://wu.vcc.net'; admin = $true  }
         @{ name = 'Toggle Classic Right Click'; url = 'https://right-click.vcc.net'; admin = $false }
         # Add more tools here. Push to GitHub, then click "Refresh Tool
         # List" (or re-run the installer) on each machine to pick it up.
