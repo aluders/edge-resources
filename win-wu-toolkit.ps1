@@ -56,6 +56,9 @@
 #     & ([scriptblock]::Create((irm wu.vcc.net))) -Action Hide -KB 5129195
 #
 # CHANGELOG (newest first):
+#   v1.1 - Fixed "attribute cannot be added because variable Action
+#          ... would no longer be valid" under irm | iex. Dropped
+#          [ValidateSet] on -Action; the value is checked in MAIN.
 #   v1.0 - Merged Reset-WindowsUpdate.ps1 v2.1 and
 #          Hide-WindowsUpdateKB.ps1 v2.0 into one toolkit with
 #          a start menu and -Action for non-interactive runs.
@@ -74,8 +77,10 @@
 # ============================================================
 [CmdletBinding()]
 param(
-    [ValidateSet("Reset", "Hide", "Unhide")]
-    [string]$Action,              # skip the menu and run one action
+    # No [ValidateSet] - under irm | iex the param block runs as plain
+    # variable declarations, and the empty default fails the set.
+    # Checked in MAIN instead.
+    [string]$Action,              # Reset | Hide | Unhide - skips the menu
     [string]$KB,                  # for Hide/Unhide; prompted if omitted
     [switch]$ComponentCleanup,    # Reset: also run DISM StartComponentCleanup
     [int]$TempAgeHours = 24       # Reset: leave temp files newer than this (0 = all)
@@ -84,7 +89,7 @@ param(
 # ============================================================
 # CONFIG
 # ============================================================
-$ScriptVersion   = "1.0"
+$ScriptVersion   = "1.1"
 $ClearCrashDumps = $true          # MEMORY.DMP, Minidump, LiveKernelReports, WER queues
 
 # Stop order. usosvc first - it can trigger wuauserv back up.
@@ -529,6 +534,11 @@ if (-not (Test-Admin)) {
 }
 
 if ($Action) {
+    if ($Action -notin @("Reset", "Hide", "Unhide")) {
+        Write-Status "Unknown -Action '$Action'. Use Reset, Hide or Unhide." "Error"
+        if ($RunFromFile) { exit 1 } else { return }
+    }
+
     switch ($Action) {
         "Reset"  { Invoke-Reset -ComponentCleanup:$ComponentCleanup }
         "Hide"   { Invoke-KBVisibility -KB $KB }
