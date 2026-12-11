@@ -1,4 +1,4 @@
-#    Network Scanner  (Windows)  v1.9
+#    Network Scanner  (Windows)  v2.0
 #    ===================================
 #    Discovers every device on the local subnet using a layered approach:
 #    ICMP ping sweep, ARP/neighbor cache, reverse DNS, OUI vendor lookup,
@@ -12,6 +12,10 @@
 #
 #    VERSION HISTORY
 #    ---------------
+#    2.0 - Unicode symbols are now strings, not [char] ("[char] * 72" threw
+#          in Windows PowerShell 5.1 when run under Windows Terminal).
+#          HTTP title scrape works on 5.1: -SkipCertificateCheck only on
+#          PS 6+, temporary trust-all cert callback on 5.1 (restored after).
 #    1.9 - NIC auto-detect: prefer default route, keep vEthernet when it is
 #          the only LAN, fall back to .NET NetworkInterface if Get-NetIPAddress
 #          is empty (fixes "No active network interface found" on Hyper-V/WSL).
@@ -80,7 +84,7 @@
 # File-scope param() is illegal under Invoke-Expression (irm | iex /
 # Invoke-EdgeTool). Keep all parameters on the function below and bind
 # flags from $args so both local files and remote iex work.
-$ScriptVersion = "1.9"
+$ScriptVersion = "2.0"
 function Invoke-NetScan {
 param(
     [string]$Interface = "",
@@ -98,9 +102,11 @@ param(
 $cp = [Console]::OutputEncoding.CodePage
 # Unicode symbols work in Windows Terminal or VS Code; fall back to ASCII in classic conhost
 $canUnicode = [bool]($env:WT_SESSION -or $env:TERM_PROGRAM -or $env:ConEmuPID)
-$SYM_OK  = if ($canUnicode) { [char]0x2713 } else { "OK" }   # ✓
-$SYM_ARR = if ($canUnicode) { [char]0x25B6 } else { ">" }    # ▶
-$SYM_DIV = if ($canUnicode) { [char]0x2500 } else { "-" }    # ─
+# Cast to [string]: Windows PowerShell 5.1 can repeat a string ("-" * 72)
+# but not a [char], so a bare [char] here breaks $DIVIDER below.
+$SYM_OK  = if ($canUnicode) { [string][char]0x2713 } else { "OK" }   # ✓
+$SYM_ARR = if ($canUnicode) { [string][char]0x25B6 } else { ">" }    # ▶
+$SYM_DIV = if ($canUnicode) { [string][char]0x2500 } else { "-" }    # ─
 $SYM_MID = if ($canUnicode) { " · " }        else { " | " }  # ·
 # ── Ports to scan ──────────────────────────────────────────────────────────────
 $ScanPorts = @(21, 22, 80, 443, 8080, 8443)
@@ -714,9 +720,18 @@ $HttpScript = {
     foreach ($cp in @(@{s="http";p=80},@{s="https";p=443},@{s="http";p=8080},@{s="https";p=8443})) {
         if ($ports -notmatch "(^| )$($cp.p)( |`$)") { continue }
         try {
-            $r=Invoke-WebRequest -Uri "$($cp.s)://${ip}:$($cp.p)/" -TimeoutSec 4 `
-               -UseBasicParsing -SkipCertificateCheck -UserAgent "Mozilla/5.0" `
-               -MaximumRedirection 3 -ErrorAction Stop
+            $iwr = @{
+                Uri                = "$($cp.s)://${ip}:$($cp.p)/"
+                TimeoutSec         = 4
+                UseBasicParsing    = $true
+                UserAgent          = "Mozilla/5.0"
+                MaximumRedirection = 3
+                ErrorAction        = 'Stop'
+            }
+            # -SkipCertificateCheck only exists in PS 6+. On 5.1 it made every
+            # request throw; the trust-all callback set before Phase 6 covers it.
+            if ($PSVersionTable.PSVersion.Major -ge 6) { $iwr.SkipCertificateCheck = $true }
+            $r=Invoke-WebRequest @iwr
             if ($r.StatusCode -lt 400 -and $r.Content -match '<title[^>]*>([^<]{2,80})</title>') {
                 $t=($Matches[1].Trim() -replace '\s+',' ')
                 if ($t.Length -gt 3 -and -not ($skip | Where-Object { $t -match "(?i)$_" })) {
@@ -726,6 +741,31 @@ $HttpScript = {
         } catch {}
     }
     return ""
+}
+# Windows PowerShell 5.1: no -SkipCertificateCheck, so accept self-signed
+# device certs via a compiled callback (a scriptblock callback fails on the
+# runspace threads). It's process-wide, so the old values are restored after.
+$prevCertCb = $null; $prevProto = $null
+if ($PSVersionTable.PSVersion.Major -lt 6) {
+    if (-not ('NetScanTrustAll' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System.Net.Security;
+using System.Security.Cryptography.X509Certificates;
+public static class NetScanTrustAll {
+    public static bool Validate(object s, X509Certificate c, X509Chain ch, SslPolicyErrors e) { return true; }
+    public static RemoteCertificateValidationCallback Callback {
+        get { return new RemoteCertificateValidationCallback(Validate); }
+    }
+}
+'@
+    }
+    $prevCertCb = [System.Net.ServicePointManager]::ServerCertificateValidationCallback
+    $prevProto  = [System.Net.ServicePointManager]::SecurityProtocol
+    [System.Net.ServicePointManager]::ServerCertificateValidationCallback = [NetScanTrustAll]::Callback
+    [System.Net.ServicePointManager]::SecurityProtocol =
+        [System.Net.SecurityProtocolType]::Tls12 -bor
+        [System.Net.SecurityProtocolType]::Tls11 -bor
+        [System.Net.SecurityProtocolType]::Tls
 }
 $Pool4=[RunspaceFactory]::CreateRunspacePool(1,[Math]::Min($TotalFound,32)); $Pool4.Open()
 $HttpH=[System.Collections.Generic.List[hashtable]]::new()
@@ -738,6 +778,10 @@ foreach ($ip in $AliveIPs) {
 $titleMap=@{}
 foreach ($h in $HttpH) { $r=$h.PS.EndInvoke($h.AR); if ($r) { $titleMap[$h.IP]=[string]$r }; $h.PS.Dispose() }
 $Pool4.Close(); $Pool4.Dispose()
+if ($PSVersionTable.PSVersion.Major -lt 6) {
+    [System.Net.ServicePointManager]::ServerCertificateValidationCallback = $prevCertCb
+    [System.Net.ServicePointManager]::SecurityProtocol = $prevProto
+}
 $httpCount=($titleMap.Values | Where-Object { $_ -ne "" }).Count
 phaseln "Phase 6/7 — HTTP titles:" "   done $SYM_OK  (${httpCount} title(s) found)                    "
 # ══════════════════════════════════════════════════════════════════════════════
