@@ -1,5 +1,5 @@
 # ============================================================================
-# gyb-toolkit.ps1 v3.6
+# gyb-toolkit.ps1 v3.9
 # ----------------------------------------------------------------------------
 # All-in-one setup + runner for GYB (Got Your Back): backs up Google Workspace
 # mailboxes using a domain-wide-delegated service account (no per-mailbox
@@ -17,7 +17,9 @@
 #      log file and a pass/fail summary at the end.
 #   5. Gmail backup: backs up personal Gmail accounts through a one-time
 #      browser sign-in per account.
-#   6. Restore mode: lists the backups you've made, lets you pair each one
+#   6. Extract mode: pulls media, documents or all attachments out of
+#      backups into an "extracted" folder next to each one.
+#   7. Restore mode: lists the backups you've made, lets you pair each one
 #      with a personal Gmail or Workspace account (optionally adding a label),
 #      signs those accounts in up front, checks free space, then restores
 #      them in turn.
@@ -66,6 +68,13 @@
 #       up like a Workspace mailbox. Uses the same one-time sign-in setup as
 #       restores (below).
 #
+# EXTRACT ATTACHMENTS
+#   .\gyb-toolkit.ps1 -Mode Extract
+#       (or option 4 at the start) Pick backups and Media, Documents or All.
+#       Saved under <backup folder>\extracted\media, \documents, \other as
+#       YYYY-MM-DD_<hash>_<name> in lowercase; re-running only adds what's new. Images and
+#       video under 15 KB are skipped (-MinMediaSize 0 keeps everything).
+#
 # RESTORE TO GMAIL OR WORKSPACE
 #   .\gyb-toolkit.ps1 -Mode Restore
 #       (or choose option 3 at the start of an interactive run)
@@ -95,6 +104,21 @@
 #   keeps (GYB, key, logs, scratch files) lives under %LOCALAPPDATA%\EdgeTools.
 #
 # CHANGELOG (newest first)
+#   3.9  Extracted filenames are all lowercase (beach_day.jpg). Files already
+#        saved in mixed case still count as extracted.
+#   3.8  Extracted filenames keep accented letters as their plain versions
+#        (Resume.docx, not R_sum_.docx). "Already extracted" is now decided
+#        by the date + hash part of the name, so a file saved under an older
+#        naming rule isn't extracted again.
+#   3.7  New main option 4: extract attachments from backups - Media
+#        (images/video), Documents (PDF, Office, OpenDocument, RTF, TXT, CSV)
+#        or All (adds archives and everything else). Files go next to each
+#        backup in extracted\media, \documents and \other, named
+#        YYYY-MM-DD_<hash>_<name> like extract-gyb-media.sh, so re-running
+#        after a new backup only adds new attachments. Images/video under
+#        15 KB (signature logos, tracking pixels) are skipped. Emails are read
+#        by a small built-in MIME parser compiled on first use - nothing to
+#        download.
 #   3.6  Sleep stays blocked until the PowerShell window is closed rather than
 #        being released when the run ends, so the window doubles as a
 #        keep-awake tool.
@@ -249,6 +273,8 @@ param(
     [string]$TempDir = (Join-Path $env:LOCALAPPDATA 'EdgeTools\temp'),
     [string]$LogDir = (Join-Path $env:LOCALAPPDATA 'EdgeTools\logs'),
     [string]$Domain,
+    [string]$ExtractType,
+    [int]$MinMediaSize = 15360,
     [string]$TestMailbox,
     [string]$DirectoryAdmin,
     [switch]$PullFromDirectory,
@@ -258,7 +284,7 @@ param(
     [switch]$Help
 )
 
-$ScriptVersion = '3.6'
+$ScriptVersion = '3.9'
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 # How we were launched decides how we finish. A saved .ps1 can safely "exit" with a code
@@ -315,7 +341,7 @@ public static extern uint SetThreadExecutionState(uint esFlags);
 function Show-Usage {
     Write-Host @"
 gyb-toolkit.ps1 v$ScriptVersion
-GYB installer + Workspace and Gmail backups + restores into Gmail or Workspace
+GYB installer + Workspace and Gmail backups + restores + attachment extraction
 
   .\gyb-toolkit.ps1
       Interactive: install GYB if needed, run setup wizard if needed,
@@ -329,6 +355,7 @@ GYB installer + Workspace and Gmail backups + restores into Gmail or Workspace
   .\gyb-toolkit.ps1 -Reauthorize
   .\gyb-toolkit.ps1 -Mode GmailBackup
   .\gyb-toolkit.ps1 -Mode Restore
+  .\gyb-toolkit.ps1 -Mode Extract -ExtractType Documents
   .\gyb-toolkit.ps1 -Help
 
 Remote (no saved copy):
@@ -336,7 +363,7 @@ Remote (no saved copy):
   & ([scriptblock]::Create((irm gyb.vcc.net))) -PullFromDirectory -DirectoryAdmin admin@domain.com
 
 Parameters:
-  -Mode               Backup, GmailBackup or Restore (asked at the start if left out; any
+  -Mode               Backup, GmailBackup, Restore or Extract (asked at the start if left out; any
                        backup-only parameter below implies Backup)
   -Domain             Workspace domain to use (picks or creates its folder
                        under %LOCALAPPDATA%\EdgeTools\gyb-domains without asking)
@@ -348,6 +375,8 @@ Parameters:
   -DirectoryAdmin     Admin email to impersonate for the directory lookup
                        (remembered per domain after first use)
   -InstallDir       Where GYB gets installed  (default: %LOCALAPPDATA%\EdgeTools)
+  -ExtractType      Media, Documents or All for -Mode Extract (asked if left out)
+  -MinMediaSize     Skip extracted images/video smaller than this many bytes (default 15360)
   -TempDir          Scratch space for downloads/extraction (default: %LOCALAPPDATA%\EdgeTools\temp)
   -LogDir           Where session logs go (default: %LOCALAPPDATA%\EdgeTools\logs)
   -BackupRoot       Where backups get written (default: %USERPROFILE%\GYB-Backups);
@@ -1687,7 +1716,9 @@ function Measure-GYBBackup {
     $count = 0; $bytes = [int64]0
     try {
         $dir = New-Object System.IO.DirectoryInfo($Folder)
+        $skip = (Join-Path $Folder 'extracted') + [IO.Path]::DirectorySeparatorChar
         foreach ($file in $dir.EnumerateFiles('*.eml', [System.IO.SearchOption]::AllDirectories)) {
+            if ($file.FullName.StartsWith($skip, [StringComparison]::OrdinalIgnoreCase)) { continue }
             $count++; $bytes += $file.Length
         }
     } catch {}
@@ -1707,6 +1738,7 @@ function Get-RestoreSearchRoots {
 
 function Select-BackupsToRestore {
     # Numbered list of backups found in the known folders; "O" adds another folder to look in.
+    param([string]$Purpose = 'restore')
     $roots = @(Get-RestoreSearchRoots)
     $warned = @{}
     while ($true) {
@@ -1739,7 +1771,7 @@ function Select-BackupsToRestore {
         }
         Write-Host '    O) Look in another folder'
 
-        $sel = (Read-Host 'Which backups to restore? (e.g. 1,3 or 2-4 - Enter to cancel)').Trim()
+        $sel = (Read-Host "Which backups to $($Purpose)? (e.g. 1,3 or 2-4 - Enter to cancel)").Trim()
         if (-not $sel) { return @() }
         if ($sel -match '^[oO]') {
             $path = (Read-Host '  Folder to look in').Trim().Trim('"')
@@ -1997,6 +2029,611 @@ function Invoke-RestoreFlow {
 
 
 # ---------------------------------------------------------------------------
+# Extract mode
+# ---------------------------------------------------------------------------
+
+# MIME reader compiled with Add-Type on first use (C# 5, so Windows PowerShell 5.1's
+# built-in compiler can build it). Returns each attachment already decoded, with a
+# Category of Media, Documents or Other.
+$GybMimeSource = @'
+using System;
+using System.Collections.Generic;
+using System.Text;
+using System.Text.RegularExpressions;
+
+namespace EdgeTools
+{
+    public class GybAttachment
+    {
+        public string Category;     // Media, Documents or Other
+        public string FileName;     // decoded original name, or null if the part had none
+        public string ContentType;
+        public byte[] Data;
+    }
+
+    // Minimal MIME reader for GYB's .eml files: walks every part (including attached
+    // emails), and returns the attachments and inline media it finds, already decoded.
+    // Kept to C# 5 so Windows PowerShell 5.1's built-in compiler can build it.
+    public static class GybMime
+    {
+        static readonly Encoding Latin1 = Encoding.GetEncoding(28591);
+
+        static readonly HashSet<string> MediaExt = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
+            ".jpg", ".jpeg", ".png", ".gif", ".bmp", ".tif", ".tiff", ".webp", ".heic", ".heif",
+            ".mp4", ".mov", ".m4v", ".avi", ".mkv", ".wmv", ".webm", ".3gp" };
+
+        static readonly HashSet<string> DocExt = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
+            ".pdf", ".doc", ".docx", ".docm", ".dot", ".dotx", ".xls", ".xlsx", ".xlsm", ".xlsb",
+            ".xlt", ".xltx", ".csv", ".ppt", ".pptx", ".pptm", ".pps", ".ppsx", ".odt", ".ods",
+            ".odp", ".odg", ".rtf", ".txt", ".pages", ".numbers", ".key", ".wpd", ".xps" };
+
+        static readonly HashSet<string> SkipTypes = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
+            "application/pkcs7-signature", "application/x-pkcs7-signature",
+            "application/pgp-signature", "application/pgp-encrypted" };
+
+        public static List<GybAttachment> Extract(byte[] raw)
+        {
+            List<GybAttachment> result = new List<GybAttachment>();
+            string text = Latin1.GetString(raw);   // 1 char per byte, so binary survives
+            Walk(text, 0, text.Length, result, 0);
+            return result;
+        }
+
+        static void Walk(string s, int start, int end, List<GybAttachment> result, int depth)
+        {
+            if (depth > 25 || start >= end) return;
+            int bodyStart;
+            Dictionary<string, string> headers = ParseHeaders(s, start, end, out bodyStart);
+
+            Dictionary<string, string> ctParams;
+            string ctype = ParseParams(Get(headers, "content-type"), out ctParams).ToLowerInvariant();
+            if (ctype.Length == 0 || ctype.IndexOf('/') < 0) ctype = "text/plain";
+
+            if (ctype.StartsWith("multipart/"))
+            {
+                string boundary;
+                if (!ctParams.TryGetValue("boundary", out boundary) || string.IsNullOrEmpty(boundary)) return;
+                foreach (int[] range in SplitMultipart(s, bodyStart, end, boundary))
+                    Walk(s, range[0], range[1], result, depth + 1);
+                return;
+            }
+            if (ctype == "message/rfc822")
+            {
+                Walk(s, bodyStart, end, result, depth + 1);   // attachments of a forwarded email
+                return;
+            }
+            if (SkipTypes.Contains(ctype)) return;
+
+            Dictionary<string, string> dParams;
+            string disp = ParseParams(Get(headers, "content-disposition"), out dParams).ToLowerInvariant();
+            string fileName;
+            if (!dParams.TryGetValue("filename", out fileName) || string.IsNullOrEmpty(fileName))
+                ctParams.TryGetValue("name", out fileName);
+            if (!string.IsNullOrEmpty(fileName)) fileName = DecodeWords(fileName).Trim();
+            if (string.IsNullOrEmpty(fileName)) fileName = null;
+            bool isAttachment = disp == "attachment" || fileName != null;
+
+            string ext = "";
+            if (fileName != null)
+            {
+                int dot = fileName.LastIndexOf('.');
+                if (dot >= 0) ext = fileName.Substring(dot);
+            }
+
+            string category = null;
+            if (MediaExt.Contains(ext)) category = "Media";
+            else if (DocExt.Contains(ext)) category = "Documents";
+            else if (ctype.StartsWith("image/") || ctype.StartsWith("video/")) category = "Media";
+            else if (isAttachment && IsDocType(ctype)) category = "Documents";
+            else if (isAttachment) category = "Other";
+            if (category == null) return;
+
+            Dictionary<string, string> unused;
+            string cte = ParseParams(Get(headers, "content-transfer-encoding"), out unused).ToLowerInvariant();
+
+            GybAttachment a = new GybAttachment();
+            a.Category = category;
+            a.FileName = fileName;
+            a.ContentType = ctype;
+            a.Data = DecodeBody(s, bodyStart, end, cte);
+            result.Add(a);
+        }
+
+        static bool IsDocType(string t)
+        {
+            return t == "application/pdf" || t == "application/msword" || t == "application/rtf" ||
+                   t == "text/rtf" || t == "text/csv" || t.StartsWith("application/vnd.ms-excel") ||
+                   t.StartsWith("application/vnd.ms-powerpoint") || t.StartsWith("application/vnd.ms-word") ||
+                   t.StartsWith("application/vnd.openxmlformats-officedocument.") ||
+                   t.StartsWith("application/vnd.oasis.opendocument.");
+        }
+
+        public static string ExtensionFor(string contentType)
+        {
+            switch (contentType)
+            {
+                case "image/jpeg": case "image/jpg": case "image/pjpeg": return ".jpg";
+                case "image/png": return ".png";
+                case "image/gif": return ".gif";
+                case "image/bmp": return ".bmp";
+                case "image/tiff": return ".tif";
+                case "image/webp": return ".webp";
+                case "image/heic": return ".heic";
+                case "image/heif": return ".heif";
+                case "image/svg+xml": return ".svg";
+                case "video/mp4": return ".mp4";
+                case "video/quicktime": return ".mov";
+                case "video/x-msvideo": return ".avi";
+                case "video/webm": return ".webm";
+                case "video/3gpp": return ".3gp";
+                case "application/pdf": return ".pdf";
+                default: return ".bin";
+            }
+        }
+
+        static string Get(Dictionary<string, string> h, string name)
+        {
+            string v;
+            return h.TryGetValue(name, out v) ? v : "";
+        }
+
+        static Dictionary<string, string> ParseHeaders(string s, int start, int end, out int bodyStart)
+        {
+            Dictionary<string, string> h = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            string lastName = null;
+            int pos = start;
+            bodyStart = end;
+            while (pos < end)
+            {
+                int nl = s.IndexOf('\n', pos, end - pos);
+                int lineEnd = nl < 0 ? end : nl;
+                string line = s.Substring(pos, lineEnd - pos).TrimEnd('\r');
+                if (line.Length == 0) { bodyStart = nl < 0 ? end : nl + 1; return h; }
+                if ((line[0] == ' ' || line[0] == '\t') && lastName != null)
+                {
+                    h[lastName] = h[lastName] + " " + line.Trim();
+                }
+                else
+                {
+                    int colon = line.IndexOf(':');
+                    if (colon > 0)
+                    {
+                        string name = line.Substring(0, colon).Trim();
+                        if (!h.ContainsKey(name)) { h[name] = line.Substring(colon + 1).Trim(); lastName = name; }
+                        else lastName = null;   // keep the first copy of a repeated header
+                    }
+                }
+                if (nl < 0) break;
+                pos = nl + 1;
+            }
+            return h;
+        }
+
+        static List<int[]> SplitMultipart(string s, int start, int end, string boundary)
+        {
+            List<int[]> parts = new List<int[]>();
+            string delim = "--" + boundary;
+            int partStart = -1;
+            int pos = start;
+            while (pos < end)
+            {
+                int idx = s.IndexOf(delim, pos, end - pos, StringComparison.Ordinal);
+                if (idx < 0) break;
+                if (idx != start && s[idx - 1] != '\n') { pos = idx + delim.Length; continue; }
+                if (partStart >= 0)
+                {
+                    int partEnd = idx;
+                    if (partEnd > partStart && s[partEnd - 1] == '\n') partEnd--;
+                    if (partEnd > partStart && s[partEnd - 1] == '\r') partEnd--;
+                    parts.Add(new int[] { partStart, partEnd });
+                }
+                int after = idx + delim.Length;
+                if (after + 1 < end && s[after] == '-' && s[after + 1] == '-') return parts;   // closing delimiter
+                int nl = s.IndexOf('\n', after, end - after);
+                if (nl < 0) return parts;
+                partStart = nl + 1;
+                pos = partStart;
+            }
+            if (partStart >= 0 && partStart < end) parts.Add(new int[] { partStart, end });   // no closing delimiter
+            return parts;
+        }
+
+        // Returns the main value (e.g. "image/png" or "attachment") and the parameters,
+        // including RFC 2231 forms such as filename*=utf-8''... and filename*0*=...
+        static string ParseParams(string value, out Dictionary<string, string> result)
+        {
+            result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            if (string.IsNullOrEmpty(value)) return "";
+            int semi = value.IndexOf(';');
+            string main = (semi < 0 ? value : value.Substring(0, semi)).Trim();
+            if (semi < 0) return main;
+
+            List<string[]> raw = new List<string[]>();   // name, value
+            int i = semi + 1;
+            int n = value.Length;
+            while (i < n)
+            {
+                while (i < n && (value[i] == ' ' || value[i] == '\t' || value[i] == ';')) i++;
+                int eq = value.IndexOf('=', i);
+                if (eq < 0) break;
+                string name = value.Substring(i, eq - i).Trim();
+                i = eq + 1;
+                while (i < n && (value[i] == ' ' || value[i] == '\t')) i++;
+                StringBuilder sb = new StringBuilder();
+                if (i < n && value[i] == '"')
+                {
+                    i++;
+                    while (i < n && value[i] != '"')
+                    {
+                        if (value[i] == '\\' && i + 1 < n) i++;
+                        sb.Append(value[i]);
+                        i++;
+                    }
+                    i++;   // closing quote
+                    while (i < n && value[i] != ';') i++;
+                }
+                else
+                {
+                    while (i < n && value[i] != ';') { sb.Append(value[i]); i++; }
+                }
+                if (name.Length > 0) raw.Add(new string[] { name, sb.ToString().Trim() });
+            }
+
+            Dictionary<string, SortedDictionary<int, string[]>> pieces = new Dictionary<string, SortedDictionary<int, string[]>>(StringComparer.OrdinalIgnoreCase);
+            Regex piece = new Regex(@"^(.+?)\*(\d+)(\*?)$");
+            foreach (string[] p in raw)
+            {
+                Match m = piece.Match(p[0]);
+                if (m.Success)
+                {
+                    string baseName = m.Groups[1].Value;
+                    if (!pieces.ContainsKey(baseName)) pieces[baseName] = new SortedDictionary<int, string[]>();
+                    pieces[baseName][int.Parse(m.Groups[2].Value)] = new string[] { p[1], m.Groups[3].Value };
+                }
+                else if (p[0].EndsWith("*"))
+                {
+                    result[p[0].TrimEnd('*')] = Decode2231(new List<string[]> { new string[] { p[1], "*" } });
+                }
+                else if (!result.ContainsKey(p[0]))
+                {
+                    result[p[0]] = FixRaw8Bit(p[1]);
+                }
+            }
+            foreach (KeyValuePair<string, SortedDictionary<int, string[]>> kv in pieces)
+                result[kv.Key] = Decode2231(new List<string[]>(kv.Value.Values));
+            return main;
+        }
+
+        static string Decode2231(List<string[]> segments)
+        {
+            string charset = "utf-8";
+            List<byte> bytes = new List<byte>();
+            for (int k = 0; k < segments.Count; k++)
+            {
+                string v = segments[k][0];
+                bool encoded = segments[k][1] == "*";
+                if (k == 0 && encoded)
+                {
+                    int q1 = v.IndexOf('\'');
+                    int q2 = q1 >= 0 ? v.IndexOf('\'', q1 + 1) : -1;
+                    if (q1 >= 0 && q2 >= 0)
+                    {
+                        if (q1 > 0) charset = v.Substring(0, q1);
+                        v = v.Substring(q2 + 1);
+                    }
+                }
+                for (int j = 0; j < v.Length; j++)
+                {
+                    if (encoded && v[j] == '%' && j + 2 < v.Length && IsHex(v[j + 1]) && IsHex(v[j + 2]))
+                    {
+                        bytes.Add(Convert.ToByte(v.Substring(j + 1, 2), 16));
+                        j += 2;
+                    }
+                    else bytes.Add((byte)(v[j] & 0xFF));
+                }
+            }
+            return GetEncodingOrUtf8(charset).GetString(bytes.ToArray());
+        }
+
+        // Header text was read 1 byte per char; raw UTF-8 names (common) are repaired here.
+        static string FixRaw8Bit(string v)
+        {
+            bool high = false;
+            foreach (char c in v) { if (c > 127) { high = true; break; } }
+            if (!high) return v;
+            try
+            {
+                return new UTF8Encoding(false, true).GetString(Latin1.GetBytes(v));
+            }
+            catch { return v; }
+        }
+
+        static readonly Regex EncodedWord = new Regex(@"=\?([^?]+)\?([BbQq])\?([^?]*)\?=");
+        static readonly Regex BetweenWords = new Regex(@"\?=\s+=\?");
+
+        public static string DecodeWords(string v)
+        {
+            if (v.IndexOf("=?", StringComparison.Ordinal) < 0) return v;
+            v = BetweenWords.Replace(v, "?==?");
+            return EncodedWord.Replace(v, delegate (Match m)
+            {
+                try
+                {
+                    string charset = m.Groups[1].Value;
+                    int star = charset.IndexOf('*');
+                    if (star >= 0) charset = charset.Substring(0, star);
+                    Encoding enc = GetEncodingOrUtf8(charset);
+                    string payload = m.Groups[3].Value;
+                    byte[] data;
+                    if (m.Groups[2].Value.ToUpperInvariant() == "B")
+                    {
+                        data = DecodeBase64(payload, 0, payload.Length);
+                    }
+                    else
+                    {
+                        List<byte> b = new List<byte>();
+                        for (int j = 0; j < payload.Length; j++)
+                        {
+                            char c = payload[j];
+                            if (c == '_') b.Add(32);
+                            else if (c == '=' && j + 2 < payload.Length && IsHex(payload[j + 1]) && IsHex(payload[j + 2]))
+                            {
+                                b.Add(Convert.ToByte(payload.Substring(j + 1, 2), 16));
+                                j += 2;
+                            }
+                            else b.Add((byte)(c & 0xFF));
+                        }
+                        data = b.ToArray();
+                    }
+                    return enc.GetString(data);
+                }
+                catch { return m.Value; }
+            });
+        }
+
+        static Encoding GetEncodingOrUtf8(string name)
+        {
+            try { return Encoding.GetEncoding(name.Trim().Trim('"')); }
+            catch { return Encoding.UTF8; }
+        }
+
+        static bool IsHex(char c)
+        {
+            return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+        }
+
+        static byte[] DecodeBody(string s, int start, int end, string cte)
+        {
+            if (cte == "base64") return DecodeBase64(s, start, end);
+            if (cte == "quoted-printable") return DecodeQuotedPrintable(s, start, end);
+            return Latin1.GetBytes(s.Substring(start, end - start));
+        }
+
+        static byte[] DecodeBase64(string s, int start, int end)
+        {
+            char[] buf = new char[end - start];
+            int len = 0;
+            for (int j = start; j < end; j++)
+            {
+                char c = s[j];
+                if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/')
+                    buf[len++] = c;
+                else if (c == '=') break;   // padding ends the data
+            }
+            if (len % 4 == 1) len--;        // a lone leftover char can't be decoded
+            int pad = (4 - len % 4) % 4;
+            char[] full = new char[len + pad];
+            Array.Copy(buf, full, len);
+            for (int j = 0; j < pad; j++) full[len + j] = '=';
+            return Convert.FromBase64CharArray(full, 0, full.Length);
+        }
+
+        static byte[] DecodeQuotedPrintable(string s, int start, int end)
+        {
+            List<byte> b = new List<byte>(end - start);
+            for (int j = start; j < end; j++)
+            {
+                char c = s[j];
+                if (c == '=')
+                {
+                    if (j + 1 < end && s[j + 1] == '\n') { j += 1; continue; }
+                    if (j + 2 < end && s[j + 1] == '\r' && s[j + 2] == '\n') { j += 2; continue; }
+                    if (j + 2 < end && IsHex(s[j + 1]) && IsHex(s[j + 2]))
+                    {
+                        b.Add(Convert.ToByte(s.Substring(j + 1, 2), 16));
+                        j += 2;
+                        continue;
+                    }
+                }
+                b.Add((byte)(c & 0xFF));
+            }
+            return b.ToArray();
+        }
+    }
+}
+
+'@
+
+function Initialize-GybMime {
+    if ('EdgeTools.GybMime' -as [type]) { return }
+    Add-Type -TypeDefinition $GybMimeSource -ErrorAction Stop
+}
+
+# Letters that don't split into a plain letter + accent, spelled out instead. Written as
+# character codes so the script stays plain ASCII (Windows PowerShell can misread other
+# characters in a downloaded script).
+$script:LetterSwaps = @{
+    [char]0x00DF = 'ss'; [char]0x00E6 = 'ae'; [char]0x00C6 = 'AE'; [char]0x0153 = 'oe'; [char]0x0152 = 'OE'
+    [char]0x00F8 = 'o';  [char]0x00D8 = 'O';  [char]0x0142 = 'l';  [char]0x0141 = 'L';  [char]0x0111 = 'd'
+    [char]0x0110 = 'D';  [char]0x00F0 = 'd';  [char]0x00D0 = 'D';  [char]0x00FE = 'th'; [char]0x00DE = 'Th'
+    [char]0x0131 = 'i'
+}
+
+function ConvertTo-SafeFileName {
+    # Accented letters become their plain versions (e with accent -> e), then the same rule as
+    # extract-gyb-media.sh applies (letters, digits, . _ - only), plus a length cap so long
+    # names don't push Windows past its path limit.
+    param([string]$Name)
+    $Name = ($Name -split '[\\/]')[-1]
+    $sb = New-Object System.Text.StringBuilder
+    foreach ($c in $Name.ToCharArray()) {
+        if ($script:LetterSwaps.ContainsKey($c)) { [void]$sb.Append($script:LetterSwaps[$c]) } else { [void]$sb.Append($c) }
+    }
+    $sb2 = New-Object System.Text.StringBuilder
+    foreach ($c in $sb.ToString().Normalize([Text.NormalizationForm]::FormD).ToCharArray()) {
+        if ([Globalization.CharUnicodeInfo]::GetUnicodeCategory($c) -ne [Globalization.UnicodeCategory]::NonSpacingMark) { [void]$sb2.Append($c) }
+    }
+    $Name = $sb2.ToString().Normalize([Text.NormalizationForm]::FormC)
+    $Name = ($Name -replace '[^A-Za-z0-9._-]+', '_').Trim('_')
+    # Nothing usable left before the extension (e.g. a name entirely in Chinese): use
+    # "attachment" so the file isn't left as just ".pdf".
+    if (-not $Name -or $Name.StartsWith('.')) { $Name = 'attachment' + $Name }
+    $Name = $Name.ToLowerInvariant()
+    if ($Name.Length -gt 120) {
+        $dot = $Name.LastIndexOf('.')
+        $ext = if ($dot -gt 0 -and ($Name.Length - $dot) -le 10) { $Name.Substring($dot) } else { '' }
+        $Name = $Name.Substring(0, 120 - $ext.Length) + $ext
+    }
+    return $Name
+}
+
+function Invoke-AttachmentExtract {
+    # Pulls the chosen categories of attachments out of one backup into
+    # <backup>\extracted\media|documents|other. Returns counts for the summary.
+    param([object]$Backup, [string[]]$Categories, [int]$MinMediaSize)
+
+    $outRoot = Join-Path $Backup.Folder 'extracted'
+    $folderFor = @{ Media = 'media'; Documents = 'documents'; Other = 'other' }
+    $sep = [IO.Path]::DirectorySeparatorChar
+    $skipPrefix = $outRoot + $sep
+    $md5 = [System.Security.Cryptography.MD5]::Create()
+
+    Write-Host '  Finding emails...' -NoNewline
+    $files = New-Object System.Collections.Generic.List[string]
+    foreach ($f in [IO.Directory]::EnumerateFiles($Backup.Folder, '*.eml', [IO.SearchOption]::AllDirectories)) {
+        if (-not $f.StartsWith($skipPrefix, [StringComparison]::OrdinalIgnoreCase)) { $files.Add($f) }
+    }
+    $total = $files.Count
+    Write-Host ("`r  {0:N0} emails to scan" -f $total).PadRight(40)
+
+    # What's already extracted, keyed by the "date_hash" start of each name - that part never
+    # changes, so files saved under an older naming rule still count as done.
+    $done = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($sub in $folderFor.Values) {
+        $d = Join-Path $outRoot $sub
+        if (-not (Test-Path -LiteralPath $d)) { continue }
+        foreach ($f in [IO.Directory]::EnumerateFiles($d)) {
+            $n = [IO.Path]::GetFileName($f)
+            if ($n -match '^([^_]+_[0-9a-f]{10})_') { [void]$done.Add("$sub|$($matches[1])") }
+        }
+    }
+
+    $stats = @{ Media = 0; Documents = 0; Other = 0; Existing = 0; Small = 0; Errors = 0 }
+    $scanned = 0
+    $baseLen = $Backup.Folder.TrimEnd('\', '/').Length + 1
+    foreach ($file in $files) {
+        $scanned++
+        if ($scanned % 250 -eq 0) {
+            $saved = $stats.Media + $stats.Documents + $stats.Other
+            Write-Host ("`r  scanned {0:N0} of {1:N0} emails - {2:N0} saved" -f $scanned, $total, $saved).PadRight(70) -NoNewline
+        }
+        $rel = $file.Substring($baseLen)
+        $parts = $rel -split '[\\/]'
+        $prefix = 'unknown-date'
+        if ($parts.Count -ge 4 -and $parts[0] -match '^\d{4}$') {
+            $prefix = '{0}-{1}-{2}' -f $parts[0], $parts[1].PadLeft(2, '0'), $parts[2].PadLeft(2, '0')
+        }
+
+        try { $found = [EdgeTools.GybMime]::Extract([IO.File]::ReadAllBytes($file)) }
+        catch { $stats.Errors++; continue }
+
+        # The index counts every attachment in the email, whatever was chosen, so a file
+        # keeps the same name whether it was extracted under Media, Documents or All.
+        $idx = 0
+        foreach ($a in $found) {
+            $idx++
+            if ($Categories -notcontains $a.Category) { continue }
+            if ($a.Category -eq 'Media' -and $a.Data.Length -lt $MinMediaSize) { $stats.Small++; continue }
+            $name = if ($a.FileName) { $a.FileName } else { "attachment$idx" + [EdgeTools.GybMime]::ExtensionFor($a.ContentType) }
+            $hash = ([BitConverter]::ToString($md5.ComputeHash([Text.Encoding]::UTF8.GetBytes("$($rel)::$($idx)::$($name)"))) -replace '-', '').ToLowerInvariant().Substring(0, 10)
+            $sub = $folderFor[$a.Category]
+            $dir = Join-Path $outRoot $sub
+            $key = "$sub|$($prefix)_$hash"
+            if ($done.Contains($key)) { $stats.Existing++; continue }
+            $out = Join-Path $dir ("{0}_{1}_{2}" -f $prefix, $hash, (ConvertTo-SafeFileName $name))
+            try {
+                if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+                [IO.File]::WriteAllBytes($out, $a.Data)
+                [void]$done.Add($key)
+                $stats[$a.Category]++
+            } catch {
+                $stats.Errors++
+                if ($stats.Errors -le 5) { Write-Host ''; Write-Status "Couldn't write $out - $($_.Exception.Message)" Error }
+            }
+        }
+    }
+    $saved = $stats.Media + $stats.Documents + $stats.Other
+    Write-Host ("`r  scanned {0:N0} of {1:N0} emails - {2:N0} saved" -f $scanned, $total, $saved).PadRight(70)
+    return $stats
+}
+
+function Invoke-ExtractFlow {
+    $chosen = @(Select-BackupsToRestore -Purpose 'extract from')
+    if ($chosen.Count -eq 0) { Write-Status 'Nothing selected - nothing extracted' Warn; return }
+
+    $type = $ExtractType
+    if ($type -and $type -notmatch '^(media|documents|all)$') { throw "-ExtractType must be Media, Documents or All (got '$type')" }
+    if (-not $type) {
+        Write-Host ''
+        Write-Status 'What should be extracted?' Info
+        Write-Host '    1) Media - photos and videos'
+        Write-Host '    2) Documents - PDF, Word, Excel, PowerPoint, OpenDocument, RTF, TXT, CSV'
+        Write-Host '    3) All attachments - the above plus archives and everything else'
+        while (-not $type) {
+            switch ((Read-Host 'Choose [1]').Trim()) {
+                ''  { $type = 'Media' }
+                '1' { $type = 'Media' }
+                '2' { $type = 'Documents' }
+                '3' { $type = 'All' }
+                default { Write-Status 'Enter 1, 2 or 3' Warn }
+            }
+        }
+    }
+    $categories = switch -Regex ($type) {
+        '^media$'     { @('Media') }
+        '^documents$' { @('Documents') }
+        default       { @('Media', 'Documents', 'Other') }
+    }
+
+    try { Initialize-GybMime }
+    catch { Write-Status "Couldn't build the email reader: $($_.Exception.Message)" Error; $script:GybExitCode = 1; return }
+
+    $results = @()
+    $i = 0
+    foreach ($b in $chosen) {
+        $i++
+        Write-Host ''
+        Write-Status "[$i/$($chosen.Count)] Extracting from $($b.Mailbox)" Info
+        $start = Get-Date
+        $st = Invoke-AttachmentExtract -Backup $b -Categories $categories -MinMediaSize $MinMediaSize
+        $elapsed = (Get-Date) - $start
+        $saved = $st.Media + $st.Documents + $st.Other
+        $parts = @()
+        if ($categories -contains 'Media')     { $parts += "$($st.Media) media" }
+        if ($categories -contains 'Documents') { $parts += "$($st.Documents) documents" }
+        if ($categories -contains 'Other')     { $parts += "$($st.Other) other" }
+        Write-Status ("Saved {0} in {1}m {2}s" -f ($parts -join ', '), [int]$elapsed.TotalMinutes, $elapsed.Seconds) Success
+        if ($st.Existing) { Write-Status "$($st.Existing) already extracted earlier - skipped" Info }
+        if ($st.Small)    { Write-Status "$($st.Small) images/videos under $([math]::Round($MinMediaSize / 1KB)) KB skipped (logos, tracking pixels)" Info }
+        if ($st.Errors)   { Write-Status "$($st.Errors) emails or files couldn't be read or written" Warn; $script:GybExitCode = 1 }
+        if ($saved -or $st.Existing) { Write-Status "Files are in $(Join-Path $b.Folder 'extracted')" Info }
+        $results += [PSCustomObject]@{ Item = $b.Mailbox; Status = $(if ($st.Errors) { 'PARTIAL' } else { 'OK' }); Elapsed = $elapsed.ToString('hh\:mm\:ss') }
+    }
+    if ($results.Count -gt 1) { Write-RunSummary -Results $results -ItemHeader 'Backup' }
+}
+
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
@@ -2045,9 +2682,11 @@ function Resolve-RunMode {
             '^backup$'                 { return 'Backup' }
             '^(gmailbackup|gmail)$'    { return 'GmailBackup' }
             '^restore$'                { return 'Restore' }
+            '^extract$'                { return 'Extract' }
         }
-        throw "-Mode must be Backup, GmailBackup or Restore (got '$Mode')"
+        throw "-Mode must be Backup, GmailBackup, Restore or Extract (got '$Mode')"
     }
+    if ($BoundParamNames -contains 'ExtractType') { return 'Extract' }
     $backupOnly = @('Mailboxes', 'MailboxListPath', 'PullFromDirectory', 'Domain', 'SkipBackup', 'Reauthorize', 'DirectoryAdmin', 'TestMailbox')
     if (@($BoundParamNames | Where-Object { $backupOnly -contains $_ }).Count -gt 0) { return 'Backup' }
 
@@ -2056,12 +2695,14 @@ function Resolve-RunMode {
     Write-Host '    1) Back up Workspace mailboxes'
     Write-Host '    2) Back up personal Gmail accounts'
     Write-Host '    3) Restore backups into Gmail or Workspace accounts'
+    Write-Host '    4) Extract attachments from backups'
     while ($true) {
         $choice = (Read-Host 'Choose [1]').Trim()
         if (-not $choice -or $choice -eq '1') { return 'Backup' }
         if ($choice -eq '2') { return 'GmailBackup' }
         if ($choice -eq '3') { return 'Restore' }
-        Write-Status 'Enter 1, 2 or 3' Warn
+        if ($choice -eq '4') { return 'Extract' }
+        Write-Status 'Enter 1, 2, 3 or 4' Warn
     }
 }
 
@@ -2240,6 +2881,8 @@ function Invoke-GYBBackupMain {
         $runMode = Resolve-RunMode
         if ($runMode -eq 'Restore') {
             Invoke-RestoreFlow -GybExe $gybExe
+        } elseif ($runMode -eq 'Extract') {
+            Invoke-ExtractFlow
         } elseif ($runMode -eq 'GmailBackup') {
             Invoke-GmailBackupFlow -GybExe $gybExe
         } else {
