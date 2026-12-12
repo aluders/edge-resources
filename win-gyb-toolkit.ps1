@@ -1,5 +1,5 @@
 # ============================================================================
-# gyb-toolkit.ps1 v3.9
+# gyb-toolkit.ps1 v4.0
 # ----------------------------------------------------------------------------
 # All-in-one setup + runner for GYB (Got Your Back): backs up Google Workspace
 # mailboxes using a domain-wide-delegated service account (no per-mailbox
@@ -72,7 +72,7 @@
 #   .\gyb-toolkit.ps1 -Mode Extract
 #       (or option 4 at the start) Pick backups and Media, Documents or All.
 #       Saved under <backup folder>\extracted\media, \documents, \other as
-#       YYYY-MM-DD_<hash>_<name> in lowercase; re-running only adds what's new. Images and
+#       YYYY-MMDD_<hash>_<name> in lowercase; re-running only adds what's new. Images and
 #       video under 15 KB are skipped (-MinMediaSize 0 keeps everything).
 #
 # RESTORE TO GMAIL OR WORKSPACE
@@ -104,6 +104,10 @@
 #   keeps (GYB, key, logs, scratch files) lives under %LOCALAPPDATA%\EdgeTools.
 #
 # CHANGELOG (newest first)
+#   4.0  Extracted filenames now start with the date as YYYY-MMDD
+#        (2026-1120_<hash>_name). "Already extracted" now matches on the hash
+#        alone, so files saved under earlier date or name formats still count
+#        as done.
 #   3.9  Extracted filenames are all lowercase (beach_day.jpg). Files already
 #        saved in mixed case still count as extracted.
 #   3.8  Extracted filenames keep accented letters as their plain versions
@@ -284,7 +288,7 @@ param(
     [switch]$Help
 )
 
-$ScriptVersion = '3.9'
+$ScriptVersion = '4.0'
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 # How we were launched decides how we finish. A saved .ps1 can safely "exit" with a code
@@ -2516,15 +2520,15 @@ function Invoke-AttachmentExtract {
     $total = $files.Count
     Write-Host ("`r  {0:N0} emails to scan" -f $total).PadRight(40)
 
-    # What's already extracted, keyed by the "date_hash" start of each name - that part never
-    # changes, so files saved under an older naming rule still count as done.
+    # What's already extracted, keyed by the hash in each name - it's unique per attachment and
+    # never changes, so files saved under an older date or name format still count as done.
     $done = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     foreach ($sub in $folderFor.Values) {
         $d = Join-Path $outRoot $sub
         if (-not (Test-Path -LiteralPath $d)) { continue }
         foreach ($f in [IO.Directory]::EnumerateFiles($d)) {
             $n = [IO.Path]::GetFileName($f)
-            if ($n -match '^([^_]+_[0-9a-f]{10})_') { [void]$done.Add("$sub|$($matches[1])") }
+            if ($n -match '^[^_]+_([0-9a-f]{10})_') { [void]$done.Add("$sub|$($matches[1])") }
         }
     }
 
@@ -2541,7 +2545,7 @@ function Invoke-AttachmentExtract {
         $parts = $rel -split '[\\/]'
         $prefix = 'unknown-date'
         if ($parts.Count -ge 4 -and $parts[0] -match '^\d{4}$') {
-            $prefix = '{0}-{1}-{2}' -f $parts[0], $parts[1].PadLeft(2, '0'), $parts[2].PadLeft(2, '0')
+            $prefix = '{0}-{1}{2}' -f $parts[0], $parts[1].PadLeft(2, '0'), $parts[2].PadLeft(2, '0')
         }
 
         try { $found = [EdgeTools.GybMime]::Extract([IO.File]::ReadAllBytes($file)) }
@@ -2558,7 +2562,7 @@ function Invoke-AttachmentExtract {
             $hash = ([BitConverter]::ToString($md5.ComputeHash([Text.Encoding]::UTF8.GetBytes("$($rel)::$($idx)::$($name)"))) -replace '-', '').ToLowerInvariant().Substring(0, 10)
             $sub = $folderFor[$a.Category]
             $dir = Join-Path $outRoot $sub
-            $key = "$sub|$($prefix)_$hash"
+            $key = "$sub|$hash"
             if ($done.Contains($key)) { $stats.Existing++; continue }
             $out = Join-Path $dir ("{0}_{1}_{2}" -f $prefix, $hash, (ConvertTo-SafeFileName $name))
             try {
