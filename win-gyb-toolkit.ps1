@@ -1,5 +1,5 @@
 # ============================================================================
-# gyb-toolkit.ps1 v4.0
+# gyb-toolkit.ps1 v4.1
 # ----------------------------------------------------------------------------
 # All-in-one setup + runner for GYB (Got Your Back): backs up Google Workspace
 # mailboxes using a domain-wide-delegated service account (no per-mailbox
@@ -104,6 +104,12 @@
 #   keeps (GYB, key, logs, scratch files) lives under %LOCALAPPDATA%\EdgeTools.
 #
 # CHANGELOG (newest first)
+#   4.1  A whole batch Google refuses (GYB's "400: ... - Giving up." lines, e.g.
+#        "Precondition check failed") now counts like skipped messages: shown
+#        on the progress line instead of printed, and it triggers the
+#        automatic second pass and PARTIAL status. -Mailboxes a,b,c now works
+#        when the script is started with "powershell -File" (scheduled tasks),
+#        which passed the list as one string.
 #   4.0  Extracted filenames now start with the date as YYYY-MMDD
 #        (2026-1120_<hash>_name). "Already extracted" now matches on the hash
 #        alone, so files saved under earlier date or name formats still count
@@ -288,7 +294,7 @@ param(
     [switch]$Help
 )
 
-$ScriptVersion = '4.0'
+$ScriptVersion = '4.1'
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 # How we were launched decides how we finish. A saved .ps1 can safely "exit" with a code
@@ -302,6 +308,8 @@ $script:GybExitCode  = 0
 $script:DirectoryPullWorked = $false
 $script:LastDirectoryAdmin  = $null
 $script:StreamSkipped       = 0
+$script:StreamRefusedBatches = 0
+$script:PendingError        = $null
 $script:LastProgressLine    = ''
 
 # ---------------------------------------------------------------------------
@@ -1111,7 +1119,8 @@ function Get-MailboxList {
     # An explicit -Mailboxes list from the caller is already a final selection
     # (keeps non-interactive/scheduled-task usage prompt-free).
     if ($Mailboxes -and $Mailboxes.Count -gt 0) {
-        return $Mailboxes | ForEach-Object { $_.Trim() } | Select-Object -Unique
+        # Split on commas too: "powershell -File" (scheduled tasks) passes a,b,c as one string.
+        return $Mailboxes | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Unique
     }
 
     $pool = New-Object System.Collections.Generic.List[string]
@@ -1191,10 +1200,27 @@ function Write-GYBOutputLine {
     # $script:StreamSkipped and shown on the progress line rather than printed; GYB's own
     # retry chatter ("Temp error ... Backing off", "attempt 1/10") is hidden the same way.
     # The log file still gets every line.
+    # A whole batch Google refuses shows as "400: Precondition check failed. - failedPrecondition"
+    # followed by "- Giving up." That first line is held in $script:PendingError until the next
+    # line shows whether GYB gave up and carried on (counted in $script:StreamRefusedBatches) or
+    # stopped (printed as a real error).
     param([string]$Line, [ref]$InProgress)
 
     if ([string]::IsNullOrWhiteSpace($Line)) { return }
     $Line = $Line.Trim()
+
+    if ($Line -match '^-\s*Giving up\.?$') {
+        $script:PendingError = $null
+        $script:StreamRefusedBatches++
+        $Line = $script:LastProgressLine
+        if (-not $Line) { return }
+    } elseif ($Line -match '^\d{3}: .+ - \w+$') {
+        if ($script:PendingError) { Write-PendingGybError -InProgress $InProgress }
+        $script:PendingError = $Line
+        return
+    } elseif ($script:PendingError) {
+        Write-PendingGybError -InProgress $InProgress
+    }
 
     $isProgress = $Line -match '^(Got \d+ Message IDs|back(ed|ing) up \d+ of \d+ messages|refreshed \d+ of \d+ messages|restor(ing|ed) .*\(\d+/\d+\))$'
     if ($Line -match '^<HttpError \d+' -or $Line -match 'Skipping message restore') {
@@ -1209,7 +1235,8 @@ function Write-GYBOutputLine {
 
     if ($isProgress) {
         $shown = $Line
-        if ($script:StreamSkipped -gt 0) { $shown += "  - Google busy, $($script:StreamSkipped) skipped" }
+        $busy = Format-SkippedText -Skipped $script:StreamSkipped -Batches $script:StreamRefusedBatches
+        if ($busy) { $shown += "  - Google busy, $busy" }
         Write-Host ("`r" + $shown.PadRight(80)) -NoNewline
         $InProgress.Value = $true
     } else {
@@ -1221,6 +1248,23 @@ function Write-GYBOutputLine {
     }
 }
 
+function Write-PendingGybError {
+    # Prints a held GYB error line that turned out not to be a skipped batch.
+    param([ref]$InProgress)
+    if ($InProgress.Value) { Write-Host ''; $InProgress.Value = $false }
+    Write-Host $script:PendingError
+    $script:PendingError = $null
+}
+
+function Format-SkippedText {
+    # "3 skipped", "1 batch refused", "3 skipped, 2 batches refused", or '' for none.
+    param([int]$Skipped, [int]$Batches)
+    $bits = @()
+    if ($Skipped -gt 0) { $bits += "$Skipped skipped" }
+    if ($Batches -gt 0) { $bits += "$Batches $(if ($Batches -eq 1) { 'batch' } else { 'batches' }) refused" }
+    return ($bits -join ', ')
+}
+
 function Invoke-GYBStreamed {
     # Runs GYB with every output line appended to $LogFile and shown through the progress
     # collapser. Returns GYB's exit code. Used by both backups and restores. Only for runs
@@ -1229,6 +1273,8 @@ function Invoke-GYBStreamed {
 
     $inProgress = $false
     $script:StreamSkipped = 0
+    $script:StreamRefusedBatches = 0
+    $script:PendingError = $null
     $script:LastProgressLine = ''
     & $GybExe @Arguments 2>&1 |
         Tee-Object -FilePath $LogFile -Append |
@@ -1245,23 +1291,28 @@ function Invoke-GYBStreamed {
             }
         }
     $code = $LASTEXITCODE
+    if ($script:PendingError) { $ip = $inProgress; Write-PendingGybError -InProgress ([ref]$ip); $inProgress = $ip }
     if ($inProgress) { Write-Host '' }
     return $code
 }
 
 function Invoke-GYBWithRerun {
-    # Runs GYB once; if it finished but Google skipped some messages (503s and the like), runs
-    # it once more - GYB only redoes what's missing, so the second pass is short. Returns
-    # @{ ExitCode; Skipped } where Skipped is what was still skipped after the last pass.
+    # Runs GYB once; if it finished but Google skipped some messages (503s and the like) or
+    # refused whole batches, runs it once more - GYB only redoes what's missing, so the second
+    # pass is short. Returns @{ ExitCode; Skipped; Batches; Text } for what was still skipped
+    # after the last pass.
     param([string]$GybExe, [string[]]$Arguments, [string]$LogFile, [string]$What)
     $code = Invoke-GYBStreamed -GybExe $GybExe -Arguments $Arguments -LogFile $LogFile
-    $skipped = $script:StreamSkipped
-    if ($code -eq 0 -and $skipped -gt 0) {
-        Write-Status "$skipped messages were skipped while Google was busy - running $What once more to pick them up" Warn
+    if ($code -eq 0 -and ($script:StreamSkipped + $script:StreamRefusedBatches) -gt 0) {
+        $text = Format-SkippedText -Skipped $script:StreamSkipped -Batches $script:StreamRefusedBatches
+        Write-Status "Google was busy ($text) - running $What once more to pick up what was missed" Warn
         $code = Invoke-GYBStreamed -GybExe $GybExe -Arguments $Arguments -LogFile $LogFile
-        $skipped = $script:StreamSkipped
     }
-    return @{ ExitCode = $code; Skipped = $skipped }
+    return @{
+        ExitCode = $code
+        Skipped  = $script:StreamSkipped + $script:StreamRefusedBatches
+        Text     = (Format-SkippedText -Skipped $script:StreamSkipped -Batches $script:StreamRefusedBatches)
+    }
 }
 
 function Write-RunSummary {
@@ -1322,7 +1373,7 @@ function Invoke-GYBBackups {
         $elapsed = (Get-Date) - $start
 
         if ($exitCode -eq 0 -and $run.Skipped -gt 0) {
-            Write-Status "$mailbox finished with $($run.Skipped) messages still skipped (Google busy) - run it again later to pick them up" Warn
+            Write-Status "$mailbox finished with Google still busy ($($run.Text)) - run it again later to pick up what was missed" Warn
             $status = 'PARTIAL'
             $script:GybExitCode = 1
         } elseif ($exitCode -eq 0) {
@@ -2003,7 +2054,7 @@ function Invoke-RestoreFlow {
         $elapsed = (Get-Date) - $start
 
         if ($exitCode -eq 0 -and $run.Skipped -gt 0) {
-            Write-Status "Finished with $($run.Skipped) messages still skipped - run it again later; GYB resumes and only sends what's missing" Warn
+            Write-Status "Finished with Google still busy ($($run.Text)) - run it again later; GYB resumes and only sends what's missing" Warn
             $status = 'PARTIAL'
             $script:GybExitCode = 1
         } elseif ($exitCode -eq 0) {
