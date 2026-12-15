@@ -28,6 +28,7 @@
 #   Subdomains are walked up to their zone apex automatically.
 #
 # Changelog:
+#   1.3 - Headers match netscan/wu-toolkit: DarkCyan bars, Cyan title
 #   1.2 - Fix RRSIG false negative: single-record results lost .Count
 #         on PS 5.1; revert 1.1 Google lookup (Cloudflare was fine)
 #   1.1 - RRSIG check queries dns.google (Cloudflare JSON omits RRSIGs)
@@ -35,7 +36,7 @@
 # ==============================================================
 
 # ---- CONFIG --------------------------------------------------
-$ScriptVersion = '1.2'
+$ScriptVersion = '1.3'
 $DohUrl        = 'https://cloudflare-dns.com/dns-query'   # Validating DoH JSON resolver
 $ResolverName  = '1.1.1.1'                                # Label shown in output
 $RdapUrl       = 'https://rdap.org/domain/'               # Registrar lookup (RDAP bootstrap)
@@ -61,6 +62,16 @@ function Write-Status {
         'warn' { Write-Host "[!] $Message" -ForegroundColor Yellow }
         'fail' { Write-Host "[x] $Message" -ForegroundColor Red }
     }
+}
+
+function Write-Section {
+    param([string]$Label)
+    $bar = '=' * 60
+    Write-Host ''
+    # Same pairing as netscan: DarkCyan rules, Cyan title.
+    Write-Host $bar -ForegroundColor DarkCyan
+    Write-Host $Label.ToUpper() -ForegroundColor Cyan
+    Write-Host $bar -ForegroundColor DarkCyan
 }
 
 function Get-AlgName {
@@ -137,8 +148,7 @@ function ConvertTo-DomainName {
 function Test-Dnssec {
     param([string]$Domain)
 
-    Write-Host ''
-    Write-Host "==== $Domain ====" -ForegroundColor White
+    Write-Section $Domain
 
     # ---- Find zone apex ----
     $soaCd = Invoke-Doh -Name $Domain -Type 'SOA' -CheckingDisabled
@@ -260,14 +270,13 @@ function Test-Dnssec {
 }
 
 # ---- Main ----------------------------------------------------
-Write-Host ''
-Write-Host "Edge Tools - DNSSEC Report v$ScriptVersion" -ForegroundColor White
+Write-Section "DNSSEC Report v$ScriptVersion"
 
 while ($true) {
     Write-Host ''
     Write-Host 'Enter one or more domains (space or comma separated)'
     Write-Host 'Q) Quit' -ForegroundColor White
-    Write-Host '----------------------------------------' -ForegroundColor DarkGray
+    Write-Host ('-' * 60) -ForegroundColor DarkCyan
     $input_ = Read-Host 'Domain(s)'
 
     if ($input_ -match '^\s*q\s*$') { break }
