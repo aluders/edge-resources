@@ -69,7 +69,7 @@ $Randomize              = $true           # Vary interval, release gap and (opti
 $IntervalJitterPct      = 10              # Interval varies +/- up to this percent, weighted toward center
 $ReleaseJitterMs        = 100             # Release gap varies +/- up to this (never under 50 ms)
 $RandomizeAim           = $true           # Nudge cursor around the anchor each cycle (needs $Randomize + mouse)
-$AimJitterPx            = 20              # Max offset from anchor per axis; anchor = cursor at start/resume
+$AimJitterPx            = 10              # Max offset from anchor per axis; anchor = cursor at start/resume
 $AimMode                = 'Move'          # 'Position' = place cursor near anchor (desktop apps); 'Move' = relative movement (games)
 $PreventSleep           = $true           # Keep system and display awake (see next setting for when)
 $PreventSleepActiveOnly = $true           # $true = only while started; $false = from launch until quit
