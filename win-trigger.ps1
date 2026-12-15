@@ -10,7 +10,12 @@
 #   Trigger:  At log on (your account)
 #   Security: "Run only when user is logged on" - required, a background
 #             session can't see the desktop, hotkeys, or send input
-#   Action:   powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "C:\path\trigger.ps1"
+#   Action (no window - recommended on Windows 11):
+#     Program:   conhost.exe
+#     Arguments: --headless powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\path\trigger.ps1"
+#   Action (classic - Windows Terminal as default terminal only minimizes, brief flash otherwise):
+#     Program:   powershell.exe
+#     Arguments: -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "C:\path\trigger.ps1"
 #   Hidden window means no status output. Set $QuitHotkey = '' / $ToggleHotkey = ''
 #   as needed; with no quit key, stop it in Task Manager or with Stop-ScheduledTask.
 #   $PreventSleep blocks sleep for as long as the task runs.
