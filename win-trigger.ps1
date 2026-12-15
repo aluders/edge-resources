@@ -22,6 +22,7 @@
 #     Combine with + and CTRL/ALT/SHIFT/WIN (e.g. CTRL+SHIFT+S).
 #
 # Changelog:
+#   1.6 - Prevents sleep and display off from launch until quit ($PreventSleep)
 #   1.5 - Keyboard send now optional ($SendKeys, default off); interval default 2 minutes
 #   1.4 - Built-in key name table (fixes 'Unknown key' under irm | iex)
 #   1.3 - Defaults: SPACE sequence, mouse hold on, F9/F10 hotkeys
@@ -30,7 +31,7 @@
 #   1.0 - Initial release
 # ==============================================================================
 
-$ScriptVersion = '1.5'
+$ScriptVersion = '1.6'
 
 # ---------------------------------- CONFIG ------------------------------------
 $SendKeys          = $false          # Send $Sequence each interval
@@ -40,6 +41,7 @@ $KeyDelayMs        = 50              # Pause between items in $Sequence
 $StartDelaySeconds = 1               # Wait after pressing start before the first cycle (minimum 1)
 $HoldLeftMouse     = $true           # Hold left mouse; release it each interval while keys send
 $MouseReleaseMs    = 250             # Minimum time the button stays up each interval
+$PreventSleep      = $true           # Keep system and display awake from launch until quit
 $ToggleHotkey      = 'F9'            # Start / pause
 $QuitHotkey        = 'F10'           # Quit
 # ------------------------------------------------------------------------------
@@ -64,6 +66,7 @@ public static class __NAME__ {
     [DllImport("user32.dll")] public static extern bool UnregisterHotKey(IntPtr hWnd, int id);
     [DllImport("user32.dll")] static extern bool PeekMessage(out MSG msg, IntPtr hWnd, uint min, uint max, uint remove);
     [DllImport("user32.dll")] static extern uint MapVirtualKey(uint code, uint type);
+    [DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint flags);
     [DllImport("user32.dll")] static extern void mouse_event(uint flags, int dx, int dy, uint data, UIntPtr extra);
     [DllImport("user32.dll")] static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
 
@@ -200,6 +203,12 @@ if ($SendKeys) { Write-Info "Keys     : $($Sequence -join ', ')" }
 Write-Info "Interval : $IntervalSeconds s"
 Write-Info "Delay    : $StartDelaySeconds s"
 if ($HoldLeftMouse) { Write-Info "Mouse    : hold left, release $MouseReleaseMs ms each interval" }
+
+# ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED - cleared in finally
+if ($PreventSleep) {
+    [void]$Native::SetThreadExecutionState(0x80000003)
+    Write-Info 'Sleep    : blocked until quit'
+}
 Write-Ok   "Ready - press $ToggleHotkey to start/pause, $QuitHotkey to quit"
 
 $running   = $false
@@ -235,6 +244,7 @@ try {
     [void]$Native::UnregisterHotKey([IntPtr]::Zero, 1)
     [void]$Native::UnregisterHotKey([IntPtr]::Zero, 2)
     Set-Mouse $false
+    if ($PreventSleep) { [void]$Native::SetThreadExecutionState(0x80000000) }
     # Release modifiers in case Ctrl+C landed mid-chord
     foreach ($vk in 0x10, 0x11, 0x12) { $Native::Key($vk, $true, $false) }
     Write-Ok "Stopped - $sent cycles"
