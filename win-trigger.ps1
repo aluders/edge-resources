@@ -31,6 +31,7 @@
 #     Combine with + and CTRL/ALT/SHIFT/WIN (e.g. CTRL+SHIFT+S).
 #
 # Changelog:
+#   1.9 - Event log (start/pause/resume/stop) with one live status line instead of a line per cycle
 #   1.8 - Blank $ToggleHotkey (auto-start, no pause) or $QuitHotkey (no quit key) allowed
 #   1.7 - Fix sleep prevention on PowerShell 5.1 (0x8... flags read as negative Int32)
 #   1.6 - Prevents sleep and display off from launch until quit ($PreventSleep)
@@ -42,7 +43,7 @@
 #   1.0 - Initial release
 # ==============================================================================
 
-$ScriptVersion = '1.8'
+$ScriptVersion = '1.9'
 
 # ---------------------------------- CONFIG ------------------------------------
 $SendKeys          = $false          # Send $Sequence each interval
@@ -61,6 +62,31 @@ function Write-Ok   ($m) { Write-Host "[+] $m" -ForegroundColor Green }
 function Write-Info ($m) { Write-Host "[*] $m" -ForegroundColor Cyan }
 function Write-Warn ($m) { Write-Host "[!] $m" -ForegroundColor Yellow }
 function Write-Err  ($m) { Write-Host "[x] $m" -ForegroundColor Red }
+
+# Event log above a single status line that is rewritten in place
+$statusLen = 0
+function Clear-Status {
+    if ($script:statusLen) {
+        Write-Host ("`r" + (' ' * $script:statusLen) + "`r") -NoNewline
+        $script:statusLen = 0
+    }
+}
+function Write-Status([string]$Text) {
+    $line = "[*] $Text"
+    try { $max = [Console]::WindowWidth - 1; if ($line.Length -gt $max) { $line = $line.Substring(0, $max) } } catch {}
+    $pad = [Math]::Max(0, $script:statusLen - $line.Length)
+    Write-Host ("`r" + $line + (' ' * $pad)) -NoNewline -ForegroundColor Cyan
+    $script:statusLen = $line.Length
+}
+function Write-Event([string]$Kind, [string]$Text) {
+    Clear-Status
+    $msg = '{0}  {1}' -f (Get-Date -Format 'HH:mm:ss'), $Text
+    switch ($Kind) { 'ok' { Write-Ok $msg } 'warn' { Write-Warn $msg } default { Write-Info $msg } }
+}
+function Format-Span([TimeSpan]$T) {
+    if ($T.TotalHours -ge 1) { '{0}h {1:00}m' -f [int][Math]::Floor($T.TotalHours), $T.Minutes }
+    else                     { '{0}m {1:00}s' -f $T.Minutes, $T.Seconds }
+}
 
 $NativeName = 'EdgeTrigger' + ($ScriptVersion -replace '\.')
 if (-not ($NativeName -as [type])) {
@@ -220,51 +246,67 @@ if ($PreventSleep) {
     [void]$Native::SetThreadExecutionState(0x80000003)
     Write-Info 'Sleep    : blocked until quit'
 }
+
 $running   = $false
 $mouseDown = $false
+$everRun   = $false
+$autoStart = -not $Toggle
 $sent      = 0
+$last      = $null
 $next      = [datetime]::MaxValue
+$runClock  = New-Object Diagnostics.Stopwatch
+$lastText  = ''
 $quitText  = if ($Quit) { "$QuitHotkey to quit" } else { 'close window to quit' }
 
-if ($Toggle) {
-    Write-Ok "Ready - press $ToggleHotkey to start/pause, $quitText"
-} else {
-    # No toggle hotkey - start right away; delay still applies so the target window can be focused
-    $running = $true
-    $next    = (Get-Date).AddSeconds($StartDelaySeconds)
-    Write-Ok "Started - first cycle in $StartDelaySeconds s ($quitText)"
-}
+if ($Toggle) { Write-Ok "Ready - press $ToggleHotkey to start/pause, $quitText" }
+else         { Write-Ok "Auto-start (no toggle hotkey) - $quitText" }
 
 try {
     while ($true) {
-        $id = $Native::WaitHotkey(50)
+        if ($autoStart) { $id = 1; $autoStart = $false }
+        else            { $id = $Native::WaitHotkey(50) }
 
         if ($id -eq 2) { break }
         if ($id -eq 1) {
             $running = -not $running
             if ($running) {
-                # Delay gives time to release the hotkey's modifiers and focus the target window
+                # Delay gives time to release the hotkey and focus the target window
                 $next = (Get-Date).AddSeconds($StartDelaySeconds)
-                Write-Ok "Started - first cycle in $StartDelaySeconds s"
+                $runClock.Start()
+                Write-Event 'ok' $(if ($everRun) { 'Resumed' } else { 'Started' })
+                $everRun = $true
             } else {
                 Set-Mouse $false
-                Write-Warn "Paused ($sent cycles so far)"
+                $runClock.Stop()
+                Write-Event 'warn' ("Paused  - {0} cycles, ran {1}" -f $sent, (Format-Span $runClock.Elapsed))
             }
+            $lastText = ''
         }
 
         if ($running -and (Get-Date) -ge $next) {
             Invoke-Cycle
             $sent++
-            Write-Info ("{0}  Cycle #{1}" -f (Get-Date -Format 'HH:mm:ss'), $sent)
-            $next = (Get-Date).AddSeconds($IntervalSeconds)
+            $last = Get-Date
+            $next = $last.AddSeconds($IntervalSeconds)
+        }
+
+        if ($everRun) {
+            $text = if ($running) {
+                "Running {0} | {1} cycles | last {2} | next {3}" -f (Format-Span $runClock.Elapsed), $sent,
+                    $(if ($last) { $last.ToString('HH:mm:ss') } else { '--:--:--' }), $next.ToString('HH:mm:ss')
+            } else {
+                "Paused | {0} cycles | press {1} to resume" -f $sent, $ToggleHotkey
+            }
+            if ($text -ne $lastText) { Write-Status $text; $lastText = $text }
         }
     }
 } finally {
+    Clear-Status
     [void]$Native::UnregisterHotKey([IntPtr]::Zero, 1)
     [void]$Native::UnregisterHotKey([IntPtr]::Zero, 2)
     Set-Mouse $false
     if ($PreventSleep) { [void]$Native::SetThreadExecutionState(0x80000000) }
     # Release modifiers in case Ctrl+C landed mid-chord
     foreach ($vk in 0x10, 0x11, 0x12) { $Native::Key($vk, $true, $false) }
-    Write-Ok "Stopped - $sent cycles"
+    Write-Event 'ok' ("Stopped - {0} cycles, ran {1}" -f $sent, (Format-Span $runClock.Elapsed))
 }
