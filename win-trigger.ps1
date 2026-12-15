@@ -12,6 +12,7 @@
 #
 # Notes:
 #   - Keys go to whatever window has focus when each send fires.
+#   - Mouse hold clicks wherever the cursor is.
 #   - Run non-elevated as usual. Windows blocks input from a non-elevated
 #     process into an elevated window (UIPI) - run elevated only if the
 #     target app is elevated.
@@ -20,17 +21,20 @@
 #     System.Windows.Forms.Keys name. Combine with + (e.g. CTRL+SHIFT+S).
 #
 # Changelog:
+#   1.2 - Optional left mouse hold ($HoldLeftMouse), released each interval while keys send
 #   1.1 - Configurable start delay ($StartDelaySeconds), minimum 1 second
 #   1.0 - Initial release
 # ==============================================================================
 
-$ScriptVersion = '1.1'
+$ScriptVersion = '1.2'
 
 # ---------------------------------- CONFIG ------------------------------------
 $Sequence          = @('F5')         # Keys/chords sent each interval, in order (e.g. @('CTRL+S'), @('SPACE','W'))
 $IntervalSeconds   = 60              # Time between sends (decimals OK, e.g. 2.5)
 $KeyDelayMs        = 50              # Pause between items in $Sequence
 $StartDelaySeconds = 1               # Wait after pressing start before the first send (minimum 1)
+$HoldLeftMouse     = $false          # Hold left mouse; release it each interval while keys send
+$MouseReleaseMs    = 250             # Minimum time the button stays up each interval
 $ToggleHotkey      = 'CTRL+ALT+F9'   # Start / pause
 $QuitHotkey        = 'CTRL+ALT+F10'  # Quit
 # ------------------------------------------------------------------------------
@@ -42,13 +46,14 @@ function Write-Err  ($m) { Write-Host "[x] $m" -ForegroundColor Red }
 
 Add-Type -AssemblyName System.Windows.Forms
 
-if (-not ('EdgeTrigger' -as [type])) {
-    Add-Type -TypeDefinition @'
+$NativeName = 'EdgeTrigger' + ($ScriptVersion -replace '\.')
+if (-not ($NativeName -as [type])) {
+    Add-Type -TypeDefinition (@'
 using System;
 using System.Runtime.InteropServices;
 using System.Threading;
 
-public static class EdgeTrigger {
+public static class __NAME__ {
     [StructLayout(LayoutKind.Sequential)]
     struct MSG { public IntPtr hwnd; public uint message; public IntPtr wParam; public IntPtr lParam; public uint time; public int x; public int y; }
 
@@ -56,6 +61,7 @@ public static class EdgeTrigger {
     [DllImport("user32.dll")] public static extern bool UnregisterHotKey(IntPtr hWnd, int id);
     [DllImport("user32.dll")] static extern bool PeekMessage(out MSG msg, IntPtr hWnd, uint min, uint max, uint remove);
     [DllImport("user32.dll")] static extern uint MapVirtualKey(uint code, uint type);
+    [DllImport("user32.dll")] static extern void mouse_event(uint flags, int dx, int dy, uint data, UIntPtr extra);
     [DllImport("user32.dll")] static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
 
     const uint WM_HOTKEY = 0x0312;
@@ -75,9 +81,14 @@ public static class EdgeTrigger {
         uint flags = (up ? 2u : 0u) | (extended ? 1u : 0u);
         keybd_event((byte)vk, (byte)MapVirtualKey(vk, 0), flags, UIntPtr.Zero);
     }
+
+    public static void LeftMouse(bool up) {
+        mouse_event(up ? 0x04u : 0x02u, 0, 0, 0, UIntPtr.Zero);
+    }
 }
-'@
+'@ -replace '__NAME__', $NativeName)
 }
+$Native = $NativeName -as [type]
 
 $KeyAlias = @{
     CTRL = 'ControlKey'; CONTROL = 'ControlKey'; ALT = 'Menu'; SHIFT = 'ShiftKey'; WIN = 'LWin'
@@ -113,10 +124,26 @@ function ConvertTo-Hotkey([string]$Spec) {
 }
 
 function Send-Chord($Vks) {
-    foreach ($vk in $Vks) { [EdgeTrigger]::Key($vk, $false, $ExtendedVk -contains $vk); Start-Sleep -Milliseconds 15 }
+    foreach ($vk in $Vks) { $Native::Key($vk, $false, $ExtendedVk -contains $vk); Start-Sleep -Milliseconds 15 }
     [array]::Reverse($Vks)
-    foreach ($vk in $Vks) { [EdgeTrigger]::Key($vk, $true,  $ExtendedVk -contains $vk); Start-Sleep -Milliseconds 15 }
+    foreach ($vk in $Vks) { $Native::Key($vk, $true,  $ExtendedVk -contains $vk); Start-Sleep -Milliseconds 15 }
     [array]::Reverse($Vks)
+}
+
+function Set-Mouse([bool]$Down) {
+    if ($script:mouseDown -eq $Down) { return }
+    $Native::LeftMouse(-not $Down)
+    $script:mouseDown = $Down
+}
+
+function Invoke-Cycle {
+    if (-not $HoldLeftMouse) { Send-Sequence; return }
+    Set-Mouse $false
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    Send-Sequence
+    $remaining = $MouseReleaseMs - $sw.ElapsedMilliseconds
+    if ($remaining -gt 0) { Start-Sleep -Milliseconds $remaining }
+    Set-Mouse $true
 }
 
 function Send-Sequence {
@@ -140,12 +167,12 @@ try {
     return
 }
 
-if (-not [EdgeTrigger]::RegisterHotKey([IntPtr]::Zero, 1, $Toggle.Mods, $Toggle.Vk)) {
+if (-not $Native::RegisterHotKey([IntPtr]::Zero, 1, $Toggle.Mods, $Toggle.Vk)) {
     Write-Err "Could not register $ToggleHotkey (already in use by another app?)"
     return
 }
-if (-not [EdgeTrigger]::RegisterHotKey([IntPtr]::Zero, 2, $Quit.Mods, $Quit.Vk)) {
-    [void][EdgeTrigger]::UnregisterHotKey([IntPtr]::Zero, 1)
+if (-not $Native::RegisterHotKey([IntPtr]::Zero, 2, $Quit.Mods, $Quit.Vk)) {
+    [void]$Native::UnregisterHotKey([IntPtr]::Zero, 1)
     Write-Err "Could not register $QuitHotkey (already in use by another app?)"
     return
 }
@@ -158,15 +185,17 @@ if ($StartDelaySeconds -lt 1) {
 Write-Info "Sequence : $($Sequence -join ', ')"
 Write-Info "Interval : $IntervalSeconds s"
 Write-Info "Delay    : $StartDelaySeconds s"
+if ($HoldLeftMouse) { Write-Info "Mouse    : hold left, release $MouseReleaseMs ms each interval" }
 Write-Ok   "Ready - press $ToggleHotkey to start/pause, $QuitHotkey to quit"
 
-$running = $false
+$running   = $false
+$mouseDown = $false
 $sent    = 0
 $next    = [datetime]::MaxValue
 
 try {
     while ($true) {
-        $id = [EdgeTrigger]::WaitHotkey(50)
+        $id = $Native::WaitHotkey(50)
 
         if ($id -eq 2) { break }
         if ($id -eq 1) {
@@ -176,21 +205,23 @@ try {
                 $next = (Get-Date).AddSeconds($StartDelaySeconds)
                 Write-Ok "Started - first send in $StartDelaySeconds s"
             } else {
+                Set-Mouse $false
                 Write-Warn "Paused ($sent sent so far)"
             }
         }
 
         if ($running -and (Get-Date) -ge $next) {
-            Send-Sequence
+            Invoke-Cycle
             $sent++
             Write-Info ("{0}  Sent #{1}" -f (Get-Date -Format 'HH:mm:ss'), $sent)
             $next = (Get-Date).AddSeconds($IntervalSeconds)
         }
     }
 } finally {
-    [void][EdgeTrigger]::UnregisterHotKey([IntPtr]::Zero, 1)
-    [void][EdgeTrigger]::UnregisterHotKey([IntPtr]::Zero, 2)
+    [void]$Native::UnregisterHotKey([IntPtr]::Zero, 1)
+    [void]$Native::UnregisterHotKey([IntPtr]::Zero, 2)
+    Set-Mouse $false
     # Release modifiers in case Ctrl+C landed mid-chord
-    foreach ($vk in 0x10, 0x11, 0x12) { [EdgeTrigger]::Key($vk, $true, $false) }
+    foreach ($vk in 0x10, 0x11, 0x12) { $Native::Key($vk, $true, $false) }
     Write-Ok "Stopped - $sent sent"
 }
