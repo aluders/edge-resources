@@ -27,20 +27,17 @@
 #
 #   Subdomains are walked up to their zone apex automatically.
 #
-#   RRSIG check uses Google's DoH JSON API - Cloudflare's JSON
-#   endpoint does not return RRSIG records.
-#
 # Changelog:
+#   1.2 - Fix RRSIG false negative: single-record results lost .Count
+#         on PS 5.1; revert 1.1 Google lookup (Cloudflare was fine)
 #   1.1 - RRSIG check queries dns.google (Cloudflare JSON omits RRSIGs)
 #   1.0 - Initial release
 # ==============================================================
 
 # ---- CONFIG --------------------------------------------------
-$ScriptVersion = '1.1'
+$ScriptVersion = '1.2'
 $DohUrl        = 'https://cloudflare-dns.com/dns-query'   # Validating DoH JSON resolver
 $ResolverName  = '1.1.1.1'                                # Label shown in output
-$SigDohUrl     = 'https://dns.google/resolve'             # DoH JSON resolver that returns RRSIGs
-$SigResolver   = '8.8.8.8'                                # Label shown in output
 $RdapUrl       = 'https://rdap.org/domain/'               # Registrar lookup (RDAP bootstrap)
 $TimeoutSec    = 10
 # --------------------------------------------------------------
@@ -75,8 +72,8 @@ function Get-AlgName {
 # Query the DoH JSON API. DO bit always set; -CheckingDisabled sets CD
 # so records come back even when validation would fail.
 function Invoke-Doh {
-    param([string]$Name, [string]$Type, [switch]$CheckingDisabled, [string]$Url = $DohUrl)
-    $uri = "${Url}?name=$Name&type=$Type&do=1"
+    param([string]$Name, [string]$Type, [switch]$CheckingDisabled)
+    $uri = "${DohUrl}?name=$Name&type=$Type&do=1"
     if ($CheckingDisabled) { $uri += '&cd=1' }
     try {
         $r = Invoke-RestMethod -Uri $uri -Headers @{ Accept = 'application/dns-json' } -TimeoutSec $TimeoutSec -ErrorAction Stop
@@ -89,8 +86,10 @@ function Invoke-Doh {
 
 function Get-Records {
     param($Response, [int]$TypeId)
-    if (-not $Response) { return @() }
-    return @($Response.Answer | Where-Object { $_.type -eq $TypeId })
+    if (-not $Response) { return ,@() }
+    # Leading comma keeps the array intact - PS 5.1 unrolls a single
+    # result to a bare object, which has no .Count
+    return ,@($Response.Answer | Where-Object { $_.type -eq $TypeId })
 }
 
 # RFC 4034 Appendix B key tag, from DNSKEY presentation data
@@ -167,12 +166,12 @@ function Test-Dnssec {
     if ($registrar) { Write-Status 'info' "Registrar:   $registrar" }
     else            { Write-Status 'info' 'Registrar:   (RDAP lookup unavailable)' }
 
-    $nsList = @(Get-Records (Invoke-Doh -Name $zone -Type 'NS' -CheckingDisabled) 2 | ForEach-Object { ([string]$_.data).TrimEnd('.') } | Sort-Object)
+    $nsList = @((Get-Records (Invoke-Doh -Name $zone -Type 'NS' -CheckingDisabled) 2) | ForEach-Object { ([string]$_.data).TrimEnd('.') } | Sort-Object)
     if ($nsList.Count -gt 0) { Write-Status 'info' "Nameservers: $($nsList -join ', ')" }
     else                     { Write-Status 'warn' 'Nameservers: none returned' }
 
     # ---- DS at parent ----
-    $dsRecs = @(Get-Records (Invoke-Doh -Name $zone -Type 'DS' -CheckingDisabled) 43)
+    $dsRecs = Get-Records (Invoke-Doh -Name $zone -Type 'DS' -CheckingDisabled) 43
     $dsTags = @()
     if ($dsRecs.Count -gt 0) {
         foreach ($ds in $dsRecs) {
@@ -186,7 +185,7 @@ function Test-Dnssec {
     }
 
     # ---- DNSKEY in zone ----
-    $keyRecs = @(Get-Records (Invoke-Doh -Name $zone -Type 'DNSKEY' -CheckingDisabled) 48)
+    $keyRecs = Get-Records (Invoke-Doh -Name $zone -Type 'DNSKEY' -CheckingDisabled) 48
     $kskTags = @()
     if ($keyRecs.Count -gt 0) {
         foreach ($k in $keyRecs) {
@@ -201,14 +200,9 @@ function Test-Dnssec {
     }
 
     # ---- RRSIG on SOA ----
-    $sigResp = Invoke-Doh -Name $zone -Type 'SOA' -CheckingDisabled -Url $SigDohUrl
-    if (-not $sigResp) {
-        Write-Status 'warn' "RRSIG:       lookup failed ($SigDohUrl)"
-    } elseif ((Get-Records $sigResp 46).Count -gt 0) {
-        Write-Status 'ok'   "RRSIG:       SOA is signed (via $SigResolver)"
-    } else {
-        Write-Status 'warn' "RRSIG:       no signatures on SOA (via $SigResolver)"
-    }
+    $hasSig = (Get-Records $soaCd 46).Count -gt 0
+    if ($hasSig) { Write-Status 'ok'   'RRSIG:       SOA is signed' }
+    else         { Write-Status 'warn' 'RRSIG:       no signatures on SOA' }
 
     # ---- DS / KSK match ----
     $dsMatch = $false
