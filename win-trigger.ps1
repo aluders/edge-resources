@@ -22,6 +22,7 @@
 #     Combine with + and CTRL/ALT/SHIFT/WIN (e.g. CTRL+SHIFT+S).
 #
 # Changelog:
+#   1.7 - Fix sleep prevention on PowerShell 5.1 (0x8... flags read as negative Int32)
 #   1.6 - Prevents sleep and display off from launch until quit ($PreventSleep)
 #   1.5 - Keyboard send now optional ($SendKeys, default off); interval default 2 minutes
 #   1.4 - Built-in key name table (fixes 'Unknown key' under irm | iex)
@@ -31,7 +32,7 @@
 #   1.0 - Initial release
 # ==============================================================================
 
-$ScriptVersion = '1.6'
+$ScriptVersion = '1.7'
 
 # ---------------------------------- CONFIG ------------------------------------
 $SendKeys          = $false          # Send $Sequence each interval
@@ -66,7 +67,7 @@ public static class __NAME__ {
     [DllImport("user32.dll")] public static extern bool UnregisterHotKey(IntPtr hWnd, int id);
     [DllImport("user32.dll")] static extern bool PeekMessage(out MSG msg, IntPtr hWnd, uint min, uint max, uint remove);
     [DllImport("user32.dll")] static extern uint MapVirtualKey(uint code, uint type);
-    [DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint flags);
+    [DllImport("kernel32.dll")] public static extern int SetThreadExecutionState(int flags);
     [DllImport("user32.dll")] static extern void mouse_event(uint flags, int dx, int dy, uint data, UIntPtr extra);
     [DllImport("user32.dll")] static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
 
