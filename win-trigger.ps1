@@ -6,6 +6,15 @@
 #
 # Usage:   irm trigger.vcc.net | iex
 #
+# Local / scheduled task (save this file locally first):
+#   Trigger:  At log on (your account)
+#   Security: "Run only when user is logged on" - required, a background
+#             session can't see the desktop, hotkeys, or send input
+#   Action:   powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "C:\path\trigger.ps1"
+#   Hidden window means no status output. Set $QuitHotkey = '' / $ToggleHotkey = ''
+#   as needed; with no quit key, stop it in Task Manager or with Stop-ScheduledTask.
+#   $PreventSleep blocks sleep for as long as the task runs.
+#
 # Hotkeys (defaults, see CONFIG):
 #   F9    Start / pause sending
 #   F10   Quit
@@ -22,6 +31,7 @@
 #     Combine with + and CTRL/ALT/SHIFT/WIN (e.g. CTRL+SHIFT+S).
 #
 # Changelog:
+#   1.8 - Blank $ToggleHotkey (auto-start, no pause) or $QuitHotkey (no quit key) allowed
 #   1.7 - Fix sleep prevention on PowerShell 5.1 (0x8... flags read as negative Int32)
 #   1.6 - Prevents sleep and display off from launch until quit ($PreventSleep)
 #   1.5 - Keyboard send now optional ($SendKeys, default off); interval default 2 minutes
@@ -32,7 +42,7 @@
 #   1.0 - Initial release
 # ==============================================================================
 
-$ScriptVersion = '1.7'
+$ScriptVersion = '1.8'
 
 # ---------------------------------- CONFIG ------------------------------------
 $SendKeys          = $false          # Send $Sequence each interval
@@ -43,8 +53,8 @@ $StartDelaySeconds = 1               # Wait after pressing start before the firs
 $HoldLeftMouse     = $true           # Hold left mouse; release it each interval while keys send
 $MouseReleaseMs    = 250             # Minimum time the button stays up each interval
 $PreventSleep      = $true           # Keep system and display awake from launch until quit
-$ToggleHotkey      = 'F9'            # Start / pause
-$QuitHotkey        = 'F10'           # Quit
+$ToggleHotkey      = 'F9'            # Start / pause ('' = start automatically, no pause)
+$QuitHotkey        = 'F10'           # Quit ('' = none; close window or end task to stop)
 # ------------------------------------------------------------------------------
 
 function Write-Ok   ($m) { Write-Host "[+] $m" -ForegroundColor Green }
@@ -169,8 +179,8 @@ Write-Host ('-' * 40)
 
 try {
     $Chords = if ($SendKeys) { @($Sequence | ForEach-Object { ConvertTo-Chord $_ }) } else { @() }
-    $Toggle = ConvertTo-Hotkey $ToggleHotkey
-    $Quit   = ConvertTo-Hotkey $QuitHotkey
+    $Toggle = if ($ToggleHotkey) { ConvertTo-Hotkey $ToggleHotkey }
+    $Quit   = if ($QuitHotkey)   { ConvertTo-Hotkey $QuitHotkey }
 } catch {
     Write-Err "Config error: $($_.Exception.Message)"
     return
@@ -185,11 +195,11 @@ if ($SendKeys -and $Chords.Count -eq 0) {
     return
 }
 
-if (-not $Native::RegisterHotKey([IntPtr]::Zero, 1, $Toggle.Mods, $Toggle.Vk)) {
+if ($Toggle -and -not $Native::RegisterHotKey([IntPtr]::Zero, 1, $Toggle.Mods, $Toggle.Vk)) {
     Write-Err "Could not register $ToggleHotkey (already in use by another app?)"
     return
 }
-if (-not $Native::RegisterHotKey([IntPtr]::Zero, 2, $Quit.Mods, $Quit.Vk)) {
+if ($Quit -and -not $Native::RegisterHotKey([IntPtr]::Zero, 2, $Quit.Mods, $Quit.Vk)) {
     [void]$Native::UnregisterHotKey([IntPtr]::Zero, 1)
     Write-Err "Could not register $QuitHotkey (already in use by another app?)"
     return
@@ -210,12 +220,20 @@ if ($PreventSleep) {
     [void]$Native::SetThreadExecutionState(0x80000003)
     Write-Info 'Sleep    : blocked until quit'
 }
-Write-Ok   "Ready - press $ToggleHotkey to start/pause, $QuitHotkey to quit"
-
 $running   = $false
 $mouseDown = $false
-$sent    = 0
-$next    = [datetime]::MaxValue
+$sent      = 0
+$next      = [datetime]::MaxValue
+$quitText  = if ($Quit) { "$QuitHotkey to quit" } else { 'close window to quit' }
+
+if ($Toggle) {
+    Write-Ok "Ready - press $ToggleHotkey to start/pause, $quitText"
+} else {
+    # No toggle hotkey - start right away; delay still applies so the target window can be focused
+    $running = $true
+    $next    = (Get-Date).AddSeconds($StartDelaySeconds)
+    Write-Ok "Started - first cycle in $StartDelaySeconds s ($quitText)"
+}
 
 try {
     while ($true) {
