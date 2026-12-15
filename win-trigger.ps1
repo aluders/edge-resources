@@ -56,9 +56,9 @@
 $ScriptVersion = '2.0'
 
 # ---------------------------------- CONFIG ------------------------------------
-$SendKeys               = $false          # Send $Sequence each interval
+$SendKeys               = $true           # Send $Sequence each interval
 $Sequence               = @('SPACE')      # Keys/chords sent each interval, in order (e.g. @('CTRL+S'), @('SPACE','W'))
-$IntervalSeconds        = 120             # Time between cycles (decimals OK, e.g. 2.5)
+$IntervalSeconds        = 20              # Time between cycles (decimals OK, e.g. 2.5)
 $KeyDelayMs             = 50              # Pause between items in $Sequence
 $StartDelayMs           = 500             # Wait after pressing start before the first cycle
 $HoldLeftMouse          = $true           # Hold left mouse; release it each interval while keys send
@@ -68,9 +68,9 @@ $Randomize              = $true           # Vary interval, release gap and (opti
 $IntervalJitterPct      = 10              # Interval varies +/- up to this percent, weighted toward center
 $ReleaseJitterMs        = 100             # Release gap varies +/- up to this (never under 50 ms)
 $RandomizeAim           = $true           # Nudge cursor around the anchor each cycle (needs $Randomize + mouse)
-$AimJitterPx            = 3               # Max offset from anchor per axis; anchor = cursor at start/resume
+$AimJitterPx            = 20              # Max offset from anchor per axis; anchor = cursor at start/resume
 $PreventSleep           = $true           # Keep system and display awake (see next setting for when)
-$PreventSleepActiveOnly = $false          # $true = only while started; $false = from launch until quit
+$PreventSleepActiveOnly = $true           # $true = only while started; $false = from launch until quit
 $ToggleHotkey           = 'F9'            # Start / pause ('' = start automatically, no pause)
 $QuitHotkey             = 'F10'           # Quit ('' = none; close window or end task to stop)
 # ------------------------------------------------------------------------------
