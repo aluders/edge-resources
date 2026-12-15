@@ -31,7 +31,8 @@
 #     Combine with + and CTRL/ALT/SHIFT/WIN (e.g. CTRL+SHIFT+S).
 #
 # Changelog:
-#   2.0 - Randomizer: interval, release gap and optional aim jitter around a start/resume anchor
+#   2.0 - Randomizer: interval, release gap and optional aim jitter around a start/resume anchor;
+#         start delay now $StartDelayMs (default 500 ms), 1 second minimum removed
 #   1.9 - Event log (start/pause/resume/stop) with one live status line instead of a line per cycle
 #   1.8 - Blank $ToggleHotkey (auto-start, no pause) or $QuitHotkey (no quit key) allowed
 #   1.7 - Fix sleep prevention on PowerShell 5.1 (0x8... flags read as negative Int32)
@@ -51,7 +52,7 @@ $SendKeys          = $false          # Send $Sequence each interval
 $Sequence          = @('SPACE')      # Keys/chords sent each interval, in order (e.g. @('CTRL+S'), @('SPACE','W'))
 $IntervalSeconds   = 120             # Time between cycles (decimals OK, e.g. 2.5)
 $KeyDelayMs        = 50              # Pause between items in $Sequence
-$StartDelaySeconds = 1               # Wait after pressing start before the first cycle (minimum 1)
+$StartDelayMs      = 500             # Wait after pressing start before the first cycle
 $HoldLeftMouse     = $true           # Hold left mouse; release it each interval while keys send
 $MouseReleaseMs    = 250             # Time the button stays up each interval (base value when randomized)
 $Randomize         = $true           # Vary interval, release gap and (optionally) aim each cycle
@@ -259,14 +260,9 @@ if ($Quit -and -not $Native::RegisterHotKey([IntPtr]::Zero, 2, $Quit.Mods, $Quit
     return
 }
 
-if ($StartDelaySeconds -lt 1) {
-    Write-Warn "StartDelaySeconds below minimum - using 1"
-    $StartDelaySeconds = 1
-}
-
 if ($SendKeys) { Write-Info "Keys     : $($Sequence -join ', ')" }
 Write-Info "Interval : $IntervalSeconds s"
-Write-Info "Delay    : $StartDelaySeconds s"
+Write-Info "Delay    : $StartDelayMs ms"
 if ($HoldLeftMouse) { Write-Info "Mouse    : hold left, release $MouseReleaseMs ms each interval" }
 $aimOn  = $Randomize -and $RandomizeAim -and $HoldLeftMouse
 $anchor = $null
@@ -307,7 +303,7 @@ try {
             $running = -not $running
             if ($running) {
                 # Delay gives time to release the hotkey and focus the target window
-                $next = (Get-Date).AddSeconds($StartDelaySeconds)
+                $next = (Get-Date).AddMilliseconds([Math]::Max(0, $StartDelayMs))
                 $runClock.Start()
                 $evt = if ($everRun) { 'Resumed' } else { 'Started' }
                 if ($aimOn) {
