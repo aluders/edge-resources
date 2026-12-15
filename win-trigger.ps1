@@ -7,8 +7,9 @@
 # Usage:   irm trigger.vcc.net | iex
 #
 # Hotkeys (defaults, see CONFIG):
-#   Ctrl+Alt+F9    Start / pause sending
-#   Ctrl+Alt+F10   Quit
+#   F9    Start / pause sending
+#   F10   Quit
+#   (Taken from other apps while running - F10 normally opens menu bars)
 #
 # Notes:
 #   - Keys go to whatever window has focus when each send fires.
@@ -21,22 +22,23 @@
 #     System.Windows.Forms.Keys name. Combine with + (e.g. CTRL+SHIFT+S).
 #
 # Changelog:
+#   1.3 - Defaults: SPACE sequence, mouse hold on, F9/F10 hotkeys
 #   1.2 - Optional left mouse hold ($HoldLeftMouse), released each interval while keys send
 #   1.1 - Configurable start delay ($StartDelaySeconds), minimum 1 second
 #   1.0 - Initial release
 # ==============================================================================
 
-$ScriptVersion = '1.2'
+$ScriptVersion = '1.3'
 
 # ---------------------------------- CONFIG ------------------------------------
-$Sequence          = @('F5')         # Keys/chords sent each interval, in order (e.g. @('CTRL+S'), @('SPACE','W'))
+$Sequence          = @('SPACE')      # Keys/chords sent each interval, in order (e.g. @('CTRL+S'), @('SPACE','W'))
 $IntervalSeconds   = 60              # Time between sends (decimals OK, e.g. 2.5)
 $KeyDelayMs        = 50              # Pause between items in $Sequence
 $StartDelaySeconds = 1               # Wait after pressing start before the first send (minimum 1)
-$HoldLeftMouse     = $true          # Hold left mouse; release it each interval while keys send
+$HoldLeftMouse     = $true           # Hold left mouse; release it each interval while keys send
 $MouseReleaseMs    = 250             # Minimum time the button stays up each interval
-$ToggleHotkey      = 'CTRL+ALT+F9'   # Start / pause
-$QuitHotkey        = 'CTRL+ALT+F10'  # Quit
+$ToggleHotkey      = 'F9'            # Start / pause
+$QuitHotkey        = 'F10'           # Quit
 # ------------------------------------------------------------------------------
 
 function Write-Ok   ($m) { Write-Host "[+] $m" -ForegroundColor Green }
