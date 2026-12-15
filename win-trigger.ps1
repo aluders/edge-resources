@@ -37,6 +37,7 @@
 #     Combine with + and CTRL/ALT/SHIFT/WIN (e.g. CTRL+SHIFT+S).
 #
 # Changelog:
+#   2.1 - $AimMode: 'Move' sends relative mouse movement for games that ignore cursor position
 #   2.0 - Randomizer: interval, release gap and optional aim jitter around a start/resume anchor;
 #         start delay now $StartDelayMs (default 500 ms), 1 second minimum removed;
 #         $PreventSleepActiveOnly to block sleep only while started;
@@ -53,12 +54,12 @@
 #   1.0 - Initial release
 # ==============================================================================
 
-$ScriptVersion = '2.0'
+$ScriptVersion = '2.1'
 
 # ---------------------------------- CONFIG ------------------------------------
-$SendKeys               = $true           # Send $Sequence each interval
+$SendKeys               = $false          # Send $Sequence each interval
 $Sequence               = @('SPACE')      # Keys/chords sent each interval, in order (e.g. @('CTRL+S'), @('SPACE','W'))
-$IntervalSeconds        = 20              # Time between cycles (decimals OK, e.g. 2.5)
+$IntervalSeconds        = 120             # Time between cycles (decimals OK, e.g. 2.5)
 $KeyDelayMs             = 50              # Pause between items in $Sequence
 $StartDelayMs           = 500             # Wait after pressing start before the first cycle
 $HoldLeftMouse          = $true           # Hold left mouse; release it each interval while keys send
@@ -68,11 +69,12 @@ $Randomize              = $true           # Vary interval, release gap and (opti
 $IntervalJitterPct      = 10              # Interval varies +/- up to this percent, weighted toward center
 $ReleaseJitterMs        = 100             # Release gap varies +/- up to this (never under 50 ms)
 $RandomizeAim           = $true           # Nudge cursor around the anchor each cycle (needs $Randomize + mouse)
-$AimJitterPx            = 20              # Max offset from anchor per axis; anchor = cursor at start/resume
+$AimJitterPx            = 3               # Max offset from anchor per axis; anchor = cursor at start/resume
+$AimMode                = 'Position'      # 'Position' = place cursor near anchor (desktop apps); 'Move' = relative movement (games)
 $PreventSleep           = $true           # Keep system and display awake (see next setting for when)
-$PreventSleepActiveOnly = $true           # $true = only while started; $false = from launch until quit
+$PreventSleepActiveOnly = $false          # $true = only while started; $false = from launch until quit
 $ToggleHotkey           = 'F9'            # Start / pause ('' = start automatically, no pause)
-$QuitHotkey             = ''           # Quit ('' = none; close window or end task to stop)
+$QuitHotkey             = 'F10'           # Quit ('' = none; close window or end task to stop)
 # ------------------------------------------------------------------------------
 
 function Write-Ok   ($m) { Write-Host "[+] $m" -ForegroundColor Green }
@@ -140,6 +142,10 @@ public static class __NAME__ {
     public static void Key(uint vk, bool up, bool extended) {
         uint flags = (up ? 2u : 0u) | (extended ? 1u : 0u);
         keybd_event((byte)vk, (byte)MapVirtualKey(vk, 0), flags, UIntPtr.Zero);
+    }
+
+    public static void MoveBy(int dx, int dy) {
+        mouse_event(0x0001, dx, dy, 0, UIntPtr.Zero);   // MOUSEEVENTF_MOVE, relative
     }
 
     public static void LeftMouse(bool up) {
@@ -218,14 +224,26 @@ function Get-IntervalSeconds {
     [Math]::Max(0.1, $IntervalSeconds * (1 + (Get-Jitter ($IntervalJitterPct / 100))))
 }
 
+# Move mode: track our own net offset from the start/resume view so each cycle
+# moves by the difference, and pause/quit can move back to center
+$aimOffset = @(0, 0)
+function Set-AimOffset([int]$X, [int]$Y) {
+    $dx = $X - $script:aimOffset[0]
+    $dy = $Y - $script:aimOffset[1]
+    if ($dx -or $dy) { $Native::MoveBy($dx, $dy) }
+    $script:aimOffset = @($X, $Y)
+}
+
 function Invoke-Cycle {
     if (-not $HoldLeftMouse) { Send-Sequence; return }
     Set-Mouse $false
     $sw = [Diagnostics.Stopwatch]::StartNew()
     # Aim moves only while the button is up, always relative to the anchor so it never wanders
     if ($aimOn) {
-        [void]$Native::SetCursorPos($anchor[0] + [int][Math]::Round((Get-Jitter $AimJitterPx)),
-                                    $anchor[1] + [int][Math]::Round((Get-Jitter $AimJitterPx)))
+        $ox = [int][Math]::Round((Get-Jitter $AimJitterPx))
+        $oy = [int][Math]::Round((Get-Jitter $AimJitterPx))
+        if ($AimMode -eq 'Move') { Set-AimOffset $ox $oy }
+        else { [void]$Native::SetCursorPos($anchor[0] + $ox, $anchor[1] + $oy) }
     }
     if ($SendKeys) { Send-Sequence }
     $release   = if ($Randomize) { [Math]::Max(50, $MouseReleaseMs + (Get-Jitter $ReleaseJitterMs)) } else { $MouseReleaseMs }
@@ -250,6 +268,7 @@ try {
     $Chords = if ($SendKeys) { @($Sequence | ForEach-Object { ConvertTo-Chord $_ }) } else { @() }
     $Toggle = if ($ToggleHotkey) { ConvertTo-Hotkey $ToggleHotkey }
     $Quit   = if ($QuitHotkey)   { ConvertTo-Hotkey $QuitHotkey }
+    if ($AimMode -notin 'Position', 'Move') { throw "AimMode must be 'Position' or 'Move' (got '$AimMode')" }
 } catch {
     Write-Err "Config error: $($_.Exception.Message)"
     return
@@ -283,7 +302,7 @@ $anchor = $null
 if ($Randomize) {
     $randText = "interval +/-$IntervalJitterPct%"
     if ($HoldLeftMouse) { $randText += ", release +/-$ReleaseJitterMs ms" }
-    if ($aimOn)         { $randText += ", aim +/-$AimJitterPx px" }
+    if ($aimOn)         { $randText += ", aim +/-$AimJitterPx px ($AimMode)" }
     Write-Info "Random   : $randText"
 }
 
@@ -339,7 +358,10 @@ try {
                 $next = (Get-Date).AddMilliseconds([Math]::Max(0, $StartDelayMs))
                 $runClock.Start()
                 $evt = if ($everRun) { 'Resumed' } else { 'Started' }
-                if ($aimOn) {
+                if ($aimOn -and $AimMode -eq 'Move') {
+                    $aimOffset = @(0, 0)
+                    $evt += ' - aim anchor = current view'
+                } elseif ($aimOn) {
                     $anchor = $Native::CursorPos()
                     $evt += " - aim anchor $($anchor[0]),$($anchor[1])"
                 }
@@ -348,6 +370,7 @@ try {
                 $everRun = $true
             } else {
                 Set-Mouse $false
+                if ($aimOn -and $AimMode -eq 'Move') { Set-AimOffset 0 0 }
                 $runClock.Stop()
                 if ($PreventSleepActiveOnly) { Set-SleepBlock $false }
                 Write-Event 'warn' ("Paused  - {0} cycles, ran {1}{2}" -f $sent, (Format-Span $runClock.Elapsed), $pauseNote)
@@ -378,6 +401,7 @@ try {
     [void]$Native::UnregisterHotKey([IntPtr]::Zero, 1)
     [void]$Native::UnregisterHotKey([IntPtr]::Zero, 2)
     Set-Mouse $false
+    if ($aimOn -and $AimMode -eq 'Move') { Set-AimOffset 0 0 }
     Set-SleepBlock $false
     # Release modifiers in case Ctrl+C landed mid-chord
     foreach ($vk in 0x10, 0x11, 0x12) { $Native::Key($vk, $true, $false) }
