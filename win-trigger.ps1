@@ -31,6 +31,7 @@
 #     Combine with + and CTRL/ALT/SHIFT/WIN (e.g. CTRL+SHIFT+S).
 #
 # Changelog:
+#   2.0 - Randomizer: interval, release gap and optional aim jitter around a start/resume anchor
 #   1.9 - Event log (start/pause/resume/stop) with one live status line instead of a line per cycle
 #   1.8 - Blank $ToggleHotkey (auto-start, no pause) or $QuitHotkey (no quit key) allowed
 #   1.7 - Fix sleep prevention on PowerShell 5.1 (0x8... flags read as negative Int32)
@@ -43,7 +44,7 @@
 #   1.0 - Initial release
 # ==============================================================================
 
-$ScriptVersion = '1.9'
+$ScriptVersion = '2.0'
 
 # ---------------------------------- CONFIG ------------------------------------
 $SendKeys          = $false          # Send $Sequence each interval
@@ -52,7 +53,12 @@ $IntervalSeconds   = 120             # Time between cycles (decimals OK, e.g. 2.
 $KeyDelayMs        = 50              # Pause between items in $Sequence
 $StartDelaySeconds = 1               # Wait after pressing start before the first cycle (minimum 1)
 $HoldLeftMouse     = $true           # Hold left mouse; release it each interval while keys send
-$MouseReleaseMs    = 250             # Minimum time the button stays up each interval
+$MouseReleaseMs    = 250             # Time the button stays up each interval (base value when randomized)
+$Randomize         = $true           # Vary interval, release gap and (optionally) aim each cycle
+$IntervalJitterPct = 10              # Interval varies +/- up to this percent, weighted toward center
+$ReleaseJitterMs   = 100             # Release gap varies +/- up to this (never under 50 ms)
+$RandomizeAim      = $true           # Nudge cursor around the anchor each cycle (needs $Randomize + mouse)
+$AimJitterPx       = 3               # Max offset from anchor per axis; anchor = cursor at start/resume
 $PreventSleep      = $true           # Keep system and display awake from launch until quit
 $ToggleHotkey      = 'F9'            # Start / pause ('' = start automatically, no pause)
 $QuitHotkey        = 'F10'           # Quit ('' = none; close window or end task to stop)
@@ -128,6 +134,13 @@ public static class __NAME__ {
     public static void LeftMouse(bool up) {
         mouse_event(up ? 0x04u : 0x02u, 0, 0, 0, UIntPtr.Zero);
     }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct POINT { public int X; public int Y; }
+    [DllImport("user32.dll")] static extern bool GetCursorPos(out POINT p);
+    [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+
+    public static int[] CursorPos() { POINT p; GetCursorPos(out p); return new int[] { p.X, p.Y }; }
 }
 '@ -replace '__NAME__', $NativeName)
 }
@@ -181,12 +194,27 @@ function Set-Mouse([bool]$Down) {
     $script:mouseDown = $Down
 }
 
+# Center-weighted random offset in -Range..+Range (sum of two uniforms)
+$rng = New-Object System.Random
+function Get-Jitter([double]$Range) { ($rng.NextDouble() + $rng.NextDouble() - 1) * $Range }
+
+function Get-IntervalSeconds {
+    if (-not $Randomize) { return $IntervalSeconds }
+    [Math]::Max(0.1, $IntervalSeconds * (1 + (Get-Jitter ($IntervalJitterPct / 100))))
+}
+
 function Invoke-Cycle {
     if (-not $HoldLeftMouse) { Send-Sequence; return }
     Set-Mouse $false
     $sw = [Diagnostics.Stopwatch]::StartNew()
+    # Aim moves only while the button is up, always relative to the anchor so it never wanders
+    if ($aimOn) {
+        [void]$Native::SetCursorPos($anchor[0] + [int][Math]::Round((Get-Jitter $AimJitterPx)),
+                                    $anchor[1] + [int][Math]::Round((Get-Jitter $AimJitterPx)))
+    }
     if ($SendKeys) { Send-Sequence }
-    $remaining = $MouseReleaseMs - $sw.ElapsedMilliseconds
+    $release   = if ($Randomize) { [Math]::Max(50, $MouseReleaseMs + (Get-Jitter $ReleaseJitterMs)) } else { $MouseReleaseMs }
+    $remaining = [int]($release - $sw.ElapsedMilliseconds)
     if ($remaining -gt 0) { Start-Sleep -Milliseconds $remaining }
     Set-Mouse $true
 }
@@ -240,6 +268,14 @@ if ($SendKeys) { Write-Info "Keys     : $($Sequence -join ', ')" }
 Write-Info "Interval : $IntervalSeconds s"
 Write-Info "Delay    : $StartDelaySeconds s"
 if ($HoldLeftMouse) { Write-Info "Mouse    : hold left, release $MouseReleaseMs ms each interval" }
+$aimOn  = $Randomize -and $RandomizeAim -and $HoldLeftMouse
+$anchor = $null
+if ($Randomize) {
+    $randText = "interval +/-$IntervalJitterPct%"
+    if ($HoldLeftMouse) { $randText += ", release +/-$ReleaseJitterMs ms" }
+    if ($aimOn)         { $randText += ", aim +/-$AimJitterPx px" }
+    Write-Info "Random   : $randText"
+}
 
 # ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED - cleared in finally
 if ($PreventSleep) {
@@ -273,7 +309,12 @@ try {
                 # Delay gives time to release the hotkey and focus the target window
                 $next = (Get-Date).AddSeconds($StartDelaySeconds)
                 $runClock.Start()
-                Write-Event 'ok' $(if ($everRun) { 'Resumed' } else { 'Started' })
+                $evt = if ($everRun) { 'Resumed' } else { 'Started' }
+                if ($aimOn) {
+                    $anchor = $Native::CursorPos()
+                    $evt += " - aim anchor $($anchor[0]),$($anchor[1])"
+                }
+                Write-Event 'ok' $evt
                 $everRun = $true
             } else {
                 Set-Mouse $false
@@ -287,7 +328,7 @@ try {
             Invoke-Cycle
             $sent++
             $last = Get-Date
-            $next = $last.AddSeconds($IntervalSeconds)
+            $next = $last.AddSeconds((Get-IntervalSeconds))
         }
 
         if ($everRun) {
