@@ -18,7 +18,8 @@
 #     Arguments: -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "C:\path\trigger.ps1"
 #   Hidden window means no status output. Set $QuitHotkey = '' / $ToggleHotkey = ''
 #   as needed; with no quit key, stop it in Task Manager or with Stop-ScheduledTask.
-#   $PreventSleep blocks sleep for as long as the task runs.
+#   $PreventSleep blocks sleep for as long as the task runs, unless
+#   $PreventSleepActiveOnly = $true (then only while started, not idle/paused).
 #
 # Hotkeys (defaults, see CONFIG):
 #   F9    Start / pause sending
@@ -37,7 +38,8 @@
 #
 # Changelog:
 #   2.0 - Randomizer: interval, release gap and optional aim jitter around a start/resume anchor;
-#         start delay now $StartDelayMs (default 500 ms), 1 second minimum removed
+#         start delay now $StartDelayMs (default 500 ms), 1 second minimum removed;
+#         $PreventSleepActiveOnly to block sleep only while started
 #   1.9 - Event log (start/pause/resume/stop) with one live status line instead of a line per cycle
 #   1.8 - Blank $ToggleHotkey (auto-start, no pause) or $QuitHotkey (no quit key) allowed
 #   1.7 - Fix sleep prevention on PowerShell 5.1 (0x8... flags read as negative Int32)
@@ -53,21 +55,22 @@
 $ScriptVersion = '2.0'
 
 # ---------------------------------- CONFIG ------------------------------------
-$SendKeys          = $false          # Send $Sequence each interval
-$Sequence          = @('SPACE')      # Keys/chords sent each interval, in order (e.g. @('CTRL+S'), @('SPACE','W'))
-$IntervalSeconds   = 120             # Time between cycles (decimals OK, e.g. 2.5)
-$KeyDelayMs        = 50              # Pause between items in $Sequence
-$StartDelayMs      = 500             # Wait after pressing start before the first cycle
-$HoldLeftMouse     = $true           # Hold left mouse; release it each interval while keys send
-$MouseReleaseMs    = 250             # Time the button stays up each interval (base value when randomized)
-$Randomize         = $true           # Vary interval, release gap and (optionally) aim each cycle
-$IntervalJitterPct = 10              # Interval varies +/- up to this percent, weighted toward center
-$ReleaseJitterMs   = 100             # Release gap varies +/- up to this (never under 50 ms)
-$RandomizeAim      = $true           # Nudge cursor around the anchor each cycle (needs $Randomize + mouse)
-$AimJitterPx       = 3               # Max offset from anchor per axis; anchor = cursor at start/resume
-$PreventSleep      = $true           # Keep system and display awake from launch until quit
-$ToggleHotkey      = 'F9'            # Start / pause ('' = start automatically, no pause)
-$QuitHotkey        = 'F10'           # Quit ('' = none; close window or end task to stop)
+$SendKeys               = $false          # Send $Sequence each interval
+$Sequence               = @('SPACE')      # Keys/chords sent each interval, in order (e.g. @('CTRL+S'), @('SPACE','W'))
+$IntervalSeconds        = 120             # Time between cycles (decimals OK, e.g. 2.5)
+$KeyDelayMs             = 50              # Pause between items in $Sequence
+$StartDelayMs           = 500             # Wait after pressing start before the first cycle
+$HoldLeftMouse          = $true           # Hold left mouse; release it each interval while keys send
+$MouseReleaseMs         = 250             # Time the button stays up each interval (base value when randomized)
+$Randomize              = $true           # Vary interval, release gap and (optionally) aim each cycle
+$IntervalJitterPct      = 10              # Interval varies +/- up to this percent, weighted toward center
+$ReleaseJitterMs        = 100             # Release gap varies +/- up to this (never under 50 ms)
+$RandomizeAim           = $true           # Nudge cursor around the anchor each cycle (needs $Randomize + mouse)
+$AimJitterPx            = 3               # Max offset from anchor per axis; anchor = cursor at start/resume
+$PreventSleep           = $true           # Keep system and display awake (see next setting for when)
+$PreventSleepActiveOnly = $false          # $true = only while started; $false = from launch until quit
+$ToggleHotkey           = 'F9'            # Start / pause ('' = start automatically, no pause)
+$QuitHotkey             = 'F10'           # Quit ('' = none; close window or end task to stop)
 # ------------------------------------------------------------------------------
 
 function Write-Ok   ($m) { Write-Host "[+] $m" -ForegroundColor Green }
@@ -278,10 +281,18 @@ if ($Randomize) {
     Write-Info "Random   : $randText"
 }
 
-# ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED - cleared in finally
+# ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED to block, ES_CONTINUOUS alone to clear
+function Set-SleepBlock([bool]$On) {
+    if (-not $PreventSleep) { return }
+    [void]$Native::SetThreadExecutionState($(if ($On) { 0x80000003 } else { 0x80000000 }))
+}
 if ($PreventSleep) {
-    [void]$Native::SetThreadExecutionState(0x80000003)
-    Write-Info 'Sleep    : blocked until quit'
+    if ($PreventSleepActiveOnly) {
+        Write-Info 'Sleep    : blocked while started'
+    } else {
+        Set-SleepBlock $true
+        Write-Info 'Sleep    : blocked until quit'
+    }
 }
 
 $running   = $false
@@ -316,10 +327,12 @@ try {
                     $evt += " - aim anchor $($anchor[0]),$($anchor[1])"
                 }
                 Write-Event 'ok' $evt
+                if ($PreventSleepActiveOnly) { Set-SleepBlock $true }
                 $everRun = $true
             } else {
                 Set-Mouse $false
                 $runClock.Stop()
+                if ($PreventSleepActiveOnly) { Set-SleepBlock $false }
                 Write-Event 'warn' ("Paused  - {0} cycles, ran {1}" -f $sent, (Format-Span $runClock.Elapsed))
             }
             $lastText = ''
@@ -347,7 +360,7 @@ try {
     [void]$Native::UnregisterHotKey([IntPtr]::Zero, 1)
     [void]$Native::UnregisterHotKey([IntPtr]::Zero, 2)
     Set-Mouse $false
-    if ($PreventSleep) { [void]$Native::SetThreadExecutionState(0x80000000) }
+    Set-SleepBlock $false
     # Release modifiers in case Ctrl+C landed mid-chord
     foreach ($vk in 0x10, 0x11, 0x12) { $Native::Key($vk, $true, $false) }
     Write-Event 'ok' ("Stopped - {0} cycles, ran {1}" -f $sent, (Format-Span $runClock.Elapsed))
