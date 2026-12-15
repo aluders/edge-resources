@@ -29,8 +29,8 @@ $ScriptVersion = '1.1'
 # ---------------------------------- CONFIG ------------------------------------
 $Sequence          = @('F5')         # Keys/chords sent each interval, in order (e.g. @('CTRL+S'), @('SPACE','W'))
 $IntervalSeconds   = 60              # Time between sends (decimals OK, e.g. 2.5)
-$KeyDelayMs        = 500             # Pause between items in $Sequence
-$StartDelaySeconds = 2               # Wait after pressing start before the first send (minimum 1)
+$KeyDelayMs        = 50              # Pause between items in $Sequence
+$StartDelaySeconds = 1               # Wait after pressing start before the first send (minimum 1)
 $ToggleHotkey      = 'CTRL+ALT+F9'   # Start / pause
 $QuitHotkey        = 'CTRL+ALT+F10'  # Quit
 # ------------------------------------------------------------------------------
