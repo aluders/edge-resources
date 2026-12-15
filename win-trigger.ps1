@@ -72,7 +72,7 @@ $AimJitterPx            = 20              # Max offset from anchor per axis; anc
 $PreventSleep           = $true           # Keep system and display awake (see next setting for when)
 $PreventSleepActiveOnly = $true           # $true = only while started; $false = from launch until quit
 $ToggleHotkey           = 'F9'            # Start / pause ('' = start automatically, no pause)
-$QuitHotkey             = 'F10'           # Quit ('' = none; close window or end task to stop)
+$QuitHotkey             = ''           # Quit ('' = none; close window or end task to stop)
 # ------------------------------------------------------------------------------
 
 function Write-Ok   ($m) { Write-Host "[+] $m" -ForegroundColor Green }
