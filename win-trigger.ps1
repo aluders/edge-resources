@@ -39,7 +39,8 @@
 # Changelog:
 #   2.0 - Randomizer: interval, release gap and optional aim jitter around a start/resume anchor;
 #         start delay now $StartDelayMs (default 500 ms), 1 second minimum removed;
-#         $PreventSleepActiveOnly to block sleep only while started
+#         $PreventSleepActiveOnly to block sleep only while started;
+#         $PauseOnMouseRelease pauses when the held button is released by a physical click
 #   1.9 - Event log (start/pause/resume/stop) with one live status line instead of a line per cycle
 #   1.8 - Blank $ToggleHotkey (auto-start, no pause) or $QuitHotkey (no quit key) allowed
 #   1.7 - Fix sleep prevention on PowerShell 5.1 (0x8... flags read as negative Int32)
@@ -61,6 +62,7 @@ $IntervalSeconds        = 120             # Time between cycles (decimals OK, e.
 $KeyDelayMs             = 50              # Pause between items in $Sequence
 $StartDelayMs           = 500             # Wait after pressing start before the first cycle
 $HoldLeftMouse          = $true           # Hold left mouse; release it each interval while keys send
+$PauseOnMouseRelease    = $true           # Pause if the held button gets released (e.g. a physical click)
 $MouseReleaseMs         = 250             # Time the button stays up each interval (base value when randomized)
 $Randomize              = $true           # Vary interval, release gap and (optionally) aim each cycle
 $IntervalJitterPct      = 10              # Interval varies +/- up to this percent, weighted toward center
@@ -150,6 +152,9 @@ public static class __NAME__ {
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
 
     public static int[] CursorPos() { POINT p; GetCursorPos(out p); return new int[] { p.X, p.Y }; }
+
+    [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vk);
+    public static bool LeftDown() { return (GetAsyncKeyState(0x01) & 0x8000) != 0; }
 }
 '@ -replace '__NAME__', $NativeName)
 }
@@ -201,6 +206,7 @@ function Set-Mouse([bool]$Down) {
     if ($script:mouseDown -eq $Down) { return }
     $Native::LeftMouse(-not $Down)
     $script:mouseDown = $Down
+    if ($Down) { $script:pressedAt = Get-Date }
 }
 
 # Center-weighted random offset in -Range..+Range (sum of two uniforms)
@@ -297,6 +303,8 @@ if ($PreventSleep) {
 
 $running   = $false
 $mouseDown = $false
+$pressedAt = [datetime]::MinValue
+$pauseNote = ''
 $everRun   = $false
 $autoStart = -not $Toggle
 $sent      = 0
@@ -313,6 +321,15 @@ try {
     while ($true) {
         if ($autoStart) { $id = 1; $autoStart = $false }
         else            { $id = $Native::WaitHotkey(50) }
+
+        # Held button found up outside our own release gap = someone clicked; treat as a pause.
+        # 200 ms grace after each press lets the injected press register first.
+        # Skipped with no toggle hotkey, since there'd be no way to resume.
+        if ($id -eq 0 -and $running -and $Toggle -and $PauseOnMouseRelease -and $mouseDown -and
+            ((Get-Date) - $pressedAt).TotalMilliseconds -gt 200 -and -not $Native::LeftDown()) {
+            $id = 1
+            $pauseNote = ' (mouse released)'
+        }
 
         if ($id -eq 2) { break }
         if ($id -eq 1) {
@@ -333,7 +350,8 @@ try {
                 Set-Mouse $false
                 $runClock.Stop()
                 if ($PreventSleepActiveOnly) { Set-SleepBlock $false }
-                Write-Event 'warn' ("Paused  - {0} cycles, ran {1}" -f $sent, (Format-Span $runClock.Elapsed))
+                Write-Event 'warn' ("Paused  - {0} cycles, ran {1}{2}" -f $sent, (Format-Span $runClock.Elapsed), $pauseNote)
+                $pauseNote = ''
             }
             $lastText = ''
         }
