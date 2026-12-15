@@ -17,18 +17,19 @@
 #   - Run non-elevated as usual. Windows blocks input from a non-elevated
 #     process into an elevated window (UIPI) - run elevated only if the
 #     target app is elevated.
-#   - Key names: letters, digits, F1-F24, SPACE, ENTER, TAB, ESC, UP, DOWN,
-#     LEFT, RIGHT, HOME, END, PGUP, PGDN, INS, DEL, BACKSPACE, plus any
-#     System.Windows.Forms.Keys name. Combine with + (e.g. CTRL+SHIFT+S).
+#   - Key names: A-Z, 0-9, F1-F24, SPACE, ENTER, TAB, ESC, UP, DOWN, LEFT,
+#     RIGHT, HOME, END, PGUP, PGDN, INS, DEL, BACKSPACE, CAPSLOCK.
+#     Combine with + and CTRL/ALT/SHIFT/WIN (e.g. CTRL+SHIFT+S).
 #
 # Changelog:
+#   1.4 - Built-in key name table (fixes 'Unknown key' under irm | iex)
 #   1.3 - Defaults: SPACE sequence, mouse hold on, F9/F10 hotkeys
 #   1.2 - Optional left mouse hold ($HoldLeftMouse), released each interval while keys send
 #   1.1 - Configurable start delay ($StartDelaySeconds), minimum 1 second
 #   1.0 - Initial release
 # ==============================================================================
 
-$ScriptVersion = '1.3'
+$ScriptVersion = '1.4'
 
 # ---------------------------------- CONFIG ------------------------------------
 $Sequence          = @('SPACE')      # Keys/chords sent each interval, in order (e.g. @('CTRL+S'), @('SPACE','W'))
@@ -45,8 +46,6 @@ function Write-Ok   ($m) { Write-Host "[+] $m" -ForegroundColor Green }
 function Write-Info ($m) { Write-Host "[*] $m" -ForegroundColor Cyan }
 function Write-Warn ($m) { Write-Host "[!] $m" -ForegroundColor Yellow }
 function Write-Err  ($m) { Write-Host "[x] $m" -ForegroundColor Red }
-
-Add-Type -AssemblyName System.Windows.Forms
 
 $NativeName = 'EdgeTrigger' + ($ScriptVersion -replace '\.')
 if (-not ($NativeName -as [type])) {
@@ -92,21 +91,23 @@ public static class __NAME__ {
 }
 $Native = $NativeName -as [type]
 
-$KeyAlias = @{
-    CTRL = 'ControlKey'; CONTROL = 'ControlKey'; ALT = 'Menu'; SHIFT = 'ShiftKey'; WIN = 'LWin'
-    ENTER = 'Return'; ESC = 'Escape'; DEL = 'Delete'; INS = 'Insert'; PGUP = 'PageUp'
-    PGDN = 'Next'; PAGEDOWN = 'Next'; BACKSPACE = 'Back'; BKSP = 'Back'; CAPSLOCK = 'Capital'
+$KeyMap = @{
+    CTRL = 0x11; CONTROL = 0x11; ALT = 0x12; SHIFT = 0x10; WIN = 0x5B
+    SPACE = 0x20; ENTER = 0x0D; RETURN = 0x0D; TAB = 0x09; ESC = 0x1B; ESCAPE = 0x1B
+    BACKSPACE = 0x08; BKSP = 0x08; CAPSLOCK = 0x14
+    UP = 0x26; DOWN = 0x28; LEFT = 0x25; RIGHT = 0x27
+    HOME = 0x24; END = 0x23; PGUP = 0x21; PAGEUP = 0x21; PGDN = 0x22; PAGEDOWN = 0x22
+    INS = 0x2D; INSERT = 0x2D; DEL = 0x2E; DELETE = 0x2E
 }
 $ExtendedVk = @(0x21,0x22,0x23,0x24,0x25,0x26,0x27,0x28,0x2D,0x2E,0x5B,0x5C,0x5D,0x6F,0x90)
 $ModFlag    = @{ CTRL = 2; CONTROL = 2; ALT = 1; SHIFT = 4; WIN = 8 }
 
 function ConvertTo-Vk([string]$Name) {
     $n = $Name.Trim().ToUpper()
-    if ($KeyAlias.ContainsKey($n))   { $n = $KeyAlias[$n] }
-    elseif ($n -match '^\d$')        { $n = "D$n" }
-    try   { $vk = [uint32][System.Windows.Forms.Keys]$n } catch { $vk = 0 }
-    if ($vk -lt 1 -or $vk -gt 0xFE) { throw "Unknown key '$Name'" }
-    $vk
+    if ($KeyMap.ContainsKey($n))         { return [uint32]$KeyMap[$n] }
+    if ($n -match '^[A-Z0-9]$')          { return [uint32][char]$n }              # A-Z = 0x41-0x5A, 0-9 = 0x30-0x39
+    if ($n -match '^F([1-9]|1\d|2[0-4])$') { return [uint32](0x6F + [int]$Matches[1]) } # F1 = 0x70
+    throw "Unknown key '$Name'"
 }
 
 function ConvertTo-Chord([string]$Spec) {
