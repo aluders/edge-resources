@@ -22,6 +22,7 @@
 #     Combine with + and CTRL/ALT/SHIFT/WIN (e.g. CTRL+SHIFT+S).
 #
 # Changelog:
+#   1.5 - Keyboard send now optional ($SendKeys, default off); interval default 2 minutes
 #   1.4 - Built-in key name table (fixes 'Unknown key' under irm | iex)
 #   1.3 - Defaults: SPACE sequence, mouse hold on, F9/F10 hotkeys
 #   1.2 - Optional left mouse hold ($HoldLeftMouse), released each interval while keys send
@@ -29,13 +30,14 @@
 #   1.0 - Initial release
 # ==============================================================================
 
-$ScriptVersion = '1.4'
+$ScriptVersion = '1.5'
 
 # ---------------------------------- CONFIG ------------------------------------
+$SendKeys          = $false          # Send $Sequence each interval
 $Sequence          = @('SPACE')      # Keys/chords sent each interval, in order (e.g. @('CTRL+S'), @('SPACE','W'))
-$IntervalSeconds   = 60              # Time between sends (decimals OK, e.g. 2.5)
+$IntervalSeconds   = 120             # Time between cycles (decimals OK, e.g. 2.5)
 $KeyDelayMs        = 50              # Pause between items in $Sequence
-$StartDelaySeconds = 1               # Wait after pressing start before the first send (minimum 1)
+$StartDelaySeconds = 1               # Wait after pressing start before the first cycle (minimum 1)
 $HoldLeftMouse     = $true           # Hold left mouse; release it each interval while keys send
 $MouseReleaseMs    = 250             # Minimum time the button stays up each interval
 $ToggleHotkey      = 'F9'            # Start / pause
@@ -143,7 +145,7 @@ function Invoke-Cycle {
     if (-not $HoldLeftMouse) { Send-Sequence; return }
     Set-Mouse $false
     $sw = [Diagnostics.Stopwatch]::StartNew()
-    Send-Sequence
+    if ($SendKeys) { Send-Sequence }
     $remaining = $MouseReleaseMs - $sw.ElapsedMilliseconds
     if ($remaining -gt 0) { Start-Sleep -Milliseconds $remaining }
     Set-Mouse $true
@@ -162,11 +164,20 @@ Write-Host "Edge Trigger v$ScriptVersion" -ForegroundColor White
 Write-Host ('-' * 40)
 
 try {
-    $Chords = @($Sequence | ForEach-Object { ConvertTo-Chord $_ })
+    $Chords = if ($SendKeys) { @($Sequence | ForEach-Object { ConvertTo-Chord $_ }) } else { @() }
     $Toggle = ConvertTo-Hotkey $ToggleHotkey
     $Quit   = ConvertTo-Hotkey $QuitHotkey
 } catch {
     Write-Err "Config error: $($_.Exception.Message)"
+    return
+}
+
+if (-not $SendKeys -and -not $HoldLeftMouse) {
+    Write-Err 'Nothing to do - set $SendKeys and/or $HoldLeftMouse to $true in CONFIG'
+    return
+}
+if ($SendKeys -and $Chords.Count -eq 0) {
+    Write-Err '$SendKeys is on but $Sequence is empty'
     return
 }
 
@@ -185,7 +196,7 @@ if ($StartDelaySeconds -lt 1) {
     $StartDelaySeconds = 1
 }
 
-Write-Info "Sequence : $($Sequence -join ', ')"
+if ($SendKeys) { Write-Info "Keys     : $($Sequence -join ', ')" }
 Write-Info "Interval : $IntervalSeconds s"
 Write-Info "Delay    : $StartDelaySeconds s"
 if ($HoldLeftMouse) { Write-Info "Mouse    : hold left, release $MouseReleaseMs ms each interval" }
@@ -206,17 +217,17 @@ try {
             if ($running) {
                 # Delay gives time to release the hotkey's modifiers and focus the target window
                 $next = (Get-Date).AddSeconds($StartDelaySeconds)
-                Write-Ok "Started - first send in $StartDelaySeconds s"
+                Write-Ok "Started - first cycle in $StartDelaySeconds s"
             } else {
                 Set-Mouse $false
-                Write-Warn "Paused ($sent sent so far)"
+                Write-Warn "Paused ($sent cycles so far)"
             }
         }
 
         if ($running -and (Get-Date) -ge $next) {
             Invoke-Cycle
             $sent++
-            Write-Info ("{0}  Sent #{1}" -f (Get-Date -Format 'HH:mm:ss'), $sent)
+            Write-Info ("{0}  Cycle #{1}" -f (Get-Date -Format 'HH:mm:ss'), $sent)
             $next = (Get-Date).AddSeconds($IntervalSeconds)
         }
     }
@@ -226,5 +237,5 @@ try {
     Set-Mouse $false
     # Release modifiers in case Ctrl+C landed mid-chord
     foreach ($vk in 0x10, 0x11, 0x12) { $Native::Key($vk, $true, $false) }
-    Write-Ok "Stopped - $sent sent"
+    Write-Ok "Stopped - $sent cycles"
 }
