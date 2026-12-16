@@ -28,6 +28,8 @@
 #   Subdomains are walked up to their zone apex automatically.
 #
 # Changelog:
+#   1.4 - RDAP: .com/.net query Verisign directly, 5s timeout with
+#         one retry, failure reason shown
 #   1.3 - Headers match netscan/wu-toolkit: DarkCyan bars, Cyan title
 #   1.2 - Fix RRSIG false negative: single-record results lost .Count
 #         on PS 5.1; revert 1.1 Google lookup (Cloudflare was fine)
@@ -36,11 +38,17 @@
 # ==============================================================
 
 # ---- CONFIG --------------------------------------------------
-$ScriptVersion = '1.3'
-$DohUrl        = 'https://cloudflare-dns.com/dns-query'   # Validating DoH JSON resolver
-$ResolverName  = '1.1.1.1'                                # Label shown in output
-$RdapUrl       = 'https://rdap.org/domain/'               # Registrar lookup (RDAP bootstrap)
-$TimeoutSec    = 10
+$ScriptVersion  = '1.4'
+$DohUrl         = 'https://cloudflare-dns.com/dns-query'  # Validating DoH JSON resolver
+$ResolverName   = '1.1.1.1'                               # Label shown in output
+$RdapUrl        = 'https://rdap.org/domain/'              # Registrar lookup (RDAP bootstrap)
+$RdapDirect     = @{                                      # TLDs queried at the registry directly
+    com = 'https://rdap.verisign.com/com/v1/domain/'
+    net = 'https://rdap.verisign.com/net/v1/domain/'
+}
+$RdapTimeoutSec = 5                                       # Per attempt
+$RdapRetries    = 1                                       # Extra attempts after the first
+$TimeoutSec     = 10
 # --------------------------------------------------------------
 
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
@@ -124,17 +132,37 @@ function Get-KeyTag {
     return $ac -band 0xFFFF
 }
 
+# Returns @{ Name = <registrar or $null>; Error = <reason or $null> }.
+# .com/.net go straight to Verisign; everything else via rdap.org.
+# Each attempt gets $RdapTimeoutSec; retries $RdapRetries times.
 function Get-Registrar {
     param([string]$Domain)
-    try {
-        $r = Invoke-RestMethod -Uri "$RdapUrl$Domain" -TimeoutSec $TimeoutSec -ErrorAction Stop
-        if ($r -is [string]) { $r = $r | ConvertFrom-Json }
-        $ent = $r.entities | Where-Object { $_.roles -contains 'registrar' } | Select-Object -First 1
-        if (-not $ent) { return $null }
-        $fn = $ent.vcardArray[1] | Where-Object { $_[0] -eq 'fn' } | Select-Object -First 1
-        if ($fn) { return [string]$fn[3] }
-    } catch {}
-    return $null
+    $tld = ($Domain -split '\.')[-1]
+    $uri = if ($RdapDirect.ContainsKey($tld)) { "$($RdapDirect[$tld])$Domain" } else { "$RdapUrl$Domain" }
+
+    $err = $null
+    for ($attempt = 0; $attempt -le $RdapRetries; $attempt++) {
+        try {
+            $r = Invoke-RestMethod -Uri $uri -TimeoutSec $RdapTimeoutSec -ErrorAction Stop
+            if ($r -is [string]) { $r = $r | ConvertFrom-Json }
+            $ent = $r.entities | Where-Object { $_.roles -contains 'registrar' } | Select-Object -First 1
+            $fn  = if ($ent) { $ent.vcardArray[1] | Where-Object { $_[0] -eq 'fn' } | Select-Object -First 1 }
+            if ($fn) { return @{ Name = [string]$fn[3]; Error = $null } }
+            return @{ Name = $null; Error = 'no registrar in response' }
+        } catch {
+            $ex = $_.Exception
+            if ($ex.Message -match 'time(d)? ?out|Timeout|canceled') {
+                $err = 'timed out'
+            } elseif ($ex.Response -and $ex.Response.StatusCode) {
+                $code = [int]$ex.Response.StatusCode
+                $err  = if ($code -eq 404) { 'domain not found (404)' } elseif ($code -eq 429) { 'rate limited (429)' } else { "HTTP $code" }
+                if ($code -eq 404) { break }
+            } else {
+                $err = $ex.Message
+            }
+        }
+    }
+    return @{ Name = $null; Error = $err }
 }
 
 function ConvertTo-DomainName {
@@ -172,9 +200,10 @@ function Test-Dnssec {
     }
 
     # ---- Registrar / nameservers ----
-    $registrar = Get-Registrar $zone
+    $rdap      = Get-Registrar $zone
+    $registrar = $rdap.Name
     if ($registrar) { Write-Status 'info' "Registrar:   $registrar" }
-    else            { Write-Status 'info' 'Registrar:   (RDAP lookup unavailable)' }
+    else            { Write-Status 'warn' "Registrar:   RDAP lookup failed ($($rdap.Error))" }
 
     $nsList = @((Get-Records (Invoke-Doh -Name $zone -Type 'NS' -CheckingDisabled) 2) | ForEach-Object { ([string]$_.data).TrimEnd('.') } | Sort-Object)
     if ($nsList.Count -gt 0) { Write-Status 'info' "Nameservers: $($nsList -join ', ')" }
