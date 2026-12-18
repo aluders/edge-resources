@@ -1,5 +1,5 @@
 # ============================================================================
-# gyb-toolkit.ps1 v4.2
+# gyb-toolkit.ps1 v4.3
 # ----------------------------------------------------------------------------
 # All-in-one menu-driven toolkit for GYB (Got Your Back): backs up Google
 # Workspace and personal Gmail mailboxes, restores backups into Gmail or
@@ -108,6 +108,10 @@
 #   you choose another folder.
 #
 # CHANGELOG (newest first)
+#   4.3  Clearer Gmail sign-in step: the instructions now go in order (press
+#        Enter to open GYB's menu, then 0, 5, 7), and while the menu is open
+#        the window's title bar shows the keys to press, since GYB clears the
+#        screen. Header notes rewritten to match what the toolkit does now.
 #   4.2  Fixed Gmail sign-in hanging on a blank screen: GYB's permissions menu
 #        was being captured instead of shown, so it waited for input you
 #        couldn't see. GYB now gets the console directly for sign-ins.
@@ -301,7 +305,7 @@ param(
     [switch]$Help
 )
 
-$ScriptVersion = '4.2'
+$ScriptVersion = '4.3'
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 # How we were launched decides how we finish. A saved .ps1 can safely "exit" with a code
@@ -1706,15 +1710,18 @@ function Invoke-PersonalSignIn {
         Read-Host '  Press Enter when done' | Out-Null
     }
 
+    $menuKeys = 'type 0 Enter, 5 Enter, 7 Enter'
     Write-Host ''
-    Write-Host '  Next GYB shows a menu of permissions. Type each number and press Enter:'
-    Write-Host '    0   Gmail Backup And Restore (one sign-in covers both)'
-    Write-Host '    5   turns OFF Groups Restore (personal accounts don''t have it)'
-    Write-Host '    7   Continue   (leave 6, Storage Quota, on - it powers the free-space check)'
-    Write-Host "  Then a browser opens. Sign in as $Email, click Continue on 'Google hasn't"
-    Write-Host "  verified this app', tick every permission box, and Continue."
-    Write-Host '  GYB may clear the screen while it does this.'
-    Read-Host '  Press Enter to start' | Out-Null
+    Write-Host '  Next comes GYB''s permission menu. Here''s what happens:'
+    Write-Host '    1) Press Enter below to open the menu. GYB clears the screen when it opens;'
+    Write-Host "       the keys stay in this window's title bar."
+    Write-Host "    2) In the menu, $menuKeys."
+    Write-Host '         0 = Gmail Backup And Restore (one sign-in covers both)'
+    Write-Host '         5 = turns OFF Groups Restore (personal accounts don''t have it)'
+    Write-Host '         7 = Continue (6, Storage Quota, stays on - it powers the free-space check)'
+    Write-Host "    3) A browser opens. Sign in as $Email, click Continue on 'Google hasn't"
+    Write-Host "       verified this app', tick every permission box, and Continue."
+    Read-Host '  Press Enter to open the menu' | Out-Null
 
     # GYB gets the console itself (Start-Process -NoNewWindow) so its menu and prompts reach
     # you. Calling it with & here would let PowerShell capture its output as this function's
@@ -1723,7 +1730,14 @@ function Invoke-PersonalSignIn {
     $gybArgs = @('--email', $Email, '--config-folder', $PersonalDir, '--action', 'quota') | ForEach-Object {
         if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ }
     }
-    Microsoft.PowerShell.Management\Start-Process -FilePath $GybExe -ArgumentList $gybArgs -NoNewWindow -Wait | Out-Null
+    # GYB clears the screen when its menu opens, so the keys to press go in the title bar too.
+    $oldTitle = $null
+    try { $oldTitle = $Host.UI.RawUI.WindowTitle; $Host.UI.RawUI.WindowTitle = "GYB menu: $menuKeys" } catch { }
+    try {
+        Microsoft.PowerShell.Management\Start-Process -FilePath $GybExe -ArgumentList $gybArgs -NoNewWindow -Wait | Out-Null
+    } finally {
+        if ($null -ne $oldTitle) { try { $Host.UI.RawUI.WindowTitle = $oldTitle } catch { } }
+    }
     Write-Host ''
 
     $check = Test-PersonalSignIn -PersonalDir $PersonalDir -Email $Email
