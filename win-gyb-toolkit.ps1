@@ -1,5 +1,5 @@
 # ============================================================================
-# gyb-toolkit.ps1 v4.1
+# gyb-toolkit.ps1 v4.2
 # ----------------------------------------------------------------------------
 # All-in-one setup + runner for GYB (Got Your Back): backs up Google Workspace
 # mailboxes using a domain-wide-delegated service account (no per-mailbox
@@ -104,6 +104,9 @@
 #   keeps (GYB, key, logs, scratch files) lives under %LOCALAPPDATA%\EdgeTools.
 #
 # CHANGELOG (newest first)
+#   4.2  Fixed Gmail sign-in hanging on a blank screen: GYB's permissions menu
+#        was being captured instead of shown, so it waited for input you
+#        couldn't see. GYB now gets the console directly for sign-ins.
 #   4.1  A whole batch Google refuses (GYB's "400: ... - Giving up." lines, e.g.
 #        "Precondition check failed") now counts like skipped messages: shown
 #        on the progress line instead of printed, and it triggers the
@@ -294,7 +297,7 @@ param(
     [switch]$Help
 )
 
-$ScriptVersion = '4.1'
+$ScriptVersion = '4.2'
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 # How we were launched decides how we finish. A saved .ps1 can safely "exit" with a code
@@ -1709,9 +1712,14 @@ function Invoke-PersonalSignIn {
     Write-Host '  GYB may clear the screen while it does this.'
     Read-Host '  Press Enter to start' | Out-Null
 
-    # Run GYB directly, not through the progress filter, so its menu and prompts reach you.
-    # The quota action only reads storage figures, so it's a safe thing to sign in with.
-    & $GybExe --email $Email --config-folder $PersonalDir --action quota
+    # GYB gets the console itself (Start-Process -NoNewWindow) so its menu and prompts reach
+    # you. Calling it with & here would let PowerShell capture its output as this function's
+    # return value, leaving GYB waiting on a menu you can't see. The quota action only reads
+    # storage figures, so it's a safe thing to sign in with.
+    $gybArgs = @('--email', $Email, '--config-folder', $PersonalDir, '--action', 'quota') | ForEach-Object {
+        if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ }
+    }
+    Microsoft.PowerShell.Management\Start-Process -FilePath $GybExe -ArgumentList $gybArgs -NoNewWindow -Wait | Out-Null
     Write-Host ''
 
     $check = Test-PersonalSignIn -PersonalDir $PersonalDir -Email $Email
