@@ -1,107 +1,111 @@
 # ============================================================================
 # gyb-toolkit.ps1 v4.2
 # ----------------------------------------------------------------------------
-# All-in-one setup + runner for GYB (Got Your Back): backs up Google Workspace
-# mailboxes using a domain-wide-delegated service account (no per-mailbox
-# password or user consent needed), and restores those backups into personal
-# Gmail accounts.
+# All-in-one menu-driven toolkit for GYB (Got Your Back): backs up Google
+# Workspace and personal Gmail mailboxes, restores backups into Gmail or
+# Workspace accounts, and pulls attachments out of backups. Workspace work
+# uses a domain-wide-delegated service account per domain (no per-mailbox
+# password or consent); Gmail accounts use a one-time browser sign-in each.
 #
-# WHAT IT DOES
-#   1. Finds or installs a portable copy of GYB (pulls the latest Windows
-#      x86_64 release straight from GitHub - no separate Python needed).
-#   2. Walks you through creating a GCP service account and enabling domain-
-#      wide delegation in the Workspace Admin console. Skipped automatically
-#      once a key is already in place.
-#   3. Test-authenticates against one mailbox before doing real work.
-#   4. Backs up each mailbox you give it, one GYB folder per user, with a
-#      log file and a pass/fail summary at the end.
-#   5. Gmail backup: backs up personal Gmail accounts through a one-time
-#      browser sign-in per account.
-#   6. Extract mode: pulls media, documents or all attachments out of
-#      backups into an "extracted" folder next to each one.
-#   7. Restore mode: lists the backups you've made, lets you pair each one
-#      with a personal Gmail or Workspace account (optionally adding a label),
-#      signs those accounts in up front, checks free space, then restores
-#      them in turn.
+# MAIN MENU
+#   1) Back up Google Workspace mailboxes
+#   2) Back up personal Gmail accounts
+#   3) Restore backups into Gmail or Workspace accounts
+#   4) Extract attachments from backups (Media, Documents or All)
 #
-#   Re-running is safe: steps already done are skipped, and GYB's own
-#   incremental backup means an interrupted run just picks up where it left
-#   off. Nothing here requires admin/elevated PowerShell.
+# WHAT IT DOES ON EVERY RUN
+#   - Installs a portable copy of GYB to %LOCALAPPDATA%\EdgeTools\gyb if it's
+#     missing (latest Windows release from GitHub - no Python needed), and
+#     checks for a newer GYB, asking before it updates. Keys and sign-ins
+#     are kept across updates.
+#   - Blocks sleep until the window is closed, so long runs aren't cut off.
+#   - Writes a session log to %LOCALAPPDATA%\EdgeTools\logs and always cleans
+#     up its scratch files in %LOCALAPPDATA%\EdgeTools\temp.
+#   - Shows GYB's progress as one updating line. Messages or batches Google
+#     refuses (503 / "Precondition check failed" and the like) are counted on
+#     that line; the mailbox is then re-run once automatically, and anything
+#     still missing marks it PARTIAL in the end-of-run summary.
+#
+# WORKSPACE BACKUP (option 1)
+#   - Lists the Workspace domains already set up and asks which one to use,
+#     or sets up a new one. Each domain keeps its own key and saved admin
+#     under %LOCALAPPDATA%\EdgeTools\gyb-domains\<domain>, so domains in
+#     different organizations don't interfere.
+#   - New domain: a setup checklist walks through the Cloud project, service
+#     account (or reusing an existing one), APIs to enable (Gmail, Admin SDK,
+#     Drive) and domain-wide delegation in the Admin console. A key .json in
+#     the script folder or Downloads is offered automatically.
+#   - Checks the key against Google before use; if a mailbox comes back "not
+#     authorized", it offers to swap in a different key for that domain.
+#   - Mailboxes come from the Workspace directory, a text file, or typed
+#     addresses, shown as a numbered list you pick from ("2,5,8-10").
+#   - Asks where to save the backups after the mailboxes are picked, then
+#     backs each one up into its own GYB folder. Re-running only downloads
+#     what's new.
+#
+# GMAIL BACKUP (option 2) AND RESTORE (option 3)
+#   - Restore lists backups from every folder you've backed up to, then pairs
+#     each one you pick with a target account and an optional extra label.
+#     Original labels are always kept. It checks the target's free space
+#     first, and re-running resumes where the last restore stopped.
+#   - Workspace targets restore through that domain's service account; a
+#     domain not set up yet can be added during the restore.
+#   - Gmail accounts (backup or restore target) are signed in up front, so
+#     the runs themselves are unattended. The first time, a walkthrough
+#     creates the Google sign-in client GYB needs for personal accounts in a
+#     Cloud project you choose; each account is added as a test user and
+#     signed in once. Saved under %LOCALAPPDATA%\EdgeTools\gyb-personal.
+#     These sign-ins expire after about a week; the script notices and signs
+#     the account in again.
+#
+# EXTRACT ATTACHMENTS (option 4)
+#   - Saves attachments under <backup folder>\extracted\media, \documents and
+#     \other (archives fall under All) as YYYY-MMDD_<hash>_<name>, lowercase
+#     with accented letters swapped for plain ones. Re-running only adds
+#     what's new. Images and video under 15 KB are skipped (-MinMediaSize 0
+#     keeps everything).
+#
+#   Re-running anything is safe: finished setup steps are skipped and GYB
+#   picks up where it left off. Nothing here needs an elevated PowerShell.
 #
 # REQUIREMENTS
 #   - Windows 10/11, PowerShell 5.1+
-#   - A Google Workspace super admin to authorize the service account
-#     (steps 3-4 below open the relevant consoles for you)
+#   - Workspace: a super admin to authorize each domain's service account
+#   - Gmail: a Google Cloud project to hold the personal sign-in client
 #   - Outbound HTTPS to github.com, accounts.google.com, *.googleapis.com
 #
 # USAGE
 #   .\gyb-toolkit.ps1
-#       Interactive. Installs GYB if needed, runs the setup wizard if
-#       needed, then prompts for mailboxes to back up.
+#       Interactive: shows the main menu.
 #
 #   .\gyb-toolkit.ps1 -Mailboxes user1@domain.com,user2@domain.com
-#       Non-interactive mailbox list. Setup wizard still runs if not yet
-#       configured.
-#
 #   .\gyb-toolkit.ps1 -MailboxListPath C:\lists\mailboxes.txt
-#       One address per line in the file. Blank lines and lines starting
-#       with # are ignored.
-#
 #   .\gyb-toolkit.ps1 -Domain example.com -PullFromDirectory
-#       Use (or set up) the example.com domain without the domain prompt.
-#       Each Workspace domain keeps its own key and saved admin under
-#       %LOCALAPPDATA%\EdgeTools\gyb-domains\<domain>.
+#       Workspace backup without the menu (any backup-only parameter implies
+#       -Mode Backup). List files take one address per line; blank lines and
+#       lines starting with # are ignored.
 #
-#   .\gyb-toolkit.ps1 -SkipBackup
-#       Only run prerequisite / service account setup, no backups.
-#
-#   .\gyb-toolkit.ps1 -Reauthorize
-#       Force the service-account wizard again even if a key already exists.
-#
-#   .\gyb-toolkit.ps1 -Help
-#       Show this usage block and exit.
-#
-# BACK UP PERSONAL GMAIL
 #   .\gyb-toolkit.ps1 -Mode GmailBackup
-#       (or option 2 at the start) Pick signed-in Gmail accounts or type new
-#       ones; new or expired sign-ins are done up front, then each is backed
-#       up like a Workspace mailbox. Uses the same one-time sign-in setup as
-#       restores (below).
-#
-# EXTRACT ATTACHMENTS
-#   .\gyb-toolkit.ps1 -Mode Extract
-#       (or option 4 at the start) Pick backups and Media, Documents or All.
-#       Saved under <backup folder>\extracted\media, \documents, \other as
-#       YYYY-MMDD_<hash>_<name> in lowercase; re-running only adds what's new. Images and
-#       video under 15 KB are skipped (-MinMediaSize 0 keeps everything).
-#
-# RESTORE TO GMAIL OR WORKSPACE
 #   .\gyb-toolkit.ps1 -Mode Restore
-#       (or choose option 3 at the start of an interactive run)
-#       Lists backups from every folder you've backed up to, then for each one
-#       you pick asks which Gmail account to restore into and an optional label
-#       to add. Original labels (Inbox, Sent, etc.) are always kept. Accounts
-#       not yet signed in get a browser sign-in before anything uploads, so the
-#       restores themselves run unattended. Re-running resumes: GYB skips mail
-#       it already restored into that account.
-#   Addresses in a Workspace domain set up here restore through that domain's
-#   service account (no sign-in needed); a domain not set up yet can be added
-#   during the restore.
-#   First restore to personal Gmail only: a one-time walkthrough creates the Google sign-in
-#   client GYB needs for personal accounts, in a Cloud project you choose.
-#   Each Gmail account is then added as a test user and signed in once. Saved
-#   under %LOCALAPPDATA%\EdgeTools\gyb-personal. Sign-ins made this way expire
-#   after about a week; the script notices and signs the account in again.
+#   .\gyb-toolkit.ps1 -Mode Extract -ExtractType Documents
+#       Jump straight to a menu option.
+#
+#   .\gyb-toolkit.ps1 -SkipBackup        Set up a domain only, no backups
+#   .\gyb-toolkit.ps1 -Reauthorize       Redo a domain's service account setup
+#   .\gyb-toolkit.ps1 -SkipUpdateCheck   Don't check GitHub for a newer GYB
+#   .\gyb-toolkit.ps1 -Help              Full parameter list
 #
 # REMOTE USE (no saved copy needed)
 #   irm gyb.vcc.net | iex
 #       Fully interactive run, same as the first example above.
 #
-#   & ([scriptblock]::Create((irm gyb.vcc.net))) -PullFromDirectory -DirectoryAdmin admin@domain.com
+#   & ([scriptblock]::Create((irm gyb.vcc.net))) -Mode Restore
 #       Same as running the saved file with parameters.
 #
 #   Either way it never closes your PowerShell window, and everything it
-#   keeps (GYB, key, logs, scratch files) lives under %LOCALAPPDATA%\EdgeTools.
+#   keeps (GYB, keys, sign-ins, logs, scratch files) lives under
+#   %LOCALAPPDATA%\EdgeTools. Backups go to %USERPROFILE%\GYB-Backups unless
+#   you choose another folder.
 #
 # CHANGELOG (newest first)
 #   4.2  Fixed Gmail sign-in hanging on a blank screen: GYB's permissions menu
@@ -359,8 +363,8 @@ gyb-toolkit.ps1 v$ScriptVersion
 GYB installer + Workspace and Gmail backups + restores + attachment extraction
 
   .\gyb-toolkit.ps1
-      Interactive: install GYB if needed, run setup wizard if needed,
-      then prompt for mailboxes.
+      Interactive: installs or updates GYB if needed, then shows the
+      main menu (Workspace backup, Gmail backup, restore, extract).
 
   .\gyb-toolkit.ps1 -Mailboxes user1@domain.com,user2@domain.com
   .\gyb-toolkit.ps1 -MailboxListPath C:\lists\mailboxes.txt
@@ -389,17 +393,17 @@ Parameters:
                        instead of a file/typed list, same numbered picker
   -DirectoryAdmin     Admin email to impersonate for the directory lookup
                        (remembered per domain after first use)
-  -InstallDir       Where GYB gets installed  (default: %LOCALAPPDATA%\EdgeTools)
-  -ExtractType      Media, Documents or All for -Mode Extract (asked if left out)
-  -MinMediaSize     Skip extracted images/video smaller than this many bytes (default 15360)
-  -TempDir          Scratch space for downloads/extraction (default: %LOCALAPPDATA%\EdgeTools\temp)
-  -LogDir           Where session logs go (default: %LOCALAPPDATA%\EdgeTools\logs)
-  -BackupRoot       Where backups get written (default: %USERPROFILE%\GYB-Backups);
-                     restore mode also looks for backups there
-  -TestMailbox      Address to use for the pre-flight auth check
-  -Reauthorize      Redo the service account setup for the chosen domain
-  -SkipBackup       Run setup only, skip the backup loop
-  -SkipUpdateCheck  Don't check GitHub for a newer GYB release
+  -InstallDir         Where GYB gets installed  (default: %LOCALAPPDATA%\EdgeTools)
+  -ExtractType        Media, Documents or All for -Mode Extract (asked if left out)
+  -MinMediaSize       Skip extracted images/video smaller than this many bytes (default 15360)
+  -TempDir            Scratch space for downloads/extraction (default: %LOCALAPPDATA%\EdgeTools\temp)
+  -LogDir             Where session logs go (default: %LOCALAPPDATA%\EdgeTools\logs)
+  -BackupRoot         Where backups get written (default: %USERPROFILE%\GYB-Backups);
+                       restore mode also looks for backups there
+  -TestMailbox        Address to use for the pre-flight auth check
+  -Reauthorize        Redo the service account setup for the chosen domain
+  -SkipBackup         Run setup only, skip the backup loop
+  -SkipUpdateCheck    Don't check GitHub for a newer GYB release
 "@
 }
 
