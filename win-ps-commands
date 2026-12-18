@@ -1,3 +1,16 @@
+# Run this from the elevated Command Prompt:
+
+# cmd
+powershell -NoProfile -ExecutionPolicy Bypass -Command "irm bootfix.vcc.net | iex"
+
+# Keep the double quotes around the whole command. Without them, cmd reads the | as its own pipe and hands iex to cmd, which fails.
+
+# If the download fails over TLS (this can happen on older PowerShell 5.1 builds), force TLS 1.2 first:
+
+# cmd
+powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol='Tls12'; irm bootfix.vcc.net | iex"
+
+
 # enable irm commands on windows server (run then open new window)
 'HKLM:\SOFTWARE\Microsoft\.NETFramework\v4.0.30319','HKLM:\SOFTWARE\Wow6432Node\Microsoft\.NETFramework\v4.0.30319'|%{sp $_ SchUseStrongCrypto 1 -Type DWord;sp $_ SystemDefaultTlsVersions 1 -Type DWord}
 
