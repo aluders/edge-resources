@@ -21,10 +21,12 @@
 #   - Blocks sleep until the window is closed, so long runs aren't cut off.
 #   - Writes a session log to %LOCALAPPDATA%\EdgeTools\logs and always cleans
 #     up its scratch files in %LOCALAPPDATA%\EdgeTools\temp.
-#   - Shows GYB's progress as one updating line. Messages or batches Google
-#     refuses (503 / "Precondition check failed" and the like) are counted on
-#     that line; the mailbox is then re-run once automatically, and anything
-#     still missing marks it PARTIAL in the end-of-run summary.
+#   - Shows GYB's progress as one updating line. Messages Google skips while
+#     busy (503s and the like) and batches it refuses are counted on that
+#     line, and the mailbox is re-run once automatically to pick them up.
+#     Messages Google refuses outright are counted separately, with its
+#     reasons listed at the end. Anything still missing marks the mailbox
+#     PARTIAL in the end-of-run summary.
 #
 # WORKSPACE BACKUP (option 1)
 #   - Lists the Workspace domains already set up and asks which one to use,
@@ -108,7 +110,11 @@
 #   you choose another folder.
 #
 # CHANGELOG (newest first)
-#   4.3  Clearer Gmail sign-in step: the instructions now go in order (press
+#   4.3  Progress line now tells "Google busy" (overloaded, fixed by a re-run)
+#        apart from messages Google refused outright, such as one it won't
+#        import during a restore. Refusals alone don't trigger the automatic
+#        second pass, and Google's reasons are listed when the mailbox ends.
+#        Clearer Gmail sign-in step: the instructions now go in order (press
 #        Enter to open GYB's menu, then 0, 5, 7), and while the menu is open
 #        the window's title bar shows the keys to press, since GYB clears the
 #        screen. Header notes rewritten to match what the toolkit does now.
@@ -320,6 +326,8 @@ $script:DirectoryPullWorked = $false
 $script:LastDirectoryAdmin  = $null
 $script:StreamSkipped       = 0
 $script:StreamRefusedBatches = 0
+$script:StreamRefused       = 0
+$script:StreamReasons       = @{}
 $script:PendingError        = $null
 $script:LastProgressLine    = ''
 
@@ -1206,10 +1214,15 @@ function Write-GYBOutputLine {
     # "backed up N of M messages", "restoring N messages (x/y)") into one overwritten
     # status line, while milestone/stage lines ("Using backup folder...", "GYB needs
     # to...") still print normally. $InProgress tracks whether the cursor is mid-overwrite.
-    # Messages Google refuses mid-run (GYB prints "<HttpError 503 ...>" while backing up, or
-    # "ERROR: ... Skipping message restore." while restoring) are counted in
-    # $script:StreamSkipped and shown on the progress line rather than printed; GYB's own
-    # retry chatter ("Temp error ... Backing off", "attempt 1/10") is hidden the same way.
+    # Messages Google turns away mid-run are counted and shown on the progress line rather
+    # than printed. Two kinds, kept apart so the line says what really happened:
+    #   busy    - "<HttpError 429/5xx ...>": Google overloaded; usually fine on a re-run
+    #             ($script:StreamSkipped)
+    #   refused - any other "<HttpError 4xx ...>", or "ERROR: 400: ... Skipping message
+    #             restore." while restoring: Google rejected that message itself, which a
+    #             re-run won't fix ($script:StreamRefused)
+    # Google's reason for each refusal is tallied in $script:StreamReasons for the end of
+    # the run. GYB's own retry chatter ("Temp error ... Backing off", "attempt 1/10") is hidden.
     # The log file still gets every line.
     # A whole batch Google refuses shows as "400: Precondition check failed. - failedPrecondition"
     # followed by "- Giving up." That first line is held in $script:PendingError until the next
@@ -1221,6 +1234,7 @@ function Write-GYBOutputLine {
     $Line = $Line.Trim()
 
     if ($Line -match '^-\s*Giving up\.?$') {
+        if ($script:PendingError) { Add-RefusalReason (($script:PendingError -replace '^\d{3}:\s*', '') -replace '\s*-\s*\w+$', '') }
         $script:PendingError = $null
         $script:StreamRefusedBatches++
         $Line = $script:LastProgressLine
@@ -1234,8 +1248,21 @@ function Write-GYBOutputLine {
     }
 
     $isProgress = $Line -match '^(Got \d+ Message IDs|back(ed|ing) up \d+ of \d+ messages|refreshed \d+ of \d+ messages|restor(ing|ed) .*\(\d+/\d+\))$'
-    if ($Line -match '^<HttpError \d+' -or $Line -match 'Skipping message restore') {
-        $script:StreamSkipped++
+    if ($Line -match '^<HttpError (\d{3})') {
+        $httpCode = [int]$Matches[1]
+        if ($httpCode -eq 429 -or $httpCode -ge 500) {
+            $script:StreamSkipped++
+        } else {
+            $script:StreamRefused++
+            $why = if ($Line -match 'returned "([^"]+)"') { $Matches[1] } else { "HTTP $httpCode" }
+            Add-RefusalReason $why
+        }
+        $Line = $script:LastProgressLine
+        $isProgress = $true
+    } elseif ($Line -match 'Skipping message restore') {
+        $script:StreamRefused++
+        $why = if ($Line -match 'ERROR:\s*\d{3}:\s*(.+?)\.?\s*Skipping message restore') { $Matches[1] } else { $Line }
+        Add-RefusalReason $why
         $Line = $script:LastProgressLine
         $isProgress = $true
     } elseif ($Line -match '^(Temp error|attempt \d+/\d+)') {
@@ -1246,8 +1273,8 @@ function Write-GYBOutputLine {
 
     if ($isProgress) {
         $shown = $Line
-        $busy = Format-SkippedText -Skipped $script:StreamSkipped -Batches $script:StreamRefusedBatches
-        if ($busy) { $shown += "  - Google busy, $busy" }
+        $issues = Format-SkippedText -Skipped $script:StreamSkipped -Refused $script:StreamRefused -Batches $script:StreamRefusedBatches
+        if ($issues) { $shown += "  - $issues" }
         Write-Host ("`r" + $shown.PadRight(80)) -NoNewline
         $InProgress.Value = $true
     } else {
@@ -1268,12 +1295,34 @@ function Write-PendingGybError {
 }
 
 function Format-SkippedText {
-    # "3 skipped", "1 batch refused", "3 skipped, 2 batches refused", or '' for none.
-    param([int]$Skipped, [int]$Batches)
+    # "Google busy, 3 skipped", "1 refused by Google", "2 batches refused", joined with "; ",
+    # or '' for none.
+    param([int]$Skipped, [int]$Refused, [int]$Batches)
     $bits = @()
-    if ($Skipped -gt 0) { $bits += "$Skipped skipped" }
+    if ($Skipped -gt 0) { $bits += "Google busy, $Skipped skipped" }
+    if ($Refused -gt 0) { $bits += "$Refused refused by Google" }
     if ($Batches -gt 0) { $bits += "$Batches $(if ($Batches -eq 1) { 'batch' } else { 'batches' }) refused" }
-    return ($bits -join ', ')
+    return ($bits -join '; ')
+}
+
+function Add-RefusalReason {
+    # Tallies Google's reason for a refused message or batch, for Write-RefusalReasons.
+    param([string]$Reason)
+    $Reason = $Reason.Trim()
+    if (-not $Reason) { $Reason = 'no reason given' }
+    if ($script:StreamReasons.ContainsKey($Reason)) { $script:StreamReasons[$Reason]++ } else { $script:StreamReasons[$Reason] = 1 }
+}
+
+function Write-RefusalReasons {
+    # Lists Google's reasons for what it refused, one line each with a count.
+    param([hashtable]$Reasons, [string]$LogFile)
+    if (-not $Reasons -or $Reasons.Count -eq 0) { return }
+    Write-Host "  Google's reason$(if ($Reasons.Count -gt 1) { 's' }):"
+    foreach ($k in ($Reasons.Keys | Sort-Object)) {
+        $n = $Reasons[$k]
+        Write-Host "    $k$(if ($n -gt 1) { " (x$n)" })"
+    }
+    Write-Host "  Full GYB error lines are in $LogFile"
 }
 
 function Invoke-GYBStreamed {
@@ -1285,6 +1334,8 @@ function Invoke-GYBStreamed {
     $inProgress = $false
     $script:StreamSkipped = 0
     $script:StreamRefusedBatches = 0
+    $script:StreamRefused = 0
+    $script:StreamReasons = @{}
     $script:PendingError = $null
     $script:LastProgressLine = ''
     & $GybExe @Arguments 2>&1 |
@@ -1308,21 +1359,26 @@ function Invoke-GYBStreamed {
 }
 
 function Invoke-GYBWithRerun {
-    # Runs GYB once; if it finished but Google skipped some messages (503s and the like) or
-    # refused whole batches, runs it once more - GYB only redoes what's missing, so the second
-    # pass is short. Returns @{ ExitCode; Skipped; Batches; Text } for what was still skipped
-    # after the last pass.
+    # Runs GYB once; if it finished but Google was busy (503s and the like) or refused whole
+    # batches, runs it once more - GYB only redoes what's missing, so the second pass is short.
+    # Messages Google refused on their own don't trigger the second pass (a re-run gets the
+    # same answer), though one that happens anyway retries them too. Returns
+    # @{ ExitCode; Skipped (all kinds); Retryable (busy + batches); Refused; Text; Reasons }
+    # for the last pass.
     param([string]$GybExe, [string[]]$Arguments, [string]$LogFile, [string]$What)
     $code = Invoke-GYBStreamed -GybExe $GybExe -Arguments $Arguments -LogFile $LogFile
     if ($code -eq 0 -and ($script:StreamSkipped + $script:StreamRefusedBatches) -gt 0) {
-        $text = Format-SkippedText -Skipped $script:StreamSkipped -Batches $script:StreamRefusedBatches
-        Write-Status "Google was busy ($text) - running $What once more to pick up what was missed" Warn
+        $text = Format-SkippedText -Skipped $script:StreamSkipped -Refused $script:StreamRefused -Batches $script:StreamRefusedBatches
+        Write-Status "$text - running $What once more to pick up what was missed" Warn
         $code = Invoke-GYBStreamed -GybExe $GybExe -Arguments $Arguments -LogFile $LogFile
     }
     return @{
-        ExitCode = $code
-        Skipped  = $script:StreamSkipped + $script:StreamRefusedBatches
-        Text     = (Format-SkippedText -Skipped $script:StreamSkipped -Batches $script:StreamRefusedBatches)
+        ExitCode  = $code
+        Skipped   = $script:StreamSkipped + $script:StreamRefusedBatches + $script:StreamRefused
+        Retryable = $script:StreamSkipped + $script:StreamRefusedBatches
+        Refused   = $script:StreamRefused
+        Text      = (Format-SkippedText -Skipped $script:StreamSkipped -Refused $script:StreamRefused -Batches $script:StreamRefusedBatches)
+        Reasons   = $script:StreamReasons.Clone()
     }
 }
 
@@ -1384,7 +1440,12 @@ function Invoke-GYBBackups {
         $elapsed = (Get-Date) - $start
 
         if ($exitCode -eq 0 -and $run.Skipped -gt 0) {
-            Write-Status "$mailbox finished with Google still busy ($($run.Text)) - run it again later to pick up what was missed" Warn
+            if ($run.Retryable -gt 0) {
+                Write-Status "$mailbox finished with some mail missing ($($run.Text)) - run it again later to pick up what was missed" Warn
+            } else {
+                Write-Status "$mailbox finished, but Google refused some messages ($($run.Text)) - a re-run won't change that" Warn
+            }
+            Write-RefusalReasons -Reasons $run.Reasons -LogFile $logFile
             $status = 'PARTIAL'
             $script:GybExitCode = 1
         } elseif ($exitCode -eq 0) {
@@ -2080,7 +2141,12 @@ function Invoke-RestoreFlow {
         $elapsed = (Get-Date) - $start
 
         if ($exitCode -eq 0 -and $run.Skipped -gt 0) {
-            Write-Status "Finished with Google still busy ($($run.Text)) - run it again later; GYB resumes and only sends what's missing" Warn
+            if ($run.Retryable -gt 0) {
+                Write-Status "Finished with some mail not restored ($($run.Text)) - run it again later; GYB resumes and only sends what's missing" Warn
+            } else {
+                Write-Status "Finished, but Google refused some messages ($($run.Text)) - a re-run won't change that; the originals are still in the backup folder as .eml files" Warn
+            }
+            Write-RefusalReasons -Reasons $run.Reasons -LogFile $logFile
             $status = 'PARTIAL'
             $script:GybExitCode = 1
         } elseif ($exitCode -eq 0) {
