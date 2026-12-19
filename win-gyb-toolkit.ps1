@@ -1,17 +1,20 @@
 # ============================================================================
-# gyb-toolkit.ps1 v4.3
+# gyb-toolkit.ps1 v4.4
 # ----------------------------------------------------------------------------
-# All-in-one menu-driven toolkit for GYB (Got Your Back): backs up Google
-# Workspace and personal Gmail mailboxes, restores backups into Gmail or
-# Workspace accounts, and pulls attachments out of backups. Workspace work
-# uses a domain-wide-delegated service account per domain (no per-mailbox
-# password or consent); Gmail accounts use a one-time browser sign-in each.
+# All-in-one menu-driven toolkit for GYB (Got Your Back): backs up the mail,
+# contacts and calendars of Google Workspace and personal Gmail accounts,
+# restores backups into Gmail or Workspace accounts, and pulls attachments out
+# of backups. Workspace work uses a domain-wide-delegated service account per
+# domain (no per-mailbox password or consent); Gmail accounts use a one-time
+# browser sign-in each.
 #
 # MAIN MENU
 #   1) Back up Google Workspace mailboxes
 #   2) Back up personal Gmail accounts
 #   3) Restore backups into Gmail or Workspace accounts
 #   4) Extract attachments from backups (Media, Documents or All)
+#   Backups and restores then ask which of Mail, Contacts and Calendar to
+#   include (Enter for all; -Include answers it up front).
 #
 # WHAT IT DOES ON EVERY RUN
 #   - Installs a portable copy of GYB to %LOCALAPPDATA%\EdgeTools\gyb if it's
@@ -41,9 +44,9 @@
 #     authorized", it offers to swap in a different key for that domain.
 #   - Mailboxes come from the Workspace directory, a text file, or typed
 #     addresses, shown as a numbered list you pick from ("2,5,8-10").
-#   - Asks where to save the backups after the mailboxes are picked, then
-#     backs each one up into its own GYB folder. Re-running only downloads
-#     what's new.
+#   - Asks what to include and where to save the backups after the
+#     mailboxes are picked, then backs each one up into its own folder.
+#     Re-running only downloads new mail.
 #
 # GMAIL BACKUP (option 2) AND RESTORE (option 3)
 #   - Restore lists backups from every folder you've backed up to, then pairs
@@ -66,6 +69,27 @@
 #     with accented letters swapped for plain ones. Re-running only adds
 #     what's new. Images and video under 15 KB are skipped (-MinMediaSize 0
 #     keeps everything).
+#
+# CONTACTS AND CALENDAR
+#   - Mail goes through GYB; contacts and calendars go through Google's People
+#     and Calendar APIs. Each backup folder gets contacts\contacts.vcf and
+#     calendar\<name>.ics to open anywhere, plus a .json copy of each that
+#     restores use (it keeps contact labels and changed or cancelled
+#     occurrences of repeating events).
+#   - Workspace: the domain's service account needs two more delegated scopes
+#     (contacts, calendar) and the People and Calendar APIs turned on in its
+#     project. The script checks and walks through whatever is missing.
+#   - Gmail: one more browser sign-in per account, made by this script
+#     (GYB's sign-in only covers mail), saved as
+#     gyb-personal\<address>.contacts-calendar.json with the token protected
+#     for this Windows user only.
+#   - Restores keep contact labels and add your label to each contact.
+#     Events keep their IDs, so re-running updates rather than duplicates
+#     them, and guests aren't emailed. With a label, events go into a
+#     separate calendar named after it. Google won't import birthdays,
+#     events Gmail added (flights and the like), out-of-office or working-
+#     location entries; those are counted and skipped. Contact photos aren't
+#     restored.
 #
 #   Re-running anything is safe: finished setup steps are skipped and GYB
 #   picks up where it left off. Nothing here needs an elevated PowerShell.
@@ -92,6 +116,11 @@
 #   .\gyb-toolkit.ps1 -Mode Extract -ExtractType Documents
 #       Jump straight to a menu option.
 #
+#   .\gyb-toolkit.ps1 -Mode Restore -Include Contacts,Calendar
+#       Choose what to include up front (Mail, Contacts, Calendar or All).
+#       Runs given -Mailboxes or -MailboxListPath (scheduled tasks) stay
+#       mail-only unless -Include says otherwise.
+#
 #   .\gyb-toolkit.ps1 -SkipBackup        Set up a domain only, no backups
 #   .\gyb-toolkit.ps1 -Reauthorize       Redo a domain's service account setup
 #   .\gyb-toolkit.ps1 -SkipUpdateCheck   Don't check GitHub for a newer GYB
@@ -110,6 +139,15 @@
 #   you choose another folder.
 #
 # CHANGELOG (newest first)
+#   4.4  Contacts and calendars: backups and restores now ask which of Mail,
+#        Contacts and Calendar to include. Contacts are saved as .vcf and
+#        calendars as .ics (plus .json copies for restoring) in each backup
+#        folder, and restored with their labels, repeats and exceptions,
+#        without duplicates on re-runs. Workspace domains get two more
+#        delegated scopes; Gmail accounts get a second sign-in for these.
+#        The setup walkthroughs now include the People and Calendar APIs.
+#        The closing line no longer says to re-run when the only problems
+#        were items Google refused.
 #   4.3  Progress line now tells "Google busy" (overloaded, fixed by a re-run)
 #        apart from messages Google refused outright, such as one it won't
 #        import during a restore. Refusals alone don't trigger the automatic
@@ -301,6 +339,7 @@ param(
     [string]$LogDir = (Join-Path $env:LOCALAPPDATA 'EdgeTools\logs'),
     [string]$Domain,
     [string]$ExtractType,
+    [string[]]$Include,
     [int]$MinMediaSize = 15360,
     [string]$TestMailbox,
     [string]$DirectoryAdmin,
@@ -311,7 +350,7 @@ param(
     [switch]$Help
 )
 
-$ScriptVersion = '4.3'
+$ScriptVersion = '4.4'
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 # How we were launched decides how we finish. A saved .ps1 can safely "exit" with a code
@@ -330,6 +369,18 @@ $script:StreamRefused       = 0
 $script:StreamReasons       = @{}
 $script:PendingError        = $null
 $script:LastProgressLine    = ''
+$script:AllItems            = @('Mail', 'Contacts', 'Calendar')
+$script:ContactsScope       = 'https://www.googleapis.com/auth/contacts'
+$script:CalendarScope       = 'https://www.googleapis.com/auth/calendar'
+$script:DelegatedScopes     = 'https://mail.google.com/,https://www.googleapis.com/auth/apps.groups.migration,https://www.googleapis.com/auth/drive.appdata,https://www.googleapis.com/auth/admin.directory.user.readonly,https://www.googleapis.com/auth/contacts,https://www.googleapis.com/auth/calendar'
+$script:TokenCache          = @{}
+$script:RestoreTagKey       = 'gybToolkitSource'
+$script:PersonFields        = 'addresses,biographies,birthdays,calendarUrls,clientData,emailAddresses,events,externalIds,genders,imClients,interests,locales,locations,memberships,miscKeywords,names,nicknames,occupations,organizations,phoneNumbers,photos,relations,sipAddresses,skills,urls,userDefined'
+$script:WritablePersonFields = @('names', 'nicknames', 'emailAddresses', 'phoneNumbers', 'addresses', 'organizations', 'birthdays',
+                                 'biographies', 'urls', 'relations', 'events', 'userDefined', 'imClients', 'sipAddresses',
+                                 'occupations', 'interests', 'skills', 'locations', 'externalIds', 'miscKeywords',
+                                 'calendarUrls', 'genders', 'locales')
+$script:SingleEntryFields   = @('names', 'birthdays', 'biographies', 'genders')
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -387,6 +438,7 @@ GYB installer + Workspace and Gmail backups + restores + attachment extraction
   .\gyb-toolkit.ps1 -Mode GmailBackup
   .\gyb-toolkit.ps1 -Mode Restore
   .\gyb-toolkit.ps1 -Mode Extract -ExtractType Documents
+  .\gyb-toolkit.ps1 -Mode Restore -Include Contacts,Calendar
   .\gyb-toolkit.ps1 -Help
 
 Remote (no saved copy):
@@ -405,6 +457,8 @@ Parameters:
                        instead of a file/typed list, same numbered picker
   -DirectoryAdmin     Admin email to impersonate for the directory lookup
                        (remembered per domain after first use)
+  -Include            Mail, Contacts, Calendar or All, comma separated (asked if left out;
+                       runs given -Mailboxes or -MailboxListPath default to Mail only)
   -InstallDir         Where GYB gets installed  (default: %LOCALAPPDATA%\EdgeTools)
   -ExtractType        Media, Documents or All for -Mode Extract (asked if left out)
   -MinMediaSize       Skip extracted images/video smaller than this many bytes (default 15360)
@@ -564,7 +618,7 @@ function Invoke-CreateServiceAccountFlow {
     Write-Status '=== Creating a new service account ===' Info
     Write-Host ''
 
-    Write-Host '  Use the Google account that owns (or will own) the Cloud project for steps 1-5.'
+    Write-Host '  Use the Google account that owns (or will own) the Cloud project for steps 1-6.'
     Write-Host ''
 
     Write-Status 'Step 1: Create a Google Cloud project, or select one you already use for GYB' Info
@@ -589,7 +643,13 @@ function Invoke-CreateServiceAccountFlow {
     Start-Process 'https://console.cloud.google.com/apis/library/drive.googleapis.com'
     Read-Host "  Press Enter once you've clicked Enable (or it already says API Enabled)" | Out-Null
 
-    Write-Status 'Step 5: Create a service account + JSON key' Info
+    Write-Status 'Step 5: Enable the People API and Google Calendar API for that project (contacts and calendar)' Info
+    Write-Host '  Opening both - click Enable on each (or skip one that already says API Enabled)'
+    Start-Process 'https://console.cloud.google.com/apis/library/people.googleapis.com'
+    Start-Process 'https://console.cloud.google.com/apis/library/calendar-json.googleapis.com'
+    Read-Host '  Press Enter once both are enabled' | Out-Null
+
+    Write-Status 'Step 6: Create a service account + JSON key' Info
     Write-Host '  Opening: https://console.cloud.google.com/iam-admin/serviceaccounts'
     Write-Host "  - Create Service Account, name it e.g. 'GYB Backup'"
     Write-Host '  - Skip granting it a role, click Done'
@@ -664,7 +724,7 @@ function Invoke-DelegationStep {
     Write-Host "  Sign in to the browser as a $DomainName super admin first."
     Write-Host "  Client ID:  $($KeyJson.client_id)"
     Write-Host '  Scopes (paste as one comma-separated line):'
-    Write-Host '    https://mail.google.com/,https://www.googleapis.com/auth/apps.groups.migration,https://www.googleapis.com/auth/drive.appdata,https://www.googleapis.com/auth/admin.directory.user.readonly'
+    Write-Host "    $script:DelegatedScopes"
     Write-Host '  Opening: https://admin.google.com/ac/owl/domainwidedelegation'
     Start-Process 'https://admin.google.com/ac/owl/domainwidedelegation'
     Read-Host "  Press Enter once you've added the Client ID + scopes and clicked Authorize" | Out-Null
@@ -1322,7 +1382,7 @@ function Write-RefusalReasons {
         $n = $Reasons[$k]
         Write-Host "    $k$(if ($n -gt 1) { " (x$n)" })"
     }
-    Write-Host "  Full GYB error lines are in $LogFile"
+    Write-Host "  Full error lines are in $LogFile"
 }
 
 function Invoke-GYBStreamed {
@@ -1414,8 +1474,11 @@ function Add-BackupRoot {
 }
 
 function Invoke-GYBBackups {
-    # -Personal backs up through saved Gmail sign-ins instead of a domain's service account.
-    param([string]$GybExe, [string[]]$MailboxList, [string]$BackupRoot, [string]$ConfigFolder, [switch]$Personal)
+    # Backs up each mailbox's chosen items into one folder per account: Mail through GYB,
+    # Contacts and Calendar through Google's APIs. -Personal uses saved Gmail sign-ins
+    # instead of the domain's service account ($Key).
+    param([string]$GybExe, [string[]]$MailboxList, [string]$BackupRoot, [string]$ConfigFolder, [switch]$Personal,
+          [string[]]$Items = @('Mail'), [object]$Key)
 
     New-Item -ItemType Directory -Path $BackupRoot -Force | Out-Null
     Add-BackupRoot -Root $BackupRoot
@@ -1424,6 +1487,7 @@ function Invoke-GYBBackups {
     $logFile = Join-Path $logDir "backup-$(Get-Date -Format 'yyyyMMdd-HHmmss').log"
 
     $results = @()
+    $multi = $Items.Count -gt 1
     $i = 0
     foreach ($mailbox in $MailboxList) {
         $i++
@@ -1431,6 +1495,11 @@ function Invoke-GYBBackups {
         Write-Status "[$i/$($MailboxList.Count)] Backing up $mailbox" Info
 
         $folder = Join-Path $BackupRoot "GYB-GMail-Backup-$mailbox"
+        foreach ($item in @($Items | Where-Object { $_ -ne 'Mail' })) {
+            $results += Invoke-ExtraBackup -Mailbox $mailbox -Item $item -Key $(if ($Personal) { $null } else { $Key }) -Folder $folder -LogFile $logFile `
+                -RowName $(if ($multi) { "$mailbox ($($item.ToLower()))" } else { $mailbox })
+        }
+        if ($Items -notcontains 'Mail') { continue }
         $start = Get-Date
         $gybArgs = @('--email', $mailbox)
         if (-not $Personal) { $gybArgs += '--service-account' }
@@ -1439,38 +1508,47 @@ function Invoke-GYBBackups {
         $exitCode = $run.ExitCode
         $elapsed = (Get-Date) - $start
 
+        $what = if ($multi) { 'Mail' } else { $mailbox }
+        $retry = $false
         if ($exitCode -eq 0 -and $run.Skipped -gt 0) {
             if ($run.Retryable -gt 0) {
-                Write-Status "$mailbox finished with some mail missing ($($run.Text)) - run it again later to pick up what was missed" Warn
+                Write-Status "$what finished with some messages missing ($($run.Text)) - run it again later to pick up what was missed" Warn
+                $retry = $true
             } else {
-                Write-Status "$mailbox finished, but Google refused some messages ($($run.Text)) - a re-run won't change that" Warn
+                Write-Status "$what finished, but Google refused some messages ($($run.Text)) - a re-run won't change that" Warn
             }
             Write-RefusalReasons -Reasons $run.Reasons -LogFile $logFile
             $status = 'PARTIAL'
             $script:GybExitCode = 1
         } elseif ($exitCode -eq 0) {
-            Write-Status "$mailbox done in $([int]$elapsed.TotalMinutes)m $($elapsed.Seconds)s" Success
+            Write-Status "$what done in $([int]$elapsed.TotalMinutes)m $($elapsed.Seconds)s" Success
             $status = 'OK'
         } else {
-            Write-Status "$mailbox failed (exit $exitCode) - see $logFile" Error
+            Write-Status "$what failed (exit $exitCode) - see $logFile" Error
             $status = 'FAILED'
+            $retry = $true
             $script:GybExitCode = 1
         }
 
         $results += [PSCustomObject]@{
-            Item    = $mailbox
+            Item    = $(if ($multi) { "$mailbox (mail)" } else { $mailbox })
             Status  = $status
             Elapsed = $elapsed.ToString('hh\:mm\:ss')
+            Retry   = $retry
         }
     }
 
-    Write-RunSummary -Results $results -ItemHeader 'Mailbox'
+    Write-RunSummary -Results $results -ItemHeader $(if ($multi) { 'Backup' } else { 'Mailbox' })
 
-    $failCount = @($results | Where-Object { $_.Status -ne 'OK' }).Count
-    if ($failCount -gt 0) {
-        Write-Status "$failCount of $($results.Count) mailboxes didn't finish cleanly - just re-run the script, GYB backups are incremental so it'll pick up where it left off" Warn
+    $noun = if ($multi) { 'backups' } else { 'mailboxes' }
+    $retryCount = @($results | Where-Object { $_.Retry }).Count
+    $refusedCount = @($results | Where-Object { $_.Status -ne 'OK' -and -not $_.Retry }).Count
+    if ($retryCount -gt 0) {
+        Write-Status "$retryCount of $($results.Count) $noun didn't finish cleanly - just re-run the script; backups are incremental so it'll pick up where it left off" Warn
+    } elseif ($refusedCount -gt 0) {
+        Write-Status "All $noun ran; Google refused a few items (listed above) - re-running won't change that" Warn
     } else {
-        Write-Status "All $($results.Count) mailboxes backed up successfully" Success
+        Write-Status $(if ($multi) { "All $($results.Count) backups finished" } else { "All $($results.Count) mailboxes backed up successfully" }) Success
     }
     Write-Status "Full log: $logFile" Info
 }
@@ -1495,11 +1573,14 @@ function Write-Utf8NoBom {
 }
 
 function Get-PersonalAccounts {
-    # Gmail addresses that have a saved GYB sign-in.
+    # Gmail addresses with a saved sign-in: GYB's (mail) or this script's (contacts and calendar).
     param([string]$PersonalDir)
     if (-not (Test-Path $PersonalDir)) { return @() }
-    return @(Get-ChildItem -Path $PersonalDir -Filter '*.cfg' -File -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -like '*@*.cfg' } | ForEach-Object { $_.BaseName } | Sort-Object)
+    $names = @(Get-ChildItem -Path $PersonalDir -Filter '*.cfg' -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -like '*@*.cfg' } | ForEach-Object { $_.BaseName })
+    $names += @(Get-ChildItem -Path $PersonalDir -Filter '*.contacts-calendar.json' -File -ErrorAction SilentlyContinue |
+        ForEach-Object { $_.Name -replace '\.contacts-calendar\.json$', '' })
+    return @($names | Sort-Object -Unique)
 }
 
 function Get-PersonalClient {
@@ -1595,7 +1676,13 @@ function Invoke-PersonalClientSetup {
     Write-Host "  Opening: $url"; Start-Process $url
     Read-Host '  Press Enter when done' | Out-Null
 
-    Write-Status 'Step 3: Set up the sign-in screen (Google Auth Platform)' Info
+    Write-Status 'Step 3: Enable the People API and Google Calendar API (contacts and calendar backups)' Info
+    Write-Host '  Opening both - click Enable on each (or skip one that already says API Enabled)'
+    Start-Process "https://console.cloud.google.com/apis/library/people.googleapis.com?project=$projectId"
+    Start-Process "https://console.cloud.google.com/apis/library/calendar-json.googleapis.com?project=$projectId"
+    Read-Host '  Press Enter when done' | Out-Null
+
+    Write-Status 'Step 4: Set up the sign-in screen (Google Auth Platform)' Info
     $url = "https://console.cloud.google.com/auth/overview?project=$projectId"
     Write-Host "  Opening: $url"
     Write-Host '  - If it shows "Get started": App name GYB, your email as support email, Audience'
@@ -1605,7 +1692,7 @@ function Invoke-PersonalClientSetup {
     Start-Process $url
     Read-Host '  Press Enter when done' | Out-Null
 
-    Write-Status 'Step 4: Create the sign-in client' Info
+    Write-Status 'Step 5: Create the sign-in client' Info
     $url = "https://console.cloud.google.com/auth/clients/create?project=$projectId"
     Write-Host "  Opening: $url"
     Write-Host '  - Application type: Desktop app. Name: GYB. Click Create.'
@@ -1762,14 +1849,7 @@ function Invoke-PersonalSignIn {
     Write-Host ''
     Write-Status "Signing in $Email" Info
 
-    if (-not $AlreadyTestUser) {
-        $url = "https://console.cloud.google.com/auth/audience?project=$($client.ProjectId)"
-        Write-Host '  First add it as a test user (the sign-in client is in Testing mode):'
-        Write-Host "  Opening: $url"
-        Write-Host "  - Under Test users click + Add users, enter $Email, Save."
-        Start-Process $url
-        Read-Host '  Press Enter when done' | Out-Null
-    }
+    if (-not $AlreadyTestUser -and -not (Test-Path (Get-ExtraSignInFile $Email))) { Invoke-TestUserStep -Email $Email -ProjectId $client.ProjectId }
 
     $menuKeys = 'type 0 Enter, 5 Enter, 7 Enter'
     Write-Host ''
@@ -1822,21 +1902,28 @@ function Format-Bytes {
 # ---------------------------------------------------------------------------
 
 function Find-GYBBackups {
-    # Backups in the given folders: any GYB-GMail-Backup-* subfolder holding a msg-db.sqlite,
-    # or a folder that is itself a backup. RestoredTo lists Gmail accounts GYB has restored it
-    # into before (GYB keeps a <address>-restored.sqlite resume file per target account).
+    # Backups in the given folders: any GYB-GMail-Backup-* subfolder holding mail
+    # (msg-db.sqlite), contacts (contacts\contacts.json) or calendars (calendar\*.json), or a
+    # folder that is itself one. Contents lists which of those it has. RestoredTo lists
+    # accounts GYB has restored its mail into before (GYB keeps a <address>-restored.sqlite
+    # resume file per target account).
     param([string[]]$Roots)
     $found = @()
     $seen = @{}
     foreach ($root in $Roots) {
         if (-not $root -or -not (Test-Path $root)) { continue }
-        $folders = @()
-        if (Test-Path (Join-Path $root 'msg-db.sqlite')) { $folders += Get-Item $root }
+        $folders = @(Get-Item $root)
         $folders += @(Get-ChildItem -Path $root -Directory -Filter 'GYB-GMail-Backup-*' -ErrorAction SilentlyContinue)
         foreach ($f in $folders) {
-            $db = Join-Path $f.FullName 'msg-db.sqlite'
-            if (-not (Test-Path $db)) { continue }
             if ($seen.ContainsKey($f.FullName)) { continue }
+            $contents = @(); $stamps = @()
+            $db = Join-Path $f.FullName 'msg-db.sqlite'
+            if (Test-Path $db) { $contents += 'Mail'; $stamps += (Get-Item $db).LastWriteTime }
+            $cj = Join-Path $f.FullName 'contacts\contacts.json'
+            if (Test-Path $cj) { $contents += 'Contacts'; $stamps += (Get-Item $cj).LastWriteTime }
+            $calFiles = @(Get-ChildItem -Path (Join-Path $f.FullName 'calendar') -Filter '*.json' -File -ErrorAction SilentlyContinue)
+            if ($calFiles.Count -gt 0) { $contents += 'Calendar'; $stamps += @($calFiles | ForEach-Object { $_.LastWriteTime }) }
+            if ($contents.Count -eq 0) { continue }
             $seen[$f.FullName] = $true
             $restoredTo = @(Get-ChildItem -Path $f.FullName -Filter '*-restored.sqlite' -File -ErrorAction SilentlyContinue |
                 ForEach-Object { $_.Name -replace '-restored\.sqlite$', '' })
@@ -1844,8 +1931,9 @@ function Find-GYBBackups {
                 Mailbox    = ($f.Name -replace '^GYB-GMail-Backup-', '')
                 Folder     = $f.FullName
                 Root       = (Split-Path $f.FullName -Parent)
-                LastBackup = (Get-Item $db).LastWriteTime
+                LastBackup = ($stamps | Sort-Object -Descending | Select-Object -First 1)
                 RestoredTo = $restoredTo
+                Contents   = $contents
             }
         }
     }
@@ -1880,7 +1968,8 @@ function Get-RestoreSearchRoots {
 
 function Select-BackupsToRestore {
     # Numbered list of backups found in the known folders; "O" adds another folder to look in.
-    param([string]$Purpose = 'restore')
+    # -RequireMail leaves out backups with no mail (extracting needs the .eml files).
+    param([string]$Purpose = 'restore', [switch]$RequireMail)
     $roots = @(Get-RestoreSearchRoots)
     $warned = @{}
     while ($true) {
@@ -1891,6 +1980,7 @@ function Select-BackupsToRestore {
             }
         }
         $backups = @(Find-GYBBackups -Roots $roots)
+        if ($RequireMail) { $backups = @($backups | Where-Object { $_.Contents -contains 'Mail' }) }
 
         if ($backups.Count -eq 0) {
             Write-Host ''
@@ -1904,9 +1994,11 @@ function Select-BackupsToRestore {
         Write-Host ''
         Write-Status 'Backups found:' Info
         $width = [Math]::Max(10, ($backups | ForEach-Object { $_.Mailbox.Length } | Measure-Object -Maximum).Maximum)
+        $showContents = @($backups | Where-Object { $_.Contents.Count -ne 1 -or $_.Contents[0] -ne 'Mail' }).Count -gt 0
         for ($i = 0; $i -lt $backups.Count; $i++) {
             $b = $backups[$i]
-            Write-Host ("  {0,3}) {1,-$width}  backed up {2:yyyy-MM-dd}  {3}" -f ($i + 1), $b.Mailbox, $b.LastBackup, $b.Root)
+            $what = if ($showContents) { '  (' + (($b.Contents | ForEach-Object { $_.ToLower() }) -join ', ') + ')' } else { '' }
+            Write-Host ("  {0,3}) {1,-$width}  backed up {2:yyyy-MM-dd}{3}  {4}" -f ($i + 1), $b.Mailbox, $b.LastBackup, $what, $b.Root)
             if ($b.RestoredTo.Count -gt 0) {
                 Write-Host ("       {0,-$width}  already restored to: {1}" -f '', ($b.RestoredTo -join ', ')) -ForegroundColor DarkGray
             }
@@ -1940,7 +2032,7 @@ function Resolve-RestoreTargetKind {
     if ($domain -in @('gmail.com', 'googlemail.com')) { return 'Personal' }
     if ($Cache.ContainsKey($domain)) { return $Cache[$domain] }
     if (@(Get-DomainProfiles -DomainsRoot $DomainsRoot | Where-Object { $_.Name -eq $domain }).Count -gt 0) { $kind = 'Workspace' }
-    elseif (Test-Path (Join-Path $PersonalDir "$Email.cfg")) { $kind = 'Personal' }
+    elseif ((Test-Path (Join-Path $PersonalDir "$Email.cfg")) -or (Test-Path (Get-ExtraSignInFile $Email))) { $kind = 'Personal' }
     else {
         Write-Host "     $domain isn't set up here yet. Is it:"
         Write-Host '       1) A Google Workspace domain - set it up now (service account, no sign-in needed)'
@@ -1985,9 +2077,12 @@ function Invoke-RestoreFlow {
     $personalDir = Get-PersonalDir
     New-Item -ItemType Directory -Path $personalDir -Force | Out-Null
 
-    # 1. Which backups
+    # 1. Which backups, and which parts of them (only what the chosen backups hold is offered)
     $chosen = @(Select-BackupsToRestore)
     if ($chosen.Count -eq 0) { Write-Status 'Nothing selected - no restores run' Warn; return }
+    $available = @($script:AllItems | Where-Object { $k = $_; @($chosen | Where-Object { $_.Contents -contains $k }).Count -gt 0 })
+    $items = @(Select-Items -Available $available -Verb 'restore')
+    if ($items.Count -eq 0) { Write-Status 'Nothing selected - no restores run' Warn; return }
 
     # 2. Which account (and optional label) for each backup
     $domainsRoot = Join-Path $InstallDir 'gyb-domains'
@@ -2002,7 +2097,9 @@ function Invoke-RestoreFlow {
     if ($workspaceDomains.Count -gt 0) {
         Write-Host "  Addresses in $($workspaceDomains -join ', ') restore through that domain's service account."
     }
-    Write-Host '  Original labels (Inbox, Sent, your labels) are kept. A label you enter is added on top.'
+    if ($items -contains 'Mail') { Write-Host '  Mail keeps its original labels (Inbox, Sent, your labels); a label you enter is added on top.' }
+    if ($items -contains 'Contacts') { Write-Host '  Contacts keep their labels; a label you enter is added to every restored contact.' }
+    if ($items -contains 'Calendar') { Write-Host '  Events go into the matching calendars; with a label, into a separate calendar named after it.' }
 
     $pairs = @()
     $previous = $null
@@ -2018,12 +2115,13 @@ function Invoke-RestoreFlow {
             Write-Status 'Enter a number from the list or a full email address' Warn
         }
         $kind = Resolve-RestoreTargetKind -Email $target -DomainsRoot $domainsRoot -PersonalDir $personalDir -Cache $kindCache
-        $label = (Read-Host '     Label for restored mail (Enter for none)').Trim()
-        $pairs += [PSCustomObject]@{ Backup = $b; Target = $target; Kind = $kind; ConfigDir = $null; Label = $label; Messages = 0; Bytes = [int64]0 }
+        $label = (Read-Host '     Label (Enter for none)').Trim()
+        $pairItems = @($items | Where-Object { $b.Contents -contains $_ })
+        $pairs += [PSCustomObject]@{ Backup = $b; Target = $target; Kind = $kind; ConfigDir = $null; Label = $label; Items = $pairItems; Messages = 0; Bytes = [int64]0; Extra = $null }
         $previous = $target
     }
 
-    # 3. Make sure every target account is signed in before any upload starts, so all the
+    # 3. Make sure every target account can be reached before anything uploads, so all the
     #    browser clicking happens now and the restores can run unattended afterwards.
     Write-Host ''
     Write-Status 'Checking access to each account' Info
@@ -2038,8 +2136,9 @@ function Invoke-RestoreFlow {
         Write-Status "Domain: $domain$(if ($domainProfile.IsNew) { ' (new - setting it up)' })" Success
         $key = Get-DomainKeyReady -DomainProfile $domainProfile -DomainsRoot $domainsRoot
         if ($domainProfile.IsNew) { Invoke-DriveApiStep -ProjectId $key.project_id }
-        $domainTargets = @($pairs | Where-Object { $_.Kind -eq 'Workspace' -and (ConvertTo-DomainName $_.Target) -eq $domain } | ForEach-Object { $_.Target } | Select-Object -Unique)
-        foreach ($t in $domainTargets) {
+        $domainPairs = @($pairs | Where-Object { $_.Kind -eq 'Workspace' -and (ConvertTo-DomainName $_.Target) -eq $domain })
+        $mailTargets = @($domainPairs | Where-Object { $_.Items -contains 'Mail' } | ForEach-Object { $_.Target } | Select-Object -Unique)
+        foreach ($t in $mailTargets) {
             $ok = $false
             for ($try = 1; $try -le 2 -and -not $ok; $try++) {
                 if ((Test-GYBAuth -GybExe $GybExe -TestEmail $t -ConfigFolder $domainProfile.Dir) -eq 0) { $ok = $true; break }
@@ -2059,29 +2158,47 @@ function Invoke-RestoreFlow {
                 $failedTargets += $t
             }
         }
-        foreach ($p in $pairs) { if ($domainTargets -contains $p.Target) { $p.ConfigDir = $domainProfile.Dir } }
+        $extraPairs = @($domainPairs | Where-Object { $failedTargets -notcontains $_.Target -and @($_.Items | Where-Object { $_ -ne 'Mail' }).Count -gt 0 })
+        if ($extraPairs.Count -gt 0) {
+            $needed = @($script:AllItems | Where-Object { $k = $_; $k -ne 'Mail' -and @($extraPairs | Where-Object { $_.Items -contains $k }).Count -gt 0 })
+            $extraTargets = @($extraPairs | ForEach-Object { $_.Target } | Select-Object -Unique)
+            $okItems = @(Confirm-ItemAccess -Emails $extraTargets -Items $needed -Key $key -DomainName $domain)
+            foreach ($p in $extraPairs) { $p.Items = @($p.Items | Where-Object { $_ -eq 'Mail' -or $okItems -contains $_ }) }
+            if ($okItems.Count -gt 0) { Set-DomainKeyStatus -Dir $domainProfile.Dir -ClientEmail $key.client_email }
+            foreach ($t in $extraTargets) { $workspaceKeys[$t] = $key }
+        }
+        foreach ($p in $domainPairs) { $p.ConfigDir = $domainProfile.Dir }
     }
 
-    # Personal targets: saved browser sign-ins, renewed or created as needed.
-    $personalTargets = @($pairs | Where-Object { $_.Kind -eq 'Personal' } | ForEach-Object { $_.Target } | Select-Object -Unique)
-    if ($personalTargets.Count -gt 0) {
-        $access = Confirm-PersonalAccess -GybExe $GybExe -PersonalDir $personalDir -Emails $personalTargets -Need 'Restore'
+    # Personal targets: GYB's saved sign-ins for mail, and this script's own sign-in for
+    # contacts and calendar - each renewed or created as needed.
+    $personalPairs = @($pairs | Where-Object { $_.Kind -eq 'Personal' })
+    $personalMail = @($personalPairs | Where-Object { $_.Items -contains 'Mail' } | ForEach-Object { $_.Target } | Select-Object -Unique)
+    if ($personalMail.Count -gt 0) {
+        $access = Confirm-PersonalAccess -GybExe $GybExe -PersonalDir $personalDir -Emails $personalMail -Need 'Restore'
         foreach ($k in $access.Tokens.Keys) { $tokens[$k] = $access.Tokens[$k] }
         $failedTargets += $access.Failed
+    }
+    $extraPairs = @($personalPairs | Where-Object { $failedTargets -notcontains $_.Target -and @($_.Items | Where-Object { $_ -ne 'Mail' }).Count -gt 0 })
+    if ($extraPairs.Count -gt 0) {
+        $needed = @($script:AllItems | Where-Object { $k = $_; $k -ne 'Mail' -and @($extraPairs | Where-Object { $_.Items -contains $k }).Count -gt 0 })
+        $okItems = @(Confirm-ItemAccess -Emails @($extraPairs | ForEach-Object { $_.Target } | Select-Object -Unique) -Items $needed)
+        foreach ($p in $extraPairs) { $p.Items = @($p.Items | Where-Object { $_ -eq 'Mail' -or $okItems -contains $_ }) }
     }
     if ($failedTargets.Count -gt 0) {
         Write-Status "Skipping restores into $($failedTargets -join ', ') - access couldn't be confirmed. Re-run to try again." Warn
         $script:GybExitCode = 1
         $pairs = @($pairs | Where-Object { $failedTargets -notcontains $_.Target })
-        if ($pairs.Count -eq 0) { return }
     }
+    $pairs = @($pairs | Where-Object { $_.Items.Count -gt 0 })
+    if ($pairs.Count -eq 0) { Write-Status 'Nothing left to restore' Warn; $script:GybExitCode = 1; return }
 
     # 4. Plan: sizes, free space, and a final yes/no before anything is uploaded
     Write-Host ''
     Write-Status 'Measuring backups...' Info
     foreach ($p in $pairs) {
-        $m = Measure-GYBBackup -Folder $p.Backup.Folder
-        $p.Messages = $m.Count; $p.Bytes = $m.Bytes
+        if ($p.Items -contains 'Mail') { $m = Measure-GYBBackup -Folder $p.Backup.Folder; $p.Messages = $m.Count; $p.Bytes = $m.Bytes }
+        if (@($p.Items | Where-Object { $_ -ne 'Mail' }).Count -gt 0) { $p.Extra = Get-ExtraCounts -Folder $p.Backup.Folder }
     }
 
     Write-Host ''
@@ -2089,13 +2206,20 @@ function Invoke-RestoreFlow {
     foreach ($p in $pairs) {
         Write-Host ("  {0}  ->  {1}" -f $p.Backup.Mailbox, $p.Target)
         $labelText = if ($p.Label) { "label `"$($p.Label)`"" } else { 'no extra label' }
-        $resume = if ($p.Backup.RestoredTo -contains $p.Target) { ' - restored here before, so GYB resumes and skips what''s already there' } else { '' }
-        $noun = if ($p.Messages -eq 1) { 'message' } else { 'messages' }
-        Write-Host ("      {0:N0} {1}, {2}, {3}{4}" -f $p.Messages, $noun, (Format-Bytes $p.Bytes), $labelText, $resume) -ForegroundColor DarkGray
+        if ($p.Items -contains 'Mail') {
+            $resume = if ($p.Backup.RestoredTo -contains $p.Target) { ' - restored here before, so GYB resumes and skips what''s already there' } else { '' }
+            $noun = if ($p.Messages -eq 1) { 'message' } else { 'messages' }
+            Write-Host ("      {0:N0} {1}, {2}, {3}{4}" -f $p.Messages, $noun, (Format-Bytes $p.Bytes), $labelText, $resume) -ForegroundColor DarkGray
+        }
+        if ($p.Items -contains 'Contacts') { Write-Host ("      {0:N0} contacts" -f $p.Extra.Contacts) -ForegroundColor DarkGray }
+        if ($p.Items -contains 'Calendar') {
+            Write-Host ("      {0:N0} events in {1} calendar{2}" -f $p.Extra.Events, $p.Extra.Calendars, $(if ($p.Extra.Calendars -eq 1) { '' } else { 's' })) -ForegroundColor DarkGray
+        }
+        if ($p.Items -notcontains 'Mail') { Write-Host "      $labelText" -ForegroundColor DarkGray }
     }
     Write-Host ''
-    foreach ($t in @($pairs | ForEach-Object { $_.Target } | Select-Object -Unique)) {
-        $needed = ($pairs | Where-Object { $_.Target -eq $t } | Measure-Object -Property Bytes -Sum).Sum
+    foreach ($t in @($pairs | Where-Object { $_.Items -contains 'Mail' } | ForEach-Object { $_.Target } | Select-Object -Unique)) {
+        $needed = ($pairs | Where-Object { $_.Target -eq $t -and $_.Items -contains 'Mail' } | Measure-Object -Property Bytes -Sum).Sum
         $isWorkspace = $workspaceKeys.ContainsKey($t)
         $storage = if ($isWorkspace) { Get-WorkspaceStorage -Key $workspaceKeys[$t] -Email $t } else { Get-GmailStorage -AccessToken $tokens[$t] }
         if ($storage -and -not $storage.Limit) {
@@ -2118,60 +2242,960 @@ function Invoke-RestoreFlow {
     $go = Read-Host 'Start the restore? (y/n)'
     if ($go -ne 'y') { Write-Status 'Cancelled - nothing was restored' Warn; return }
 
-    # 5. Run the restores one after another
+    # 5. Run the restores one after another: mail through GYB, then contacts and calendar
     $logFile = Join-Path $LogDir "gyb-restore-$(Get-Date -Format 'yyyyMMdd-HHmmss').log"
     $results = @()
+    $multi = $items.Count -gt 1
     $i = 0
     foreach ($p in $pairs) {
         $i++
         Write-Host ''
         $labelNote = if ($p.Label) { " (label `"$($p.Label)`")" } else { '' }
         Write-Status "[$i/$($pairs.Count)] Restoring $($p.Backup.Mailbox) into $($p.Target)$labelNote" Info
+        $rowBase = "$($p.Backup.Mailbox) -> $($p.Target)"
 
-        if ($p.Kind -eq 'Workspace') {
-            $gybArgs = @('--email', $p.Target, '--service-account', '--config-folder', $p.ConfigDir, '--action', 'restore', '--local-folder', $p.Backup.Folder)
-        } else {
-            $gybArgs = @('--email', $p.Target, '--config-folder', $personalDir, '--action', 'restore', '--local-folder', $p.Backup.Folder)
-        }
-        if ($p.Label) { $gybArgs += @('--label-restored', $p.Label) }
-
-        $start = Get-Date
-        $run = Invoke-GYBWithRerun -GybExe $GybExe -Arguments $gybArgs -LogFile $logFile -What 'this restore'
-        $exitCode = $run.ExitCode
-        $elapsed = (Get-Date) - $start
-
-        if ($exitCode -eq 0 -and $run.Skipped -gt 0) {
-            if ($run.Retryable -gt 0) {
-                Write-Status "Finished with some mail not restored ($($run.Text)) - run it again later; GYB resumes and only sends what's missing" Warn
+        if ($p.Items -contains 'Mail') {
+            if ($p.Kind -eq 'Workspace') {
+                $gybArgs = @('--email', $p.Target, '--service-account', '--config-folder', $p.ConfigDir, '--action', 'restore', '--local-folder', $p.Backup.Folder)
             } else {
-                Write-Status "Finished, but Google refused some messages ($($run.Text)) - a re-run won't change that; the originals are still in the backup folder as .eml files" Warn
+                $gybArgs = @('--email', $p.Target, '--config-folder', $personalDir, '--action', 'restore', '--local-folder', $p.Backup.Folder)
             }
-            Write-RefusalReasons -Reasons $run.Reasons -LogFile $logFile
-            $status = 'PARTIAL'
-            $script:GybExitCode = 1
-        } elseif ($exitCode -eq 0) {
-            Write-Status "Done in $([int]$elapsed.TotalMinutes)m $($elapsed.Seconds)s" Success
-            $status = 'OK'
-        } else {
-            Write-Status "Failed (exit $exitCode) - see $logFile" Error
-            $status = 'FAILED'
-            $script:GybExitCode = 1
+            if ($p.Label) { $gybArgs += @('--label-restored', $p.Label) }
+
+            $start = Get-Date
+            $run = Invoke-GYBWithRerun -GybExe $GybExe -Arguments $gybArgs -LogFile $logFile -What 'this restore'
+            $exitCode = $run.ExitCode
+            $elapsed = (Get-Date) - $start
+            $retry = $false
+
+            if ($exitCode -eq 0 -and $run.Skipped -gt 0) {
+                if ($run.Retryable -gt 0) {
+                    Write-Status "Mail finished with some messages not restored ($($run.Text)) - run it again later; GYB resumes and only sends what's missing" Warn
+                    $retry = $true
+                } else {
+                    Write-Status "Mail finished, but Google refused some messages ($($run.Text)) - a re-run won't change that; the originals are still in the backup folder as .eml files" Warn
+                }
+                Write-RefusalReasons -Reasons $run.Reasons -LogFile $logFile
+                $status = 'PARTIAL'
+                $script:GybExitCode = 1
+            } elseif ($exitCode -eq 0) {
+                Write-Status "Mail done in $([int]$elapsed.TotalMinutes)m $($elapsed.Seconds)s" Success
+                $status = 'OK'
+            } else {
+                Write-Status "Mail failed (exit $exitCode) - see $logFile" Error
+                $status = 'FAILED'
+                $retry = $true
+                $script:GybExitCode = 1
+            }
+            $results += [PSCustomObject]@{
+                Item    = $(if ($multi) { "$rowBase (mail)" } else { $rowBase })
+                Status  = $status
+                Elapsed = $elapsed.ToString('hh\:mm\:ss')
+                Retry   = $retry
+            }
         }
-        $results += [PSCustomObject]@{
-            Item    = "$($p.Backup.Mailbox) -> $($p.Target)"
-            Status  = $status
-            Elapsed = $elapsed.ToString('hh\:mm\:ss')
+        foreach ($item in @($p.Items | Where-Object { $_ -ne 'Mail' })) {
+            $key = if ($p.Kind -eq 'Workspace') { $workspaceKeys[$p.Target] } else { $null }
+            $results += Invoke-ExtraRestore -Pair $p -Item $item -Key $key -LogFile $logFile -RowName $(if ($multi) { "$rowBase ($($item.ToLower()))" } else { $rowBase })
         }
     }
 
     Write-RunSummary -Results $results -ItemHeader 'Restore'
-    $failCount = @($results | Where-Object { $_.Status -ne 'OK' }).Count
-    if ($failCount -gt 0) {
-        Write-Status "$failCount of $($results.Count) restores didn't finish cleanly - re-run and pick the same backups and accounts; GYB resumes where it stopped" Warn
+    $retryCount = @($results | Where-Object { $_.Retry }).Count
+    $refusedCount = @($results | Where-Object { $_.Status -ne 'OK' -and -not $_.Retry }).Count
+    if ($retryCount -gt 0) {
+        Write-Status "$retryCount of $($results.Count) restores didn't finish cleanly - re-run and pick the same backups and accounts; it resumes where it stopped" Warn
+    } elseif ($refusedCount -gt 0) {
+        Write-Status "All restores ran; Google refused a few items (listed above) - re-running won't change that" Warn
     } else {
         Write-Status "All $($results.Count) restores finished" Success
     }
     Write-Status "Full log: $logFile" Info
+}
+
+
+
+# ---------------------------------------------------------------------------
+# Contacts and Calendar
+# ---------------------------------------------------------------------------
+# Mail goes through GYB; contacts and calendars go through Google's People and Calendar APIs
+# directly. Workspace accounts use the domain's service account (with two more delegated
+# scopes). Personal accounts use a second browser sign-in made by this script, saved as
+# gyb-personal\<address>.contacts-calendar.json with the refresh token DPAPI-protected (only
+# this Windows user can read it). Each backup folder gets a contacts\ and a calendar\
+# subfolder: a .vcf / .ics to open anywhere, plus a .json copy that restores use, since it
+# keeps everything (contact labels, recurring-event exceptions) the other formats lose.
+
+function ConvertTo-ItemList {
+    # "-Include Mail,Contacts" (or "All") -> @('Mail', 'Contacts'), always in the same order.
+    param([string[]]$Text)
+    $want = @{}
+    foreach ($part in @($Text | ForEach-Object { $_ -split ',' })) {
+        $p = $part.Trim().ToLowerInvariant()
+        if (-not $p) { continue }
+        switch -Regex ($p) {
+            '^all$'                 { foreach ($k in $script:AllItems) { $want[$k] = $true } }
+            '^(mail|gmail|email)$'  { $want['Mail'] = $true }
+            '^contacts?$'           { $want['Contacts'] = $true }
+            '^calendars?$'          { $want['Calendar'] = $true }
+            default { throw "-Include takes Mail, Contacts, Calendar or All (got '$part')" }
+        }
+    }
+    return @($script:AllItems | Where-Object { $want.ContainsKey($_) })
+}
+
+function Select-Items {
+    # Asks which of Mail / Contacts / Calendar to include, offering only what's in $Available.
+    # -Include answers it up front. A run started with -Mailboxes or -MailboxListPath and no
+    # -Include (scheduled tasks) stays mail-only, as it was before contacts and calendar.
+    param([string[]]$Available = $script:AllItems, [string]$Verb = 'back up')
+    if ($Include) {
+        $picked = @(ConvertTo-ItemList $Include | Where-Object { $Available -contains $_ })
+        if ($picked.Count -eq 0) { Write-Status "Nothing from -Include ($($Include -join ', ')) is available here" Warn }
+        return $picked
+    }
+    if ($Available.Count -le 1) { return @($Available) }
+    if ($BoundParamNames -contains 'Mailboxes' -or $BoundParamNames -contains 'MailboxListPath') {
+        return @($Available | Where-Object { $_ -eq 'Mail' })
+    }
+    Write-Host ''
+    Write-Status "What to $($Verb):" Info
+    for ($i = 0; $i -lt $Available.Count; $i++) { Write-Host ('    {0}) {1}' -f ($i + 1), $Available[$i]) }
+    $allText = if ($Available.Count -eq 2) { 'Both' } else { 'All three' }
+    Write-Host "    A) $allText" -ForegroundColor White
+    while ($true) {
+        $in = (Read-Host 'Choice (e.g. 1,3) [A]').Trim()
+        if (-not $in -or $in -match '^[aA]') { return @($Available) }
+        $nums = @(ConvertFrom-SelectionText -Text $in -Max $Available.Count)
+        if ($nums.Count -gt 0) { return @($nums | ForEach-Object { $Available[$_ - 1] }) }
+        Write-Status "Enter numbers from 1 to $($Available.Count), or A" Warn
+    }
+}
+
+function Write-InlineProgress {
+    # One status line that rewrites itself, like GYB's progress line.
+    param([string]$Text)
+    Write-Host ("`r  " + $Text).PadRight(80) -NoNewline
+}
+
+function Invoke-GoogleApi {
+    # Calls a Google REST API with a bearer token and returns the parsed reply. Rate limits
+    # and server errors are retried with backoff (6 tries, about a minute in all). Failures
+    # throw "<status> <reason>: <message>" with Google's own wording. Bodies go out as UTF-8
+    # bytes; Windows PowerShell 5.1 would send a plain string as Latin-1 and mangle accents.
+    param([string]$Method = 'Get', [string]$Uri, [string]$Token, $Body)
+    $headers = @{ Authorization = "Bearer $Token" }
+    $bytes = $null
+    if ($null -ne $Body) { $bytes = [Text.Encoding]::UTF8.GetBytes(($Body | ConvertTo-Json -Depth 30 -Compress)) }
+    for ($try = 1; ; $try++) {
+        try {
+            if ($null -ne $bytes) {
+                return (Invoke-RestMethod -Method $Method -Uri $Uri -Headers $headers -Body $bytes -ContentType 'application/json; charset=utf-8' -ErrorAction Stop)
+            }
+            return (Invoke-RestMethod -Method $Method -Uri $Uri -Headers $headers -ErrorAction Stop)
+        } catch {
+            $status = 0
+            try { $status = [int]$_.Exception.Response.StatusCode } catch {}
+            $text = Get-HttpErrorBody -ErrorRecord $_
+            $reason = ''; $message = $_.Exception.Message
+            if ($text) {
+                try {
+                    $e = ($text | ConvertFrom-Json -ErrorAction Stop).error
+                    if ($e.errors) { $reason = "$($e.errors[0].reason)" }
+                    if (-not $reason -and $e.status) { $reason = "$($e.status)" }
+                    if ($e.message) { $message = "$($e.message)" }
+                    if (-not $status -and $e.code) { $status = [int]$e.code }
+                } catch {}
+            }
+            $retryable = ($status -eq 429 -or $status -ge 500 -or $reason -match 'rateLimitExceeded|userRateLimitExceeded|RESOURCE_EXHAUSTED|backendError')
+            if ($retryable -and $try -lt 6) { Start-Sleep -Seconds ([int][Math]::Pow(2, $try)); continue }
+            throw "$status $reason`: $message"
+        }
+    }
+}
+
+function Get-ItemToken {
+    # A fresh access token for one account's Contacts or Calendar: from the domain's service
+    # account when $Key is given, otherwise from the account's contacts-calendar sign-in
+    # (which covers both). Cached for 50 minutes, so long runs keep working past the hour.
+    param([string]$Email, [string]$Item, [object]$Key)
+    $scope = if ($Item -eq 'Contacts') { $script:ContactsScope } else { $script:CalendarScope }
+    $cacheKey = if ($Key) { "$Email|$scope" } else { "$Email|personal" }
+    $cached = $script:TokenCache[$cacheKey]
+    if ($cached -and $cached.Expires -gt (Get-Date)) { return $cached.Token }
+    if ($Key) {
+        $token = Get-ServiceAccountToken -ClientEmail $Key.client_email -PrivateKeyPem $Key.private_key -ImpersonateEmail $Email -Scope $scope
+    } else {
+        $r = Update-ExtraSignIn -Email $Email
+        if ($r.State -ne 'Valid') { throw "$Email isn't signed in for contacts and calendar - re-run to sign in" }
+        $token = $r.Token
+    }
+    $script:TokenCache[$cacheKey] = @{ Token = $token; Expires = (Get-Date).AddMinutes(50) }
+    return $token
+}
+
+function Get-GooglePages {
+    # Follows nextPageToken through a list call and returns every item under $Property.
+    param([string]$Uri, [string]$Email, [string]$Item, [object]$Key, [string]$Property, [string]$ProgressText)
+    $all = New-Object System.Collections.Generic.List[object]
+    $page = $null
+    do {
+        $u = $Uri
+        if ($page) { $u += "&pageToken=$([Uri]::EscapeDataString($page))" }
+        $r = Invoke-GoogleApi -Uri $u -Token (Get-ItemToken -Email $Email -Item $Item -Key $Key)
+        foreach ($x in @($r.$Property)) { if ($null -ne $x) { $all.Add($x) } }
+        $page = $r.nextPageToken
+        if ($ProgressText) { Write-InlineProgress ("{0} {1:N0}" -f $ProgressText, $all.Count) }
+    } while ($page)
+    return $all.ToArray()
+}
+
+# --- Workspace delegation and API checks ------------------------------------
+
+function Show-DelegationScopes {
+    param([object]$Key, [string]$DomainName)
+    Write-Host "  The service account's entry in the $DomainName Admin console needs the contacts and"
+    Write-Host "  calendar scopes. Sign in as a $DomainName super admin, find Client ID $($Key.client_id),"
+    Write-Host '  click it, then Edit, and replace its scopes with this line (the old ones plus two new):'
+    Write-Host "    $script:DelegatedScopes"
+    Write-Host '  Opening: https://admin.google.com/ac/owl/domainwidedelegation'
+    Start-Process 'https://admin.google.com/ac/owl/domainwidedelegation'
+    Write-Host '  Changes can take a few minutes to start working.'
+}
+
+function Test-ItemAccess {
+    # Checks one account can reach Contacts or Calendar: gets a token and makes one small read.
+    # Returns $null when it works, otherwise @{ Kind = 'Scope' | 'Api' | 'Other'; Message; Url }.
+    param([string]$Email, [string]$Item, [object]$Key)
+    try {
+        $token = Get-ItemToken -Email $Email -Item $Item -Key $Key
+    } catch {
+        $m = "$($_.Exception.Message)"
+        if ($Key -and (Test-KeyMismatchError $m)) { return @{ Kind = 'Scope'; Message = $m } }
+        return @{ Kind = 'Other'; Message = $m }
+    }
+    $uri = if ($Item -eq 'Contacts') { 'https://people.googleapis.com/v1/people/me/connections?pageSize=1&personFields=names' }
+           else { 'https://www.googleapis.com/calendar/v3/users/me/calendarList?maxResults=1' }
+    try {
+        Invoke-GoogleApi -Uri $uri -Token $token | Out-Null
+        return $null
+    } catch {
+        $m = "$($_.Exception.Message)"
+        if ($m -match 'has not been used in project|it is disabled|SERVICE_DISABLED|accessNotConfigured') {
+            $url = if ($m -match '(https://console\.[^\s"]+)') { $Matches[1].TrimEnd('.', ',') } else { $null }
+            return @{ Kind = 'Api'; Message = $m; Url = $url }
+        }
+        if ($m -match 'insufficient|ACCESS_TOKEN_SCOPE_INSUFFICIENT') { return @{ Kind = 'Scope'; Message = $m } }
+        return @{ Kind = 'Other'; Message = $m }
+    }
+}
+
+function Confirm-ItemAccess {
+    # Makes sure the accounts can reach the chosen Contacts / Calendar items before anything
+    # long starts, walking through what's missing: the two scopes in the domain's delegation
+    # entry, an API that isn't turned on, or (personal accounts, no $Key) the contacts-calendar
+    # sign-in. Returns the items still going ahead - one can be skipped for this run so it
+    # doesn't hold up the rest.
+    param([string[]]$Emails, [string[]]$Items, [object]$Key, [string]$DomainName)
+    $remaining = @($Items)
+    $scopeShown = $false
+    foreach ($email in $Emails) {
+        if ($remaining.Count -eq 0) { break }
+        if (-not $Key) {
+            $state = (Update-ExtraSignIn -Email $email).State
+            if ($state -eq 'Unknown') { Write-Status "Couldn't confirm $email's contacts and calendar sign-in with Google - continuing" Warn; continue }
+            if ($state -ne 'Valid') {
+                if ($state -eq 'Expired') { Write-Status "$email's contacts and calendar sign-in has expired - signing in again" Warn }
+                $signedIn = $false
+                while (-not $signedIn) {
+                    $signedIn = Invoke-ExtraSignIn -Email $email
+                    if ($signedIn) { break }
+                    $again = (Read-Host "  (R)etry the sign-in, or (S)kip contacts and calendar for $email this run? [R]").Trim()
+                    if ($again -match '^[sSnN]') { break }
+                }
+                if (-not $signedIn) { continue }
+            }
+        }
+        foreach ($item in @($remaining)) {
+            while ($true) {
+                $problem = Test-ItemAccess -Email $email -Item $item -Key $Key
+                if (-not $problem) { Write-Status "$email - $($item.ToLower()) access works" Success; break }
+                Write-Status "$email can't reach $($item.ToLower()) yet" Error
+                if ($problem.Kind -eq 'Other') {
+                    Write-Host "  $($problem.Message)"
+                    Write-Host "  Carrying on - $($item.ToLower()) for this account will show as failed if it still can't connect."
+                    break
+                }
+                if ($problem.Kind -eq 'Scope' -and $Key) {
+                    if (-not $scopeShown) { Show-DelegationScopes -Key $Key -DomainName $DomainName; $scopeShown = $true }
+                    else { Write-Host '  Same fix as above: the contacts and calendar scopes in the Admin console delegation entry.' }
+                } elseif ($problem.Kind -eq 'Scope') {
+                    Write-Host '  The sign-in is missing the contacts or calendar permission - sign in again and tick both boxes.'
+                    if (-not (Invoke-ExtraSignIn -Email $email)) { break }
+                    continue
+                } else {
+                    $api = if ($item -eq 'Contacts') { 'People' } else { 'Google Calendar' }
+                    Write-Host "  The $api API isn't turned on for this Cloud project. Click Enable on the page that opens."
+                    if ($problem.Url) { Write-Host "  Opening: $($problem.Url)"; Start-Process $problem.Url }
+                    else { Write-Host "  $($problem.Message)" }
+                }
+                $next = (Read-Host "  (R)etry once that's done, or (S)kip $($item.ToLower()) for this run? [R]").Trim()
+                if ($next -match '^[sSnN]') { $remaining = @($remaining | Where-Object { $_ -ne $item }); break }
+                $script:TokenCache.Clear()
+            }
+        }
+    }
+    return $remaining
+}
+
+# --- Personal contacts-calendar sign-in -------------------------------------
+
+function Get-ExtraSignInFile { param([string]$Email) Join-Path (Get-PersonalDir) "$Email.contacts-calendar.json" }
+
+function Protect-Secret {
+    # DPAPI (this Windows user only). Platforms without DPAPI keep it as plain text.
+    param([string]$Text)
+    try { return 'dpapi:' + (ConvertTo-SecureString $Text -AsPlainText -Force | ConvertFrom-SecureString -ErrorAction Stop) }
+    catch { return 'plain:' + $Text }
+}
+
+function Unprotect-Secret {
+    param([string]$Stored)
+    if ($Stored -like 'plain:*') { return $Stored.Substring(6) }
+    $ss = ConvertTo-SecureString ($Stored -replace '^dpapi:', '') -ErrorAction Stop
+    $ptr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($ss)
+    try { return [Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptr) }
+    finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr) }
+}
+
+function Update-ExtraSignIn {
+    # Trades an account's saved contacts-calendar sign-in for a fresh access token. Returns
+    # @{ State = 'Valid' | 'Expired' | 'Missing' | 'Unknown'; Token }. Expired is normal after
+    # about a week while the sign-in client is in Testing mode.
+    param([string]$Email)
+    $file = Get-ExtraSignInFile $Email
+    $client = Get-PersonalClient -PersonalDir (Get-PersonalDir)
+    if (-not (Test-Path $file) -or -not $client) { return @{ State = 'Missing'; Token = $null } }
+    try {
+        $saved = Get-Content $file -Raw | ConvertFrom-Json
+        $refresh = Unprotect-Secret $saved.token
+    } catch { return @{ State = 'Expired'; Token = $null } }
+    $body = @{ client_id = $client.ClientId; client_secret = $client.ClientSecret; refresh_token = $refresh; grant_type = 'refresh_token' }
+    try {
+        $resp = Invoke-RestMethod -Uri 'https://oauth2.googleapis.com/token' -Method Post -Body $body -ErrorAction Stop
+        return @{ State = 'Valid'; Token = $resp.access_token }
+    } catch {
+        $text = Get-HttpErrorBody -ErrorRecord $_
+        if ($text) {
+            try { $err = ($text | ConvertFrom-Json).error } catch { $err = $null }
+            if ($err -in @('invalid_grant', 'invalid_client', 'unauthorized_client')) { return @{ State = 'Expired'; Token = $null } }
+        }
+        return @{ State = 'Unknown'; Token = $null }
+    }
+}
+
+function Wait-OAuthRedirect {
+    # Waits for Google to send the browser back to http://127.0.0.1:<port>/?code=... and
+    # answers with a small "you can close this tab" page. Returns the query values.
+    param([System.Net.Sockets.TcpListener]$Listener, [string]$State, [int]$TimeoutSeconds = 300)
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    while ((Get-Date) -lt $deadline) {
+        if (-not $Listener.Pending()) { Start-Sleep -Milliseconds 200; continue }
+        $client = $Listener.AcceptTcpClient()
+        $query = @{}
+        try {
+            $stream = $client.GetStream()
+            $line = (New-Object System.IO.StreamReader($stream)).ReadLine()
+            if ($line -match '^GET\s+\S*\?(\S+)\s') {
+                foreach ($pair in $Matches[1].Split('&')) {
+                    $kv = $pair.Split('=', 2)
+                    if ($kv.Count -eq 2) { $query[$kv[0]] = [Uri]::UnescapeDataString($kv[1].Replace('+', ' ')) }
+                }
+            }
+            $done = $query.ContainsKey('code') -or $query.ContainsKey('error')
+            $msg = if ($done) { 'Sign-in received. You can close this tab and go back to PowerShell.' } else { '' }
+            $bytes = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 200 OK`r`nContent-Type: text/html`r`nConnection: close`r`n`r`n<html><body style='font-family:sans-serif'><p>$msg</p></body></html>")
+            $stream.Write($bytes, 0, $bytes.Length)
+            $stream.Flush()
+        } finally { $client.Close() }
+        if ($done) {
+            if ($query['state'] -ne $State) { return @{ error = 'the reply did not match this sign-in' } }
+            return $query
+        }
+    }
+    return @{ error = 'timed out waiting for the browser' }
+}
+
+function Invoke-TestUserStep {
+    # Personal accounts must be listed as test users while the sign-in client is in Testing mode.
+    param([string]$Email, [string]$ProjectId)
+    $url = "https://console.cloud.google.com/auth/audience?project=$ProjectId"
+    Write-Host '  First add it as a test user (the sign-in client is in Testing mode):'
+    Write-Host "  Opening: $url"
+    Write-Host "  - Under Test users click + Add users, enter $Email, Save."
+    Start-Process $url
+    Read-Host '  Press Enter when done' | Out-Null
+}
+
+function Invoke-ExtraSignIn {
+    # Browser sign-in for contacts and calendar, separate from GYB's mail sign-in. Opens
+    # Google's consent page and catches the reply on a local loopback port (PKCE), then saves
+    # the refresh token. Returns $true when the account is signed in with both permissions.
+    param([string]$Email)
+    $personalDir = Get-PersonalDir
+    New-Item -ItemType Directory -Path $personalDir -Force | Out-Null
+    if (-not (Get-PersonalClient -PersonalDir $personalDir)) { Invoke-PersonalClientSetup -PersonalDir $personalDir }
+    $client = Get-PersonalClient -PersonalDir $personalDir
+    if (-not $client) { Write-Status 'No sign-in client is set up' Error; return $false }
+
+    Write-Host ''
+    Write-Status "Signing in $Email for contacts and calendar" Info
+    $knownTestUser = (Test-Path (Join-Path $personalDir "$Email.cfg")) -or (Test-Path (Get-ExtraSignInFile $Email))
+    if (-not $knownTestUser) { Invoke-TestUserStep -Email $Email -ProjectId $client.ProjectId }
+
+    $rng = New-Object System.Security.Cryptography.RNGCryptoServiceProvider
+    $buf = New-Object byte[] 32; $rng.GetBytes($buf); $verifier = ConvertTo-Base64Url $buf
+    $buf = New-Object byte[] 16; $rng.GetBytes($buf); $state = ConvertTo-Base64Url $buf
+    $challenge = ConvertTo-Base64Url ([System.Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::ASCII.GetBytes($verifier)))
+
+    $listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 0)
+    $listener.Start()
+    try {
+        $redirect = "http://127.0.0.1:$($listener.LocalEndpoint.Port)/"
+        $url = 'https://accounts.google.com/o/oauth2/v2/auth' +
+               '?client_id=' + [Uri]::EscapeDataString($client.ClientId) +
+               '&redirect_uri=' + [Uri]::EscapeDataString($redirect) +
+               '&response_type=code' +
+               '&scope=' + [Uri]::EscapeDataString("openid email $script:ContactsScope $script:CalendarScope") +
+               '&access_type=offline&prompt=consent' +
+               '&login_hint=' + [Uri]::EscapeDataString($Email) +
+               '&code_challenge=' + $challenge + '&code_challenge_method=S256' +
+               '&state=' + $state
+        Write-Host "  A browser opens. Sign in as $Email, click Continue on 'Google hasn't verified this"
+        Write-Host "  app', tick both boxes (contacts and calendar), and Continue."
+        Write-Host '  If that browser is signed in to a different Google account, copy this link into a'
+        Write-Host '  private window instead:'
+        Write-Host "  $url" -ForegroundColor DarkGray
+        Start-Process $url
+        Write-Status 'Waiting for the sign-in (up to 5 minutes)...' Info
+        $reply = Wait-OAuthRedirect -Listener $listener -State $state
+    } finally { $listener.Stop() }
+
+    if ($reply.error) { Write-Status "Sign-in didn't finish: $($reply.error)" Error; return $false }
+    try {
+        $tok = Invoke-RestMethod -Uri 'https://oauth2.googleapis.com/token' -Method Post -ErrorAction Stop -Body @{
+            code = $reply.code; client_id = $client.ClientId; client_secret = $client.ClientSecret
+            redirect_uri = $redirect; grant_type = 'authorization_code'; code_verifier = $verifier }
+    } catch { Write-Status "Sign-in failed: $(Get-HttpErrorDetail -ErrorRecord $_)" Error; return $false }
+
+    $signedInAs = $null
+    try {
+        $payload = $tok.id_token.Split('.')[1].Replace('-', '+').Replace('_', '/')
+        while ($payload.Length % 4) { $payload += '=' }
+        $signedInAs = ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($payload)) | ConvertFrom-Json).email
+    } catch {}
+    if ($signedInAs -and $signedInAs -ne $Email) {
+        Write-Status "That browser signed in as $signedInAs, not $Email - nothing saved. Try again in a private window." Error
+        return $false
+    }
+    if (-not $tok.refresh_token) { Write-Status 'Google did not return a lasting sign-in - try again' Error; return $false }
+    $missing = @()
+    if ("$($tok.scope)" -notmatch 'auth/contacts(\s|$)') { $missing += 'contacts' }
+    if ("$($tok.scope)" -notmatch 'auth/calendar(\s|$)') { $missing += 'calendar' }
+    if ($missing.Count -gt 0) {
+        Write-Status "The $($missing -join ' and ') box wasn't ticked - sign in again and tick both" Error
+        return $false
+    }
+    $data = [ordered]@{ email = $Email; scope = "$($tok.scope)"; token = (Protect-Secret $tok.refresh_token) }
+    Write-Utf8NoBom -Path (Get-ExtraSignInFile $Email) -Text ($data | ConvertTo-Json)
+    $script:TokenCache["$Email|personal"] = @{ Token = $tok.access_token; Expires = (Get-Date).AddMinutes(50) }
+    Write-Status "$Email is signed in for contacts and calendar" Success
+    return $true
+}
+
+# --- vCard / iCalendar writers ----------------------------------------------
+
+function Add-FoldedLine {
+    # vCard and iCalendar lines wrap at 75 characters, continuing on lines that start with a space.
+    param([System.Text.StringBuilder]$Sb, [string]$Line)
+    $first = $true
+    while ($Line.Length -gt 74) {
+        $cut = if ($first) { 75 } else { 74 }
+        if ([char]::IsHighSurrogate($Line[$cut - 1])) { $cut-- }
+        [void]$Sb.Append($(if ($first) { '' } else { ' ' })).Append($Line.Substring(0, $cut)).Append("`r`n")
+        $Line = $Line.Substring($cut); $first = $false
+    }
+    [void]$Sb.Append($(if ($first) { '' } else { ' ' })).Append($Line).Append("`r`n")
+}
+
+function Format-CardText {
+    # Escapes a value for vCard / iCalendar text.
+    param([string]$Text)
+    if (-not $Text) { return '' }
+    return ($Text -replace '\\', '\\' -replace ';', '\;' -replace ',', '\,' -replace "`r`n|`n|`r", '\n')
+}
+
+function Format-CardType {
+    param([string]$Type)
+    $t = ($Type -replace '[^A-Za-z-]', '').ToUpperInvariant()
+    if ($t) { return ";TYPE=$t" } else { return '' }
+}
+
+function ConvertTo-VCard {
+    # vCard 3.0 for every contact: names, emails, phones, addresses, organization, birthday,
+    # websites, notes and contact labels (as CATEGORIES). Photos are left out.
+    param([object[]]$People, [hashtable]$GroupNames)
+    $sb = New-Object System.Text.StringBuilder
+    foreach ($p in $People) {
+        $n = @($p.names)[0]
+        $org = @($p.organizations)[0]
+        $fn = if ($n.displayName) { $n.displayName } elseif ($org.name) { $org.name } elseif (@($p.emailAddresses)[0].value) { @($p.emailAddresses)[0].value } else { @($p.phoneNumbers)[0].value }
+        [void]$sb.Append("BEGIN:VCARD`r`nVERSION:3.0`r`n")
+        Add-FoldedLine $sb ('FN:' + (Format-CardText $fn))
+        Add-FoldedLine $sb ('N:' + ((@($n.familyName, $n.givenName, $n.middleName, $n.honorificPrefix, $n.honorificSuffix) | ForEach-Object { Format-CardText $_ }) -join ';'))
+        foreach ($x in @($p.nicknames)) { if ($x.value) { Add-FoldedLine $sb ('NICKNAME:' + (Format-CardText $x.value)) } }
+        foreach ($x in @($p.emailAddresses)) { if ($x.value) { Add-FoldedLine $sb ('EMAIL;TYPE=INTERNET' + ((Format-CardType $x.type) -replace '^;TYPE=', ',') + ':' + $x.value) } }
+        foreach ($x in @($p.phoneNumbers)) { if ($x.value) { Add-FoldedLine $sb ('TEL' + (Format-CardType $x.type) + ':' + (Format-CardText $x.value)) } }
+        foreach ($x in @($p.addresses)) {
+            if (-not $x) { continue }
+            $parts = @($x.poBox, $x.extendedAddress, $x.streetAddress, $x.city, $x.region, $x.postalCode, $x.country) | ForEach-Object { Format-CardText $_ }
+            if (($parts -join '') -or $x.formattedValue) { Add-FoldedLine $sb ('ADR' + (Format-CardType $x.type) + ':' + ($parts -join ';')) }
+        }
+        if ($org -and ($org.name -or $org.department)) { Add-FoldedLine $sb ('ORG:' + (Format-CardText $org.name) + $(if ($org.department) { ';' + (Format-CardText $org.department) })) }
+        if ($org.title) { Add-FoldedLine $sb ('TITLE:' + (Format-CardText $org.title)) }
+        $bd = @($p.birthdays | Where-Object { $_.date })[0]
+        if ($bd) {
+            $d = $bd.date
+            $bday = if ($d.year) { '{0:0000}-{1:00}-{2:00}' -f [int]$d.year, [int]$d.month, [int]$d.day } else { '--{0:00}-{1:00}' -f [int]$d.month, [int]$d.day }
+            Add-FoldedLine $sb "BDAY:$bday"
+        }
+        foreach ($x in @($p.urls)) { if ($x.value) { Add-FoldedLine $sb ('URL:' + $x.value) } }
+        $note = @($p.biographies)[0].value
+        if ($note) { Add-FoldedLine $sb ('NOTE:' + (Format-CardText $note)) }
+        $labels = @(@($p.memberships) | ForEach-Object { $_.contactGroupMembership.contactGroupResourceName } |
+            Where-Object { $_ -and $GroupNames.ContainsKey($_) } | ForEach-Object { Format-CardText $GroupNames[$_] })
+        if ($labels.Count -gt 0) { Add-FoldedLine $sb ('CATEGORIES:' + ($labels -join ',')) }
+        [void]$sb.Append("END:VCARD`r`n")
+    }
+    return $sb.ToString()
+}
+
+function ConvertTo-UtcStamp {
+    # Google date-time (a string, or a DateTime in PowerShell 7) -> 20261201T170000Z.
+    param($Value)
+    if ($Value -is [datetime]) { return $Value.ToUniversalTime().ToString("yyyyMMdd'T'HHmmss'Z'") }
+    return ([DateTimeOffset]::Parse("$Value", [Globalization.CultureInfo]::InvariantCulture)).UtcDateTime.ToString("yyyyMMdd'T'HHmmss'Z'")
+}
+
+function Format-IcsWhen {
+    # Event start/end -> the rest of an iCalendar property: ";VALUE=DATE:20261201", or for
+    # recurring events ";TZID=<calendar zone>:20261201T090000" (Google lists times in the
+    # calendar's zone, and repeats need a zone to stay right across daylight saving), or
+    # ":20261201T170000Z" otherwise.
+    param($When, [string]$Zone, [switch]$Local)
+    if ($null -eq $When) { return $null }
+    if ($When.date) {
+        $d = if ($When.date -is [datetime]) { $When.date.ToString('yyyyMMdd') } else { "$($When.date)" -replace '-', '' }
+        return ";VALUE=DATE:$d"
+    }
+    if ($null -eq $When.dateTime) { return $null }
+    if ($Local -and $Zone -and $When.dateTime -is [string] -and $When.dateTime -match '^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})') {
+        return ";TZID=$($Zone):$($Matches[1])$($Matches[2])$($Matches[3])T$($Matches[4])$($Matches[5])$($Matches[6])"
+    }
+    return ':' + (ConvertTo-UtcStamp $When.dateTime)
+}
+
+function ConvertTo-ICalendar {
+    # One calendar's events as an .ics file, including repeats, their exceptions, organizer
+    # and guests.
+    param([object]$Calendar, [object[]]$Events)
+    $sb = New-Object System.Text.StringBuilder
+    $zone = "$($Calendar.timeZone)"
+    [void]$sb.Append("BEGIN:VCALENDAR`r`nVERSION:2.0`r`nPRODID:-//Edge Integrated//gyb-toolkit//EN`r`nCALSCALE:GREGORIAN`r`n")
+    Add-FoldedLine $sb ('X-WR-CALNAME:' + (Format-CardText $Calendar.summary))
+    if ($zone) { Add-FoldedLine $sb "X-WR-TIMEZONE:$zone" }
+    $stamp = (Get-Date).ToUniversalTime().ToString("yyyyMMdd'T'HHmmss'Z'")
+    $repeating = @{}
+    foreach ($e in $Events) { if ($e.recurrence) { $repeating[$e.id] = $true } }
+    foreach ($e in $Events) {
+        if (-not $e.iCalUID) { continue }
+        $isRepeat = [bool]$e.recurrence
+        $isException = [bool]$e.originalStartTime
+        $start = Format-IcsWhen -When $e.start -Zone $zone -Local:$isRepeat
+        if (-not $start -and -not $isException) { continue }
+        [void]$sb.Append("BEGIN:VEVENT`r`n")
+        Add-FoldedLine $sb "UID:$($e.iCalUID)"
+        Add-FoldedLine $sb "DTSTAMP:$stamp"
+        if ($start) { Add-FoldedLine $sb "DTSTART$start" }
+        $end = Format-IcsWhen -When $e.end -Zone $zone -Local:$isRepeat
+        if ($end) { Add-FoldedLine $sb "DTEND$end" }
+        if ($isException) {
+            $rid = Format-IcsWhen -When $e.originalStartTime -Zone $zone -Local:($repeating.ContainsKey("$($e.recurringEventId)"))
+            if ($rid) { Add-FoldedLine $sb "RECURRENCE-ID$rid" }
+        }
+        foreach ($r in @($e.recurrence)) { if ($r) { Add-FoldedLine $sb "$r" } }
+        if ($e.summary) { Add-FoldedLine $sb ('SUMMARY:' + (Format-CardText $e.summary)) }
+        if ($e.description) { Add-FoldedLine $sb ('DESCRIPTION:' + (Format-CardText $e.description)) }
+        if ($e.location) { Add-FoldedLine $sb ('LOCATION:' + (Format-CardText $e.location)) }
+        if ($e.status) { Add-FoldedLine $sb ('STATUS:' + "$($e.status)".ToUpperInvariant()) }
+        if ($e.transparency -eq 'transparent') { Add-FoldedLine $sb 'TRANSP:TRANSPARENT' }
+        if ($e.organizer.email) {
+            $cn = if ($e.organizer.displayName) { ';CN="' + ("$($e.organizer.displayName)" -replace '"', '') + '"' } else { '' }
+            Add-FoldedLine $sb "ORGANIZER$($cn):mailto:$($e.organizer.email)"
+        }
+        foreach ($a in @($e.attendees)) {
+            if (-not $a.email) { continue }
+            $cn = if ($a.displayName) { ';CN="' + ("$($a.displayName)" -replace '"', '') + '"' } else { '' }
+            $ps = switch ("$($a.responseStatus)") { 'accepted' { 'ACCEPTED' } 'declined' { 'DECLINED' } 'tentative' { 'TENTATIVE' } default { 'NEEDS-ACTION' } }
+            Add-FoldedLine $sb "ATTENDEE$cn;PARTSTAT=$($ps):mailto:$($a.email)"
+        }
+        [void]$sb.Append("END:VEVENT`r`n")
+    }
+    [void]$sb.Append("END:VCALENDAR`r`n")
+    return $sb.ToString()
+}
+
+# --- Backups -------------------------------------------------------------------
+
+function Backup-Contacts {
+    # Saves one account's contacts under <folder>\contacts: contacts.json (what restores use,
+    # including the account's contact labels) and contacts.vcf. Returns the contact count.
+    param([string]$Email, [object]$Key, [string]$Folder)
+    $people = @(Get-GooglePages -Email $Email -Item 'Contacts' -Key $Key -Property 'connections' -ProgressText 'Contacts read:' `
+        -Uri "https://people.googleapis.com/v1/people/me/connections?pageSize=1000&personFields=$($script:PersonFields)&sortOrder=FIRST_NAME_ASCENDING")
+    $groups = @(Get-GooglePages -Email $Email -Item 'Contacts' -Key $Key -Property 'contactGroups' `
+        -Uri 'https://people.googleapis.com/v1/contactGroups?pageSize=1000&groupFields=name,groupType')
+    Write-Host ''
+    $dir = Join-Path $Folder 'contacts'
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    $groupNames = @{}
+    foreach ($g in $groups) { if ($g.groupType -eq 'USER_CONTACT_GROUP') { $groupNames["$($g.resourceName)"] = "$($g.name)" } }
+    $data = [ordered]@{
+        account  = $Email
+        exported = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+        groups   = @($groups | ForEach-Object { [ordered]@{ resourceName = $_.resourceName; name = $_.name; groupType = $_.groupType } })
+        people   = $people
+    }
+    Write-Utf8NoBom -Path (Join-Path $dir 'contacts.json') -Text ($data | ConvertTo-Json -Depth 30)
+    Write-Utf8NoBom -Path (Join-Path $dir 'contacts.vcf') -Text (ConvertTo-VCard -People $people -GroupNames $groupNames)
+    return $people.Count
+}
+
+function Get-CalendarFileBase {
+    # primary.json for the main calendar; "<name>_<6 hex>" for others, so two calendars with
+    # the same name don't overwrite each other.
+    param([object]$Calendar)
+    if ($Calendar.primary) { return 'primary' }
+    $name = ("$($Calendar.summary)" -replace '[\\/:*?"<>|\x00-\x1f]', '_').Trim(' ', '.')
+    if ($name.Length -gt 60) { $name = $name.Substring(0, 60) }
+    if (-not $name) { $name = 'calendar' }
+    $md5 = [System.Security.Cryptography.MD5]::Create()
+    $hash = -join ($md5.ComputeHash([Text.Encoding]::UTF8.GetBytes("$($Calendar.id)"))[0..2] | ForEach-Object { $_.ToString('x2') })
+    return "$($name)_$hash"
+}
+
+function Backup-Calendar {
+    # Saves every calendar the account owns under <folder>\calendar as <name>.json (what
+    # restores use) and <name>.ics. Returns @{ Calendars; Events }.
+    param([string]$Email, [object]$Key, [string]$Folder)
+    $cals = @(Get-GooglePages -Email $Email -Item 'Calendar' -Key $Key -Property 'items' `
+        -Uri 'https://www.googleapis.com/calendar/v3/users/me/calendarList?minAccessRole=owner&showHidden=true&maxResults=250')
+    $dir = Join-Path $Folder 'calendar'
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    $total = 0
+    foreach ($cal in $cals) {
+        $id = [Uri]::EscapeDataString("$($cal.id)")
+        $events = @(Get-GooglePages -Email $Email -Item 'Calendar' -Key $Key -Property 'items' -ProgressText "Events read ($($cal.summary)):" `
+            -Uri "https://www.googleapis.com/calendar/v3/calendars/$id/events?maxResults=2500&singleEvents=false&showDeleted=false")
+        Write-Host ''
+        $calInfo = [ordered]@{ id = $cal.id; summary = $cal.summary; description = $cal.description; timeZone = $cal.timeZone; primary = [bool]$cal.primary }
+        $data = [ordered]@{ account = $Email; exported = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'); calendar = $calInfo; events = $events }
+        $base = Get-CalendarFileBase $cal
+        Write-Utf8NoBom -Path (Join-Path $dir "$base.json") -Text ($data | ConvertTo-Json -Depth 30)
+        Write-Utf8NoBom -Path (Join-Path $dir "$base.ics") -Text (ConvertTo-ICalendar -Calendar ([pscustomobject]$calInfo) -Events $events)
+        $total += $events.Count
+    }
+    return @{ Calendars = $cals.Count; Events = $total }
+}
+
+function Invoke-ExtraBackup {
+    # Backs up Contacts or Calendar for one account and returns its summary row.
+    param([string]$Mailbox, [string]$Item, [object]$Key, [string]$Folder, [string]$LogFile, [string]$RowName)
+    $start = Get-Date
+    $status = 'OK'
+    try {
+        if ($Item -eq 'Contacts') {
+            $n = Backup-Contacts -Email $Mailbox -Key $Key -Folder $Folder
+            $msg = "Contacts: {0:N0} saved" -f $n
+        } else {
+            $r = Backup-Calendar -Email $Mailbox -Key $Key -Folder $Folder
+            $msg = "Calendar: {0:N0} events in {1} calendar{2} saved" -f $r.Events, $r.Calendars, $(if ($r.Calendars -eq 1) { '' } else { 's' })
+        }
+        Write-Status $msg Success
+    } catch {
+        Write-Host ''
+        $msg = "$Item backup failed: $($_.Exception.Message)"
+        Write-Status $msg Error
+        $status = 'FAILED'
+        $script:GybExitCode = 1
+    }
+    try { Add-Content -Path $LogFile -Value "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')  $Mailbox  $msg" } catch {}
+    return [PSCustomObject]@{ Item = $RowName; Status = $status; Elapsed = ((Get-Date) - $start).ToString('hh\:mm\:ss'); Retry = ($status -eq 'FAILED') }
+}
+
+# --- Restores ------------------------------------------------------------------
+
+function Get-ExtraCounts {
+    # What a backup holds besides mail, for the restore plan: @{ Contacts; Events; Calendars }.
+    param([string]$Folder)
+    $c = @{ Contacts = 0; Events = 0; Calendars = 0 }
+    $cf = Join-Path $Folder 'contacts\contacts.json'
+    if (Test-Path $cf) { try { $c.Contacts = @((Get-Content $cf -Raw -Encoding UTF8 | ConvertFrom-Json).people).Count } catch {} }
+    foreach ($f in @(Get-ChildItem -Path (Join-Path $Folder 'calendar') -Filter '*.json' -File -ErrorAction SilentlyContinue)) {
+        try { $c.Events += @((Get-Content $f.FullName -Raw -Encoding UTF8 | ConvertFrom-Json).events).Count; $c.Calendars++ } catch {}
+    }
+    return $c
+}
+
+function Copy-WritableFields {
+    # A copy of one contact field entry without the parts Google fills in itself.
+    param($Entry, [string]$Field)
+    if ($Entry -isnot [psobject] -or $Entry -is [string]) { return $Entry }
+    $skip = @('metadata', 'formattedType', 'canonicalForm', 'formattedProtocol', 'displayNameLastFirst')
+    if ($Field -eq 'names') { $skip += 'displayName' }
+    if ($Field -eq 'genders') { $skip += 'formattedValue' }
+    if ($Field -eq 'birthdays' -and $Entry.date) { $skip += 'text' }
+    $out = [ordered]@{}
+    foreach ($prop in $Entry.PSObject.Properties) { if ($skip -notcontains $prop.Name) { $out[$prop.Name] = $prop.Value } }
+    return $out
+}
+
+function ConvertTo-NewContact {
+    # The fields of a backed-up contact that can be written to a new one, with its labels
+    # pointed at the target account's labels and its original ID tagged for re-runs.
+    # -Core keeps just the main fields, for a contact Google refused as a whole.
+    param($Person, [hashtable]$GroupMap, [string]$ExtraGroup, [switch]$Core)
+    $fields = if ($Core) { @('names', 'emailAddresses', 'phoneNumbers', 'addresses', 'organizations', 'biographies', 'birthdays', 'urls') } else { $script:WritablePersonFields }
+    $out = [ordered]@{}
+    foreach ($f in $fields) {
+        $entries = @(@($Person.$f) | Where-Object { $null -ne $_ })
+        if ($entries.Count -eq 0) { continue }
+        $clean = @($entries | ForEach-Object { Copy-WritableFields $_ $f })
+        if ($script:SingleEntryFields -contains $f) { $clean = @($clean[0]) }
+        $out[$f] = $clean
+    }
+    $groups = New-Object System.Collections.Generic.List[string]
+    foreach ($m in @($Person.memberships)) {
+        $rn = "$($m.contactGroupMembership.contactGroupResourceName)"
+        if ($Core -and $rn -eq 'contactGroups/starred') { continue }
+        if ($GroupMap.ContainsKey($rn) -and -not $groups.Contains($GroupMap[$rn])) { $groups.Add($GroupMap[$rn]) }
+    }
+    if ($ExtraGroup -and -not $groups.Contains($ExtraGroup)) { $groups.Add($ExtraGroup) }
+    if ($groups.Count -gt 0) { $out['memberships'] = @($groups | ForEach-Object { @{ contactGroupMembership = @{ contactGroupResourceName = $_ } } }) }
+    $out['clientData'] = @(@{ key = $script:RestoreTagKey; value = "$($Person.resourceName)" })
+    return $out
+}
+
+function Restore-Contacts {
+    # Creates the backed-up contacts in the target account. Each one is tagged with its
+    # original ID (People API clientData, which only this Cloud project sees), so a re-run
+    # skips contacts already restored. Contact labels are recreated by name; $Label adds one
+    # more label to every restored contact. Photos aren't restored.
+    # Returns @{ Done; Skipped; Failed; Reasons }.
+    param([string]$Folder, [string]$Target, [object]$Key, [string]$Label)
+    $data = Get-Content (Join-Path $Folder 'contacts\contacts.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+    $tok = { Get-ItemToken -Email $Target -Item 'Contacts' -Key $Key }
+
+    $already = @{}
+    $existing = @(Get-GooglePages -Email $Target -Item 'Contacts' -Key $Key -Property 'connections' `
+        -Uri 'https://people.googleapis.com/v1/people/me/connections?pageSize=1000&personFields=clientData')
+    foreach ($p in $existing) { foreach ($cd in @($p.clientData)) { if ($cd.key -eq $script:RestoreTagKey) { $already["$($cd.value)"] = $true } } }
+
+    # Labels: target label name -> resource name, created when missing.
+    $targetGroups = @{}
+    foreach ($g in @(Get-GooglePages -Email $Target -Item 'Contacts' -Key $Key -Property 'contactGroups' `
+        -Uri 'https://people.googleapis.com/v1/contactGroups?pageSize=1000&groupFields=name,groupType')) {
+        if ($g.groupType -eq 'USER_CONTACT_GROUP') { $targetGroups["$($g.name)"] = "$($g.resourceName)" }
+    }
+    $ensureGroup = {
+        param([string]$Name)
+        if (-not $targetGroups.ContainsKey($Name)) {
+            $g = Invoke-GoogleApi -Method Post -Uri 'https://people.googleapis.com/v1/contactGroups' -Token (& $tok) -Body @{ contactGroup = @{ name = $Name } }
+            $targetGroups[$Name] = "$($g.resourceName)"
+        }
+        return $targetGroups[$Name]
+    }
+    $people = @($data.people)
+    $todo = @($people | Where-Object { -not $already.ContainsKey("$($_.resourceName)") })
+    $groupMap = @{ 'contactGroups/starred' = 'contactGroups/starred' }
+    $inUse = @{}
+    foreach ($p in $todo) { foreach ($m in @($p.memberships)) { $inUse["$($m.contactGroupMembership.contactGroupResourceName)"] = $true } }
+    foreach ($g in @($data.groups)) {
+        if ($g.groupType -eq 'USER_CONTACT_GROUP' -and $inUse.ContainsKey("$($g.resourceName)")) { $groupMap["$($g.resourceName)"] = & $ensureGroup "$($g.name)" }
+    }
+    $extraGroup = if ($Label -and $todo.Count -gt 0) { & $ensureGroup $Label } else { $null }
+
+    $done = 0; $failed = 0; $trimmed = 0; $reasons = @{}
+    $batchSize = 100
+    for ($i = 0; $i -lt $todo.Count; $i += $batchSize) {
+        $chunk = @($todo[$i..([Math]::Min($i + $batchSize, $todo.Count) - 1)])
+        $bodies = @($chunk | ForEach-Object { ConvertTo-NewContact -Person $_ -GroupMap $groupMap -ExtraGroup $extraGroup })
+        try {
+            $r = Invoke-GoogleApi -Method Post -Uri 'https://people.googleapis.com/v1/people:batchCreateContacts' -Token (& $tok) `
+                -Body @{ contacts = @($bodies | ForEach-Object { @{ contactPerson = $_ } }); readMask = 'names' }
+            foreach ($c in @($r.createdPeople)) {
+                if (-not $c.httpStatusCode -or [int]$c.httpStatusCode -eq 200) { $done++ }
+                else { $failed++; $why = if ($c.status.message) { "$($c.status.message)" } else { "HTTP $($c.httpStatusCode)" }; $reasons[$why] = 1 + [int]$reasons[$why] }
+            }
+        } catch {
+            # One bad contact fails the whole batch; send them one at a time to find it. A
+            # contact refused on its own gets one more try with just its main fields.
+            for ($j = 0; $j -lt $bodies.Count; $j++) {
+                try {
+                    Invoke-GoogleApi -Method Post -Uri 'https://people.googleapis.com/v1/people:createContact?personFields=names' -Token (& $tok) -Body $bodies[$j] | Out-Null
+                    $done++
+                } catch {
+                    $why = "$($_.Exception.Message)"
+                    try {
+                        $core = ConvertTo-NewContact -Person $chunk[$j] -GroupMap $groupMap -ExtraGroup $extraGroup -Core
+                        Invoke-GoogleApi -Method Post -Uri 'https://people.googleapis.com/v1/people:createContact?personFields=names' -Token (& $tok) -Body $core | Out-Null
+                        $done++; $trimmed++
+                    } catch { $failed++; $reasons[$why] = 1 + [int]$reasons[$why] }
+                }
+            }
+        }
+        Write-InlineProgress ("Contacts restored: {0:N0} of {1:N0}" -f ($done + $failed), $todo.Count)
+        Start-Sleep -Milliseconds 500
+    }
+    if ($todo.Count -gt 0) { Write-Host '' }
+    return @{ Done = $done; Skipped = ($people.Count - $todo.Count); Failed = $failed; Reasons = $reasons; Trimmed = $trimmed }
+}
+
+function ConvertTo-ImportEvent {
+    # The parts of a backed-up event that Calendar's import call accepts. $ExDates are the
+    # cancelled occurrences of a repeating event, added to its recurrence as EXDATE lines.
+    param($Event, [string[]]$ExDates, [switch]$Plain)
+    $keep = @('iCalUID', 'summary', 'description', 'location', 'start', 'end', 'endTimeUnspecified', 'recurrence',
+              'originalStartTime', 'status', 'transparency', 'visibility', 'colorId', 'reminders', 'sequence',
+              'guestsCanInviteOthers', 'guestsCanModify', 'guestsCanSeeOtherGuests', 'anyoneCanAddSelf',
+              'source', 'extendedProperties')
+    if (-not $Plain) { $keep += @('attendees', 'organizer', 'attachments', 'conferenceData') }
+    $out = [ordered]@{}
+    foreach ($k in $keep) { if ($null -ne $Event.$k) { $out[$k] = $Event.$k } }
+    if ($ExDates -and $ExDates.Count -gt 0) { $out['recurrence'] = @(@($Event.recurrence) + $ExDates) }
+    return $out
+}
+
+function Restore-Calendar {
+    # Imports the backed-up events with Calendar's import call, which keeps each event's
+    # iCalUID: re-running updates events rather than duplicating them, and no invitations are
+    # sent. The main calendar goes into the target's main calendar and others into calendars
+    # of the same name (created if missing). With $Label, everything goes into separate
+    # calendars named after the label instead, so nothing mixes with the account's own.
+    # Google only imports ordinary events: birthdays, events Gmail added (flights and the
+    # like), out-of-office and working-location entries are skipped and counted.
+    # Returns @{ Done; Skipped; Failed; Reasons; SkippedTypes }.
+    param([string]$Folder, [string]$Target, [object]$Key, [string]$Label)
+    $tok = { Get-ItemToken -Email $Target -Item 'Calendar' -Key $Key }
+    $owned = @{}
+    foreach ($c in @(Get-GooglePages -Email $Target -Item 'Calendar' -Key $Key -Property 'items' `
+        -Uri 'https://www.googleapis.com/calendar/v3/users/me/calendarList?minAccessRole=owner&showHidden=true&maxResults=250')) {
+        if (-not $c.primary -and -not $owned.ContainsKey("$($c.summary)")) { $owned["$($c.summary)"] = "$($c.id)" }
+    }
+    $done = 0; $failed = 0; $skipped = 0; $reasons = @{}; $types = @{}
+    foreach ($file in @(Get-ChildItem -Path (Join-Path $Folder 'calendar') -Filter '*.json' -File | Sort-Object Name)) {
+        $data = Get-Content $file.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
+        $isPrimary = [bool]$data.calendar.primary
+        if (-not $Label -and $isPrimary) {
+            $calId = 'primary'
+        } else {
+            $name = if ($Label -and $isPrimary) { $Label } elseif ($Label) { "$Label - $($data.calendar.summary)" } else { "$($data.calendar.summary)" }
+            if (-not $owned.ContainsKey($name)) {
+                $body = @{ summary = $name }
+                if ($data.calendar.timeZone) { $body.timeZone = "$($data.calendar.timeZone)" }
+                if ($data.calendar.description) { $body.description = "$($data.calendar.description)" }
+                $new = Invoke-GoogleApi -Method Post -Uri 'https://www.googleapis.com/calendar/v3/calendars' -Token (& $tok) -Body $body
+                $owned[$name] = "$($new.id)"
+            }
+            $calId = $owned[$name]
+        }
+        $uri = "https://www.googleapis.com/calendar/v3/calendars/$([Uri]::EscapeDataString($calId))/events/import?conferenceDataVersion=1&supportsAttachments=true"
+
+        # Cancelled occurrences of repeating events become EXDATE lines on the repeating event.
+        $events = @($data.events)
+        $exdates = @{}
+        foreach ($e in $events) {
+            if ($e.status -eq 'cancelled' -and $e.originalStartTime -and $e.recurringEventId) {
+                $o = $e.originalStartTime
+                $line = if ($o.date) { 'EXDATE;VALUE=DATE:' + ("$($o.date)" -replace '-', '') } else { 'EXDATE:' + (ConvertTo-UtcStamp $o.dateTime) }
+                if (-not $exdates.ContainsKey("$($e.recurringEventId)")) { $exdates["$($e.recurringEventId)"] = @() }
+                $exdates["$($e.recurringEventId)"] += $line
+            }
+        }
+        $ordered = @($events | Where-Object { -not $_.originalStartTime }) + @($events | Where-Object { $_.originalStartTime -and $_.status -ne 'cancelled' })
+        $n = 0
+        foreach ($e in $ordered) {
+            $n++
+            if ($e.eventType -and $e.eventType -ne 'default') { $skipped++; $types["$($e.eventType)"] = 1 + [int]$types["$($e.eventType)"]; continue }
+            if (-not $e.iCalUID -or $e.status -eq 'cancelled') { $skipped++; continue }
+            $ex = if ($e.recurrence) { $exdates["$($e.id)"] } else { $null }
+            try {
+                Invoke-GoogleApi -Method Post -Uri $uri -Token (& $tok) -Body (ConvertTo-ImportEvent -Event $e -ExDates $ex) | Out-Null
+                $done++
+            } catch {
+                # Guests, attachments or a Meet link can be refused on their own; retry without them.
+                try {
+                    Invoke-GoogleApi -Method Post -Uri $uri -Token (& $tok) -Body (ConvertTo-ImportEvent -Event $e -ExDates $ex -Plain) | Out-Null
+                    $done++
+                } catch { $failed++; $why = "$($_.Exception.Message)"; $reasons[$why] = 1 + [int]$reasons[$why] }
+            }
+            if ($n % 10 -eq 0 -or $n -eq $ordered.Count) { Write-InlineProgress ("Events restored ({0}): {1:N0} of {2:N0}" -f $data.calendar.summary, $n, $ordered.Count) }
+        }
+        if ($ordered.Count -gt 0) { Write-Host '' }
+    }
+    return @{ Done = $done; Skipped = $skipped; Failed = $failed; Reasons = $reasons; SkippedTypes = $types }
+}
+
+function Invoke-ExtraRestore {
+    # Restores Contacts or Calendar for one backup/target pair and returns its summary row.
+    param([object]$Pair, [string]$Item, [object]$Key, [string]$LogFile, [string]$RowName)
+    $start = Get-Date
+    $status = 'OK'
+    try {
+        if ($Item -eq 'Contacts') {
+            $r = Restore-Contacts -Folder $Pair.Backup.Folder -Target $Pair.Target -Key $Key -Label $Pair.Label
+            $msg = "Contacts: {0:N0} restored" -f $r.Done
+            if ($r.Trimmed) { $msg += (" ({0:N0} with only their main details - Google refused some of their other fields)" -f $r.Trimmed) }
+            if ($r.Skipped) { $msg += (", {0:N0} already there from an earlier run" -f $r.Skipped) }
+        } else {
+            $r = Restore-Calendar -Folder $Pair.Backup.Folder -Target $Pair.Target -Key $Key -Label $Pair.Label
+            $msg = "Calendar: {0:N0} events restored" -f $r.Done
+            $typeNames = @{ birthday = 'birthday'; fromGmail = 'Gmail-added'; outOfOffice = 'out-of-office'; workingLocation = 'working-location'; focusTime = 'focus-time' }
+            if ($r.SkippedTypes.Count -gt 0) {
+                $msg += ', skipped ' + (($r.SkippedTypes.Keys | Sort-Object | ForEach-Object {
+                    $nm = if ($typeNames.ContainsKey($_)) { $typeNames[$_] } else { $_ }
+                    "{0:N0} {1} event{2}" -f $r.SkippedTypes[$_], $nm, $(if ($r.SkippedTypes[$_] -eq 1) { '' } else { 's' }) }) -join ', ') + " (Google won't import those)"
+            }
+        }
+        if ($r.Failed -gt 0) {
+            Write-Status ("$msg; Google refused {0:N0}" -f $r.Failed) Warn
+            Write-RefusalReasons -Reasons $r.Reasons -LogFile $LogFile
+            $status = 'PARTIAL'
+            $script:GybExitCode = 1
+        } else {
+            Write-Status $msg Success
+        }
+        $logMsg = $msg + $(if ($r.Failed) { "; refused $($r.Failed): " + (($r.Reasons.Keys | ForEach-Object { "$_ (x$($r.Reasons[$_]))" }) -join '; ') })
+    } catch {
+        Write-Host ''
+        $msg = "$Item restore failed: $($_.Exception.Message)"
+        $logMsg = $msg
+        Write-Status $msg Error
+        $status = 'FAILED'
+        $script:GybExitCode = 1
+    }
+    try { Add-Content -Path $LogFile -Value "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')  $($Pair.Backup.Mailbox) -> $($Pair.Target)  $logMsg" } catch {}
+    return [PSCustomObject]@{ Item = $RowName; Status = $status; Elapsed = ((Get-Date) - $start).ToString('hh\:mm\:ss'); Retry = ($status -eq 'FAILED') }
 }
 
 
@@ -2725,7 +3749,7 @@ function Invoke-AttachmentExtract {
 }
 
 function Invoke-ExtractFlow {
-    $chosen = @(Select-BackupsToRestore -Purpose 'extract from')
+    $chosen = @(Select-BackupsToRestore -Purpose 'extract from' -RequireMail)
     if ($chosen.Count -eq 0) { Write-Status 'Nothing selected - nothing extracted' Warn; return }
 
     $type = $ExtractType
@@ -2884,18 +3908,30 @@ function Invoke-GmailBackupFlow {
         $targets = @($targets | Select-Object -Unique)
     }
 
-    # 2. Sign-ins with backup permission, all up front
+    # 2. What to back up
+    $items = @(Select-Items -Verb 'back up')
+    if ($items.Count -eq 0) { Write-Status 'Nothing selected - no backups run' Warn; return }
+
+    # 3. Sign-ins with the permissions needed, all up front
     Write-Host ''
     Write-Status 'Checking Gmail sign-ins' Info
-    $access = Confirm-PersonalAccess -GybExe $GybExe -PersonalDir $personalDir -Emails $targets -Need 'Backup'
-    if ($access.Failed.Count -gt 0) {
-        Write-Status "Skipping $($access.Failed -join ', ') - sign-in didn't complete. Re-run to try again." Warn
-        $script:GybExitCode = 1
-        $targets = @($targets | Where-Object { $access.Failed -notcontains $_ })
-        if ($targets.Count -eq 0) { return }
+    if ($items -contains 'Mail') {
+        $access = Confirm-PersonalAccess -GybExe $GybExe -PersonalDir $personalDir -Emails $targets -Need 'Backup'
+        if ($access.Failed.Count -gt 0) {
+            Write-Status "Skipping $($access.Failed -join ', ') - sign-in didn't complete. Re-run to try again." Warn
+            $script:GybExitCode = 1
+            $targets = @($targets | Where-Object { $access.Failed -notcontains $_ })
+            if ($targets.Count -eq 0) { return }
+        }
+    }
+    $extra = @($items | Where-Object { $_ -ne 'Mail' })
+    if ($extra.Count -gt 0) {
+        $okItems = @(Confirm-ItemAccess -Emails $targets -Items $extra)
+        $items = @($items | Where-Object { $_ -eq 'Mail' -or $okItems -contains $_ })
+        if ($items.Count -eq 0) { Write-Status 'Nothing left to back up' Warn; $script:GybExitCode = 1; return }
     }
 
-    # 3. Where to save, then back up
+    # 4. Where to save, then back up
     $destination = $BackupRoot
     if (-not $BackupRootWasPassed) {
         Write-Host ''
@@ -2903,7 +3939,7 @@ function Invoke-GmailBackupFlow {
         if (-not [string]::IsNullOrWhiteSpace($customRoot)) { $destination = $customRoot.Trim('"') }
     }
     Write-Status "Backups will be saved under: $destination" Info
-    Invoke-GYBBackups -GybExe $GybExe -MailboxList $targets -BackupRoot $destination -ConfigFolder $personalDir -Personal
+    Invoke-GYBBackups -GybExe $GybExe -MailboxList $targets -BackupRoot $destination -ConfigFolder $personalDir -Personal -Items $items
 }
 
 function Invoke-BackupFlow {
@@ -2962,6 +3998,9 @@ function Invoke-BackupFlow {
         return
     }
 
+    $items = @(Select-Items -Verb 'back up')
+    if ($items.Count -eq 0) { Write-Status 'Nothing selected - nothing to do' Warn; return }
+
     # Confirm where backups get saved now that we know what's being backed up (skipped if
     # -BackupRoot was passed explicitly, so scheduled/automated runs stay non-interactive).
     $destination = $BackupRoot
@@ -2972,30 +4011,40 @@ function Invoke-BackupFlow {
     }
     Write-Status "Backups will be saved under: $destination" Info
 
-    # Phase 4: pre-flight auth check - reuses a mailbox from the list above instead of asking again
+    # Phase 4: pre-flight checks against a mailbox from the list above (instead of asking
+    # again): GYB for mail, then the contacts and calendar scopes and APIs.
     $effectiveTest = if ($TestMailbox) { $TestMailbox } else { $mailboxList[0] }
-    $attempt = 0
-    do {
-        $attempt++
-        $testResult = Test-GYBAuth -GybExe $GybExe -TestEmail $effectiveTest -ConfigFolder $configFolder
-        if ($testResult -ne 0 -and $attempt -eq 1) {
-            Write-Status "Test failed (exit code $testResult)." Error
-            Write-Host '  Common causes: Client ID/scope mismatch, Gmail API not enabled yet, or delegation still propagating (wait 5-10 min).'
-            $retry = (Read-Host '  (R)etry, choose a different (K)ey, or (Q)uit? [R]').Trim()
-            if ($retry -match '^[qQnN]') { $script:GybExitCode = 1; return }
-            if ($retry -match '^[kK]') { $saJson = Set-DomainKey -DomainProfile $domainProfile -DomainsRoot $domainsRoot }
-        }
-    } while ($testResult -ne 0 -and $attempt -eq 1)
+    if ($items -contains 'Mail') {
+        $attempt = 0
+        do {
+            $attempt++
+            $testResult = Test-GYBAuth -GybExe $GybExe -TestEmail $effectiveTest -ConfigFolder $configFolder
+            if ($testResult -ne 0 -and $attempt -eq 1) {
+                Write-Status "Test failed (exit code $testResult)." Error
+                Write-Host '  Common causes: Client ID/scope mismatch, Gmail API not enabled yet, or delegation still propagating (wait 5-10 min).'
+                $retry = (Read-Host '  (R)etry, choose a different (K)ey, or (Q)uit? [R]').Trim()
+                if ($retry -match '^[qQnN]') { $script:GybExitCode = 1; return }
+                if ($retry -match '^[kK]') { $saJson = Set-DomainKey -DomainProfile $domainProfile -DomainsRoot $domainsRoot }
+            }
+        } while ($testResult -ne 0 -and $attempt -eq 1)
 
-    if ($testResult -ne 0) {
-        Write-Status "Still failing after retry (exit code $testResult) - fix the setup above and re-run." Error
-        $script:GybExitCode = 1; return
+        if ($testResult -ne 0) {
+            Write-Status "Still failing after retry (exit code $testResult) - fix the setup above and re-run." Error
+            $script:GybExitCode = 1; return
+        }
+        Set-DomainKeyStatus -Dir $configFolder -ClientEmail $saJson.client_email
+        Write-Status "Service account confirmed working (tested against $effectiveTest)" Success
     }
-    Set-DomainKeyStatus -Dir $configFolder -ClientEmail $saJson.client_email
-    Write-Status "Service account confirmed working (tested against $effectiveTest)" Success
+    $extra = @($items | Where-Object { $_ -ne 'Mail' })
+    if ($extra.Count -gt 0) {
+        $okItems = @(Confirm-ItemAccess -Emails @($effectiveTest) -Items $extra -Key $saJson -DomainName $domainProfile.Name)
+        $items = @($items | Where-Object { $_ -eq 'Mail' -or $okItems -contains $_ })
+        if ($okItems.Count -gt 0) { Set-DomainKeyStatus -Dir $configFolder -ClientEmail $saJson.client_email }
+        if ($items.Count -eq 0) { Write-Status 'Nothing left to back up' Warn; $script:GybExitCode = 1; return }
+    }
 
     # Phase 5: run backups
-    Invoke-GYBBackups -GybExe $GybExe -MailboxList $mailboxList -BackupRoot $destination -ConfigFolder $configFolder
+    Invoke-GYBBackups -GybExe $GybExe -MailboxList $mailboxList -BackupRoot $destination -ConfigFolder $configFolder -Items $items -Key $saJson
 }
 
 function Invoke-GYBBackupMain {
@@ -3024,6 +4073,7 @@ function Invoke-GYBBackupMain {
     Set-KeepAwake $true
 
     try {
+        if ($Include) { $null = ConvertTo-ItemList $Include }
         $gybExe = Initialize-GYB
         $runMode = Resolve-RunMode
         if ($runMode -eq 'Restore') {
