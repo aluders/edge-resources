@@ -1,5 +1,5 @@
 # ============================================================================
-# yt-toolkit.ps1 v1.3
+# yt-toolkit.ps1 v1.4
 # ============================================================================
 #
 # Imports YouTube subscriptions and playlists into a Google account from a
@@ -23,7 +23,10 @@
 #      so it becomes a private playlist named "Watch later (imported)".
 #      Videos that are deleted, private or restricted are skipped and
 #      remembered in EdgeTools\yt\unavailable-videos_<email>.txt, so they
-#      aren't retried. Delete that file to try them again.
+#      aren't retried. Delete that file to try them again. "Precondition
+#      check failed" can be temporary, so it takes failures on two different
+#      days (kept in precondition-failures_<email>.txt) before a video is
+#      marked unavailable.
 #   Re-running either import after a stop picks up where it left off.
 #
 # USAGE
@@ -49,6 +52,11 @@
 #     asks you to sign in again when that happens.
 #
 # CHANGELOG (newest first)
+#   1.4  A video refused with "Precondition check failed" is only marked
+#        unavailable after failing on two different days. After the first
+#        failure it is left alone for the rest of that day. Videos already
+#        known to be unavailable are no longer retried in later playlists of
+#        the same run.
 #   1.3  Quota, rate limit and missing-channel errors are now explained in
 #        plain words while checking the account too, not only while adding.
 #        HTML is stripped from Google's messages. Videos refused with
@@ -73,7 +81,7 @@ param(
 )
 
 # ---------------------------------------------------------------- CONFIG ----
-$ScriptVersion  = '1.3'
+$ScriptVersion  = '1.4'
 $EdgeRoot       = Join-Path $env:LOCALAPPDATA 'EdgeTools'
 $DataDir        = Join-Path $EdgeRoot 'yt'
 $AccountsDir    = Join-Path $DataDir 'accounts'
@@ -382,7 +390,7 @@ function Read-TakeoutCsv([string]$Path) {
         Write-Fail 'That file has no "Channel Id" column. Use subscriptions.csv from Takeout.'
         return $null
     }
-    $seen = @{}
+    $seen = New-Object Collections.Hashtable ([StringComparer]::Ordinal)
     $list = New-Object System.Collections.Generic.List[object]
     foreach ($r in $rows) {
         $id = "$($r.'Channel Id')".Trim()
@@ -488,7 +496,7 @@ function Read-PlaylistFolder([string]$Folder) {
     foreach ($f in @(Get-ChildItem -Path $Folder -Filter '*.csv' -File | Where-Object { $_.Name -ne 'playlists.csv' })) {
         $base = ($f.BaseName -replace '-videos$', '').Trim()
         $ids = New-Object System.Collections.Generic.List[string]
-        $seen = @{}
+        $seen = New-Object Collections.Hashtable ([StringComparer]::Ordinal)
         foreach ($line in (Get-Content -Path $f.FullName)) {
             $first = $line.Split(',')[0].Trim().Trim('"')
             if ($first -cmatch '^[A-Za-z0-9_-]{11}$' -and -not $seen.ContainsKey($first)) {
@@ -545,6 +553,11 @@ function Test-VideoInPlaylist([string]$PlaylistId, [string]$VideoId) {
     return ($r.Ok -and @($r.Data.items).Count -gt 0)
 }
 
+function Save-Strikes([string]$Path, $Strikes) {
+    $lines = @($Strikes.Keys | Sort-Object | ForEach-Object { "$_,$($Strikes[$_])" })
+    [IO.File]::WriteAllLines($Path, [string[]]$lines)
+}
+
 function Read-Selection([string]$Text, [int]$Max) {
     $picked = New-Object System.Collections.Generic.List[int]
     foreach ($part in $Text.Split(',')) {
@@ -573,6 +586,17 @@ function Start-PlaylistImport($Acct) {
     $skipFile = Join-Path $DataDir "unavailable-videos_$($Acct.email).txt"
     $skip = New-Object 'System.Collections.Generic.HashSet[string]'
     if (Test-Path $skipFile) { foreach ($l in (Get-Content $skipFile)) { if ($l.Trim()) { [void]$skip.Add($l.Trim()) } } }
+
+    # Precondition failures so far: video ID -> date of the first failure
+    $strikeFile = Join-Path $DataDir "precondition-failures_$($Acct.email).txt"
+    $strikes = New-Object Collections.Hashtable ([StringComparer]::Ordinal)
+    if (Test-Path $strikeFile) {
+        foreach ($l in (Get-Content $strikeFile)) {
+            $f = $l.Trim().Split(',')
+            if ($f.Count -eq 2) { $strikes[$f[0]] = $f[1] }
+        }
+    }
+    $today = Get-Date -Format 'yyyy-MM-dd'
 
     Write-Info "Checking the account's playlists..."
     $mine = Get-MyPlaylists
@@ -611,7 +635,7 @@ function Start-PlaylistImport($Acct) {
     }
     if (-not $chosen.Count) { Write-Ok 'Those playlists are already complete.'; return }
 
-    $videos = ($chosen | ForEach-Object { $_.Todo.Count } | Measure-Object -Sum).Sum
+    $videos = @($chosen | ForEach-Object { $_.Todo } | Where-Object { $strikes[$_] -ne $today }).Count
     $newCount = @($chosen | Where-Object { -not $_.Id }).Count
     $units = ($videos + $newCount) * $QuotaPerInsert
     $days = [math]::Ceiling($units / $QuotaPerDay)
@@ -620,7 +644,7 @@ function Start-PlaylistImport($Acct) {
     $go = Read-Choice "Import into $($Acct.email)? (y/N)"
     if ($go -notmatch '^[Yy]') { Write-Info 'Cancelled.'; return }
 
-    $added = 0; $gone = 0; $failed = 0; $made = 0; $doneLists = 0; $stopped = ''
+    $added = 0; $gone = 0; $held = 0; $failed = 0; $made = 0; $doneLists = 0; $stopped = ''
     foreach ($p in $chosen) {
         Write-Host ''
         if (-not $p.Id) {
@@ -635,9 +659,11 @@ function Start-PlaylistImport($Acct) {
             Write-Ok "Created playlist $($p.Title) ($($p.Privacy))."
         }
         Write-Info "$($p.Title): adding $($p.Todo.Count) videos."
-        $pAdded = 0; $pGone = 0
+        $pAdded = 0; $pGone = 0; $pHeld = 0
         for ($i = 0; $i -lt $p.Todo.Count; $i++) {
             $vid = $p.Todo[$i]
+            if ($skip.Contains($vid)) { $pGone++; continue }
+            if ($strikes[$vid] -eq $today) { $pHeld++; continue }
             $body = @{ snippet = @{ playlistId = $p.Id; resourceId = @{ kind = 'youtube#video'; videoId = $vid } } }
             $r = Invoke-YtApi -Method Post -Uri 'https://www.googleapis.com/youtube/v3/playlistItems?part=snippet' -Body $body
             for ($retry = 1; $retry -le 2 -and -not $r.Ok -and ($r.Status -eq 409 -or $r.Message -match 'already exists'); $retry++) {
@@ -646,13 +672,25 @@ function Start-PlaylistImport($Acct) {
                 if (Test-VideoInPlaylist $p.Id $vid) { $r = [pscustomobject]@{ Ok = $true }; break }
                 $r = Invoke-YtApi -Method Post -Uri 'https://www.googleapis.com/youtube/v3/playlistItems?part=snippet' -Body $body
             }
-            if ($r.Ok) { $pAdded++; Write-Log "    added $vid" }
+            if ($r.Ok) {
+                $pAdded++
+                Write-Log "    added $vid"
+                if ($strikes.ContainsKey($vid)) { $strikes.Remove($vid); Save-Strikes $strikeFile $strikes }
+            }
             elseif ($stop = Get-StopReason $r) { $stopped = $stop; break }
             elseif ($r.Reason -match 'playlistContainsMaximumNumberOfVideos') {
                 Write-Host ''; Write-Warn "$($p.Title) is full (5,000 videos)."; break
             }
+            elseif (($r.Reason -match 'failedPrecondition' -or $r.Message -match 'Precondition check failed') -and -not $strikes.ContainsKey($vid)) {
+                $pHeld++
+                $strikes[$vid] = $today
+                Save-Strikes $strikeFile $strikes
+                Write-Log "    refused $vid ($($r.Message)), will try once more on a later day"
+            }
             elseif ($r.Status -eq 404 -or $r.Reason -match 'videoNotFound|forbidden|failedPrecondition' -or $r.Message -match 'Precondition check failed') {
                 $pGone++
+                [void]$skip.Add($vid)
+                if ($strikes.ContainsKey($vid)) { $strikes.Remove($vid); Save-Strikes $strikeFile $strikes }
                 Add-Content -Path $skipFile -Value $vid -Encoding ASCII
                 Write-Log "    unavailable $vid ($($r.Reason): $($r.Message))"
             }
@@ -660,17 +698,18 @@ function Start-PlaylistImport($Acct) {
             Write-Host ("`r    {0}/{1} done, {2} unavailable " -f ($i + 1), $p.Todo.Count, $pGone) -NoNewline
             if ($i -lt $p.Todo.Count - 1 -and $DelaySeconds -gt 0) { Start-Sleep -Seconds $DelaySeconds }
         }
-        if ($p.Todo.Count) { Write-Host '' }
-        $added += $pAdded; $gone += $pGone
+        if ($p.Todo.Count) { Write-Host ("`r    {0}/{1} done, {2} unavailable " -f $i, $p.Todo.Count, $pGone) }
+        $added += $pAdded; $gone += $pGone; $held += $pHeld
         if ($stopped) { break }
         $doneLists++
-        Write-Ok "$($p.Title): added $pAdded$(if ($pGone) { ", $pGone unavailable (deleted, private or restricted)" })."
+        Write-Ok "$($p.Title): added $pAdded$(if ($pGone) { ", $pGone unavailable (deleted, private or restricted)" })$(if ($pHeld) { ", $pHeld refused, to retry on a later day" })."
     }
 
     Write-Host ''
     if ($stopped) { Write-Warn $stopped }
-    Write-Info "Playlists created $made, finished $doneLists of $($chosen.Count). Videos added $added, unavailable $gone, failed $failed."
+    Write-Info "Playlists created $made, finished $doneLists of $($chosen.Count). Videos added $added, unavailable $gone, to retry later $held, failed $failed."
     if ($stopped -or $failed) { Write-Info 'Running the playlist import again only adds what is still missing.' }
+    elseif ($held) { Write-Info 'Run the import again tomorrow or later to retry the refused videos.' }
     else { Write-Ok 'Playlist import finished.' }
 }
 
