@@ -1,9 +1,9 @@
 # ============================================================================
-# yt-toolkit.ps1 v1.0
+# yt-toolkit.ps1 v1.1
 # ============================================================================
 #
-# Imports YouTube subscriptions into a Google account from a Takeout
-# subscriptions.csv, using the YouTube Data API v3.
+# Imports YouTube subscriptions and playlists into a Google account from a
+# Google Takeout export, using the YouTube Data API v3.
 #
 # HOW IT WORKS
 #   1. Finds the OAuth client (client_secrets.json). Uses the one already
@@ -13,29 +13,45 @@
 #      browser and catches Google's reply on a local loopback port. The
 #      sign-in is saved (DPAPI-protected, this Windows user only) under
 #      EdgeTools\yt\accounts.
-#   3. Reads the channel IDs from the CSV, lists what the account is already
-#      subscribed to, and only adds the missing ones. Re-running after a stop
-#      picks up where it left off.
+#   3. Subscriptions: reads the channel IDs from subscriptions.csv, lists
+#      what the account already follows, and only adds the missing ones.
+#   4. Playlists: reads a Takeout "playlists" folder (playlists.csv plus one
+#      <name>-videos.csv per playlist). Creates each playlist with its
+#      original title, description and privacy unless one with that title
+#      already exists, then adds the missing videos in their original order.
+#      Smallest playlists go first. Watch later can't be written by the API,
+#      so it becomes a private playlist named "Watch later (imported)".
+#      Videos that are deleted or private are skipped and remembered, so they
+#      aren't retried.
+#   Re-running either import after a stop picks up where it left off.
 #
 # USAGE
 #   irm yt.vcc.net | iex
 #   & ([scriptblock]::Create((irm yt.vcc.net))) -CsvPath C:\path\subscriptions.csv
+#   & ([scriptblock]::Create((irm yt.vcc.net))) -PlaylistFolder C:\path\playlists
 #
 # PARAMETERS
-#   -CsvPath        Takeout subscriptions.csv (asked for if not given)
-#   -DelaySeconds   Pause between subscriptions (default 3)
+#   -CsvPath          Takeout subscriptions.csv (asked for if not given)
+#   -PlaylistFolder   Takeout playlists folder (asked for if not given)
+#   -DelaySeconds     Pause between additions (default 3)
 #
 # NOTES
 #   - Needs the YouTube Data API v3 enabled in the Cloud project, and the
 #     account listed as a test user while the app is in Testing mode.
-#   - Each subscription costs 50 of the project's 10,000 daily quota units,
-#     so about 195 fit in one day. Quota resets at midnight Pacific.
+#   - Each subscription, new playlist and playlist video costs 50 of the
+#     project's 10,000 daily quota units, so about 195 fit in one day. Quota
+#     resets at midnight Pacific. A large playlist folder takes several days
+#     of runs.
 #   - YouTube may refuse with "too many recent subscriptions". The script
 #     stops there; run it again in a few hours.
 #   - Sign-ins for an app in Testing mode expire after 7 days. The script
 #     asks you to sign in again when that happens.
 #
 # CHANGELOG (newest first)
+#   1.1  New menu option: import playlists from a Takeout playlists folder,
+#        smallest first, keeping title, description, privacy and video order.
+#        Watch later becomes "Watch later (imported)". Unavailable videos are
+#        skipped and remembered per account.
 #   1.0  First version: import subscriptions from a Takeout CSV, skipping
 #        channels the account already follows.
 #
@@ -43,11 +59,12 @@
 
 param(
     [string]$CsvPath,
+    [string]$PlaylistFolder,
     [int]$DelaySeconds = 3
 )
 
 # ---------------------------------------------------------------- CONFIG ----
-$ScriptVersion  = '1.0'
+$ScriptVersion  = '1.1'
 $EdgeRoot       = Join-Path $env:LOCALAPPDATA 'EdgeTools'
 $DataDir        = Join-Path $EdgeRoot 'yt'
 $AccountsDir    = Join-Path $DataDir 'accounts'
@@ -79,7 +96,7 @@ function Show-Header {
     Write-Host ''
     Write-Host $bar -ForegroundColor DarkCyan
     Write-Host "  YT TOOLKIT v$ScriptVersion" -ForegroundColor Cyan
-    Write-Host '  YouTube subscription import' -ForegroundColor Gray
+    Write-Host '  YouTube subscription and playlist import' -ForegroundColor Gray
     Write-Host $bar -ForegroundColor DarkCyan
     Write-Host ''
 }
@@ -313,6 +330,22 @@ function Invoke-YtApi([string]$Method, [string]$Uri, $Body) {
     }
 }
 
+function Get-StopReason($R) {
+    if ($R.Reason -match 'quotaExceeded|dailyLimitExceeded') {
+        return 'The project hit its daily YouTube quota. Run again after midnight Pacific to continue.'
+    }
+    if ($R.Reason -match 'subscriberNotFound|youtubeSignupRequired|channelNotFound') {
+        return 'This account has no YouTube channel yet. Sign in at youtube.com once, create the channel, then run again.'
+    }
+    if ($R.Message -match 'Too many recent' -or $R.Reason -match 'rateLimitExceeded') {
+        return 'YouTube is limiting new additions for now. Run again in a few hours to continue.'
+    }
+    if ($R.Status -eq 401 -or $R.Reason -match 'insufficientPermissions') {
+        return "Google refused the sign-in: $($R.Message)"
+    }
+    return ''
+}
+
 function Get-CurrentSubscriptions {
     $ids = New-Object 'System.Collections.Generic.HashSet[string]'
     $page = ''
@@ -384,22 +417,11 @@ function Start-Import($Acct) {
 
         if ($r.Ok) { $added++; Write-Ok $label }
         elseif ($r.Reason -eq 'subscriptionDuplicate') { $dupes++; Write-Info "$label already followed." }
-        elseif ($r.Reason -match 'quotaExceeded|dailyLimitExceeded') {
-            $stopped = 'The project hit its daily YouTube quota. Run again after midnight Pacific to finish.'
-        }
-        elseif ($r.Reason -eq 'subscriberNotFound') {
-            $stopped = 'This account has no YouTube channel yet. Sign in at youtube.com once, create the channel, then run again.'
-        }
-        elseif ($r.Message -match 'Too many recent subscriptions') {
-            $stopped = 'YouTube is limiting new subscriptions for now. Run again in a few hours to finish.'
-        }
+        elseif ($stop = Get-StopReason $r) { $stopped = $stop }
         elseif ($r.Message -match 'maximum number of subscriptions') {
             $stopped = 'The account has reached the YouTube subscription limit.'
         }
         elseif ($r.Status -eq 404) { $gone++; Write-Warn "$label skipped: channel no longer exists ($($ch.Id))." }
-        elseif ($r.Status -eq 403 -and $r.Reason -match 'forbidden|insufficientPermissions') {
-            $stopped = "Google refused the request: $($r.Message)"
-        }
         else { $failed++; Write-Fail "$label failed: $($r.Message)" }
 
         if ($stopped) { break }
@@ -412,6 +434,219 @@ function Start-Import($Acct) {
     Write-Info "Added $added, already followed $dupes, channel gone $gone, failed $failed, not tried $left."
     if (-not $stopped -and -not $failed) { Write-Ok 'Import finished.' }
     elseif ($left -or $failed) { Write-Info 'Running the import again only tries the channels still missing.' }
+}
+
+# -------------------------------------------------------------- Playlists ----
+
+function Get-CleanText([string]$Text, [int]$Max) {
+    $t = ($Text -replace '[<>]', '').Trim()
+    if ($t.Length -gt $Max) { $t = $t.Substring(0, $Max) }
+    return $t
+}
+
+function Read-PlaylistFolder([string]$Folder) {
+    $meta = @{}
+    $metaFile = Join-Path $Folder 'playlists.csv'
+    if (Test-Path $metaFile) {
+        $rows = @(Import-Csv $metaFile)
+        if ($rows.Count) {
+            $names = $rows[0].PSObject.Properties.Name
+            $tCol = $names | Where-Object { $_ -match 'title' -and $_ -notmatch 'language' } | Select-Object -First 1
+            $dCol = $names | Where-Object { $_ -match 'description' -and $_ -notmatch 'language' } | Select-Object -First 1
+            $vCol = $names | Where-Object { $_ -match 'visibility|privacy' } | Select-Object -First 1
+            if ($tCol) {
+                foreach ($r in $rows) {
+                    $t = "$($r.$tCol)".Trim()
+                    if (-not $t) { continue }
+                    $meta[$t.ToLowerInvariant()] = [pscustomobject]@{
+                        Title       = $t
+                        Description = $(if ($dCol) { "$($r.$dCol)" } else { '' })
+                        Privacy     = $(if ($vCol) { "$($r.$vCol)".Trim().ToLowerInvariant() } else { '' })
+                    }
+                }
+            }
+        }
+    } else {
+        Write-Warn 'No playlists.csv in that folder. Titles come from the file names and playlists are made private.'
+    }
+
+    $list = New-Object System.Collections.Generic.List[object]
+    foreach ($f in @(Get-ChildItem -Path $Folder -Filter '*.csv' -File | Where-Object { $_.Name -ne 'playlists.csv' })) {
+        $base = ($f.BaseName -replace '-videos$', '').Trim()
+        $ids = New-Object System.Collections.Generic.List[string]
+        $seen = @{}
+        foreach ($line in (Get-Content -Path $f.FullName)) {
+            $first = $line.Split(',')[0].Trim().Trim('"')
+            if ($first -cmatch '^[A-Za-z0-9_-]{11}$' -and -not $seen.ContainsKey($first)) {
+                $seen[$first] = $true
+                $ids.Add($first)
+            }
+        }
+        $m = $meta[$base.ToLowerInvariant()]
+        $title = if ($m) { $m.Title } else { $base }
+        $desc = if ($m) { $m.Description } else { '' }
+        $privacy = if ($m -and $m.Privacy -in @('public', 'unlisted', 'private')) { $m.Privacy } else { 'private' }
+        if ($base -match '^watch later$') { $title = 'Watch later (imported)'; $privacy = 'private' }
+        $list.Add([pscustomobject]@{
+            Title = (Get-CleanText $title 150); Description = (Get-CleanText $desc 5000); Privacy = $privacy
+            Videos = $ids; Id = ''; Todo = @()
+        })
+    }
+    return ,$list
+}
+
+function Get-MyPlaylists {
+    $map = @{}
+    $page = ''
+    do {
+        $uri = 'https://www.googleapis.com/youtube/v3/playlists?part=snippet&mine=true&maxResults=50'
+        if ($page) { $uri += "&pageToken=$page" }
+        $r = Invoke-YtApi -Method Get -Uri $uri
+        if (-not $r.Ok) { Write-Fail "Could not list the account's playlists: $($r.Message)"; return $null }
+        foreach ($it in $r.Data.items) {
+            $k = "$($it.snippet.title)".Trim().ToLowerInvariant()
+            if (-not $map.ContainsKey($k)) { $map[$k] = $it.id }
+        }
+        $page = $r.Data.nextPageToken
+    } while ($page)
+    return $map
+}
+
+function Get-PlaylistVideoIds([string]$PlaylistId) {
+    $ids = New-Object 'System.Collections.Generic.HashSet[string]'
+    $page = ''
+    do {
+        $uri = "https://www.googleapis.com/youtube/v3/playlistItems?part=contentDetails&maxResults=50&playlistId=$PlaylistId"
+        if ($page) { $uri += "&pageToken=$page" }
+        $r = Invoke-YtApi -Method Get -Uri $uri
+        if (-not $r.Ok) { Write-Fail "Could not list a playlist's videos: $($r.Message)"; return $null }
+        foreach ($it in $r.Data.items) { [void]$ids.Add($it.contentDetails.videoId) }
+        $page = $r.Data.nextPageToken
+    } while ($page)
+    return ,$ids
+}
+
+function Read-Selection([string]$Text, [int]$Max) {
+    $picked = New-Object System.Collections.Generic.List[int]
+    foreach ($part in $Text.Split(',')) {
+        $p = $part.Trim()
+        if ($p -match '^(\d+)-(\d+)$') { $from = [int]$Matches[1]; $to = [int]$Matches[2] }
+        elseif ($p -match '^\d+$') { $from = [int]$p; $to = [int]$p }
+        else { return $null }
+        if ($from -lt 1 -or $to -gt $Max -or $from -gt $to) { return $null }
+        for ($i = $from; $i -le $to; $i++) { if (-not $picked.Contains($i)) { $picked.Add($i) } }
+    }
+    return ,$picked
+}
+
+function Start-PlaylistImport($Acct) {
+    $folder = $PlaylistFolder
+    while (-not $folder) {
+        $folder = (Read-Host 'Path to the Takeout playlists folder (drag the folder here)').Trim().Trim('"').Trim("'")
+        if ($folder -and -not (Test-Path $folder -PathType Container)) { Write-Warn 'Folder not found.'; $folder = '' }
+    }
+    if (-not (Test-Path $folder -PathType Container)) { Write-Fail "Folder not found: $folder"; return }
+
+    $pls = Read-PlaylistFolder $folder
+    if (-not $pls.Count) { Write-Fail 'No playlist CSV files in that folder.'; return }
+    Write-Info "$($pls.Count) playlists in the folder."
+
+    $skipFile = Join-Path $DataDir "unavailable-videos_$($Acct.email).txt"
+    $skip = New-Object 'System.Collections.Generic.HashSet[string]'
+    if (Test-Path $skipFile) { foreach ($l in (Get-Content $skipFile)) { if ($l.Trim()) { [void]$skip.Add($l.Trim()) } } }
+
+    Write-Info "Checking the account's playlists..."
+    $mine = Get-MyPlaylists
+    if ($null -eq $mine) { return }
+    foreach ($p in $pls) {
+        $have = $null
+        $key = $p.Title.ToLowerInvariant()
+        if ($mine.ContainsKey($key)) {
+            $p.Id = $mine[$key]
+            $have = Get-PlaylistVideoIds $p.Id
+            if ($null -eq $have) { return }
+        }
+        $p.Todo = @($p.Videos | Where-Object { -not $skip.Contains($_) -and -not ($have -and $have.Contains($_)) })
+    }
+
+    $pls = @($pls | Sort-Object { $_.Videos.Count }, Title)
+    Write-Host ''
+    Write-Host 'Playlists, smallest first:' -ForegroundColor White
+    for ($i = 0; $i -lt $pls.Count; $i++) {
+        $p = $pls[$i]
+        $status = if (-not $p.Id) { "new, $($p.Todo.Count) to add" } elseif ($p.Todo.Count) { "$($p.Todo.Count) to add" } else { 'done' }
+        $name = if ($p.Title.Length -gt 44) { $p.Title.Substring(0, 41) + '...' } else { $p.Title }
+        $color = if ($status -eq 'done') { 'DarkGray' } else { 'Gray' }
+        Write-Host ("  {0,2}) {1,-44} {2,5} videos  {3}" -f ($i + 1), $name, $p.Videos.Count, $status) -ForegroundColor $color
+    }
+    $pending = @($pls | Where-Object { -not $_.Id -or $_.Todo.Count })
+    if (-not $pending.Count) { Write-Ok 'Nothing to add. Every playlist is already complete.'; return }
+
+    Write-Host ''
+    while ($true) {
+        $sel = Read-Choice 'Enter for all unfinished playlists, or numbers like 1,3-5'
+        if (-not $sel) { $chosen = $pending; break }
+        $nums = Read-Selection $sel $pls.Count
+        if ($nums) { $chosen = @($nums | Sort-Object | ForEach-Object { $pls[$_ - 1] } | Where-Object { -not $_.Id -or $_.Todo.Count }); break }
+        Write-Warn 'Use numbers from the list, like 1,3-5.'
+    }
+    if (-not $chosen.Count) { Write-Ok 'Those playlists are already complete.'; return }
+
+    $videos = ($chosen | ForEach-Object { $_.Todo.Count } | Measure-Object -Sum).Sum
+    $newCount = @($chosen | Where-Object { -not $_.Id }).Count
+    $units = ($videos + $newCount) * $QuotaPerInsert
+    $days = [math]::Ceiling($units / $QuotaPerDay)
+    Write-Info "$($chosen.Count) playlists ($newCount new), $videos videos to add, about $units quota units."
+    if ($days -gt 1) { Write-Warn "That's about $days days of quota. Run this again each day after midnight Pacific until it's done." }
+    $go = Read-Choice "Import into $($Acct.email)? (y/N)"
+    if ($go -notmatch '^[Yy]') { Write-Info 'Cancelled.'; return }
+
+    $added = 0; $gone = 0; $failed = 0; $made = 0; $doneLists = 0; $stopped = ''
+    foreach ($p in $chosen) {
+        Write-Host ''
+        if (-not $p.Id) {
+            $body = @{ snippet = @{ title = $p.Title; description = $p.Description }; status = @{ privacyStatus = $p.Privacy } }
+            $r = Invoke-YtApi -Method Post -Uri 'https://www.googleapis.com/youtube/v3/playlists?part=snippet,status' -Body $body
+            if (-not $r.Ok) {
+                $stopped = Get-StopReason $r
+                if ($stopped) { break }
+                $failed++; Write-Fail "Could not create playlist $($p.Title): $($r.Message)"; continue
+            }
+            $p.Id = $r.Data.id; $made++
+            Write-Ok "Created playlist $($p.Title) ($($p.Privacy))."
+        }
+        Write-Info "$($p.Title): adding $($p.Todo.Count) videos."
+        $pAdded = 0; $pGone = 0
+        for ($i = 0; $i -lt $p.Todo.Count; $i++) {
+            $vid = $p.Todo[$i]
+            $body = @{ snippet = @{ playlistId = $p.Id; resourceId = @{ kind = 'youtube#video'; videoId = $vid } } }
+            $r = Invoke-YtApi -Method Post -Uri 'https://www.googleapis.com/youtube/v3/playlistItems?part=snippet' -Body $body
+            if ($r.Ok) { $pAdded++; Write-Log "    added $vid" }
+            elseif ($stop = Get-StopReason $r) { $stopped = $stop; break }
+            elseif ($r.Reason -match 'playlistContainsMaximumNumberOfVideos') {
+                Write-Host ''; Write-Warn "$($p.Title) is full (5,000 videos)."; break
+            }
+            elseif ($r.Status -eq 404 -or $r.Reason -match 'videoNotFound|forbidden') {
+                $pGone++
+                Add-Content -Path $skipFile -Value $vid -Encoding ASCII
+                Write-Log "    unavailable $vid ($($r.Reason))"
+            }
+            else { $failed++; Write-Host ''; Write-Fail "Video $vid failed: $($r.Message)" }
+            Write-Host ("`r    {0}/{1} done, {2} unavailable " -f ($i + 1), $p.Todo.Count, $pGone) -NoNewline
+            if ($i -lt $p.Todo.Count - 1 -and $DelaySeconds -gt 0) { Start-Sleep -Seconds $DelaySeconds }
+        }
+        if ($p.Todo.Count) { Write-Host '' }
+        $added += $pAdded; $gone += $pGone
+        if ($stopped) { break }
+        $doneLists++
+        Write-Ok "$($p.Title): added $pAdded$(if ($pGone) { ", $pGone unavailable (deleted or private)" })."
+    }
+
+    Write-Host ''
+    if ($stopped) { Write-Warn $stopped }
+    Write-Info "Playlists created $made, finished $doneLists of $($chosen.Count). Videos added $added, unavailable $gone, failed $failed."
+    if ($stopped -or $failed) { Write-Info 'Running the playlist import again only adds what is still missing.' }
+    else { Write-Ok 'Playlist import finished.' }
 }
 
 # ------------------------------------------------------------------ Main ----
@@ -432,8 +667,19 @@ function Invoke-Main {
     if (-not $acct) { return }
     Write-Host ''
 
-    Start-Import $acct
-    Write-Host ''
+    while ($true) {
+        Write-Host 'What to import:' -ForegroundColor White
+        Write-Host '  1) Subscriptions (subscriptions.csv)'
+        Write-Host '  2) Playlists (Takeout playlists folder)'
+        Write-Host '  Q) Quit' -ForegroundColor White
+        $c = Read-Choice
+        Write-Host ''
+        if ($c -eq '1') { Start-Import $acct }
+        elseif ($c -eq '2') { Start-PlaylistImport $acct }
+        elseif ($c -match '^[Qq]$') { break }
+        else { Write-Warn 'Not an option.'; continue }
+        Write-Host ''
+    }
     Write-Info "Log: $script:LogFile"
 }
 
