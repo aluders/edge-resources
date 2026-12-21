@@ -1,5 +1,5 @@
 # ============================================================================
-# yt-toolkit.ps1 v1.2
+# yt-toolkit.ps1 v1.3
 # ============================================================================
 #
 # Imports YouTube subscriptions and playlists into a Google account from a
@@ -21,8 +21,9 @@
 #      already exists, then adds the missing videos in their original order.
 #      Smallest playlists go first. Watch later can't be written by the API,
 #      so it becomes a private playlist named "Watch later (imported)".
-#      Videos that are deleted or private are skipped and remembered, so they
-#      aren't retried.
+#      Videos that are deleted, private or restricted are skipped and
+#      remembered in EdgeTools\yt\unavailable-videos_<email>.txt, so they
+#      aren't retried. Delete that file to try them again.
 #   Re-running either import after a stop picks up where it left off.
 #
 # USAGE
@@ -48,6 +49,11 @@
 #     asks you to sign in again when that happens.
 #
 # CHANGELOG (newest first)
+#   1.3  Quota, rate limit and missing-channel errors are now explained in
+#        plain words while checking the account too, not only while adding.
+#        HTML is stripped from Google's messages. Videos refused with
+#        "Precondition check failed" are skipped and remembered as
+#        unavailable.
 #   1.2  When YouTube answers "Requested entity already exists" (it does this
 #        on new playlists), wait, check whether the video went in, and add it
 #        again only if it didn't.
@@ -67,7 +73,7 @@ param(
 )
 
 # ---------------------------------------------------------------- CONFIG ----
-$ScriptVersion  = '1.2'
+$ScriptVersion  = '1.3'
 $EdgeRoot       = Join-Path $env:LOCALAPPDATA 'EdgeTools'
 $DataDir        = Join-Path $EdgeRoot 'yt'
 $AccountsDir    = Join-Path $DataDir 'accounts'
@@ -324,7 +330,7 @@ function Invoke-YtApi([string]$Method, [string]$Uri, $Body) {
                 try {
                     $e = ($text | ConvertFrom-Json).error
                     if ($e.errors) { $reason = $e.errors[0].reason }
-                    if ($e.message) { $message = $e.message }
+                    if ($e.message) { $message = [Net.WebUtility]::HtmlDecode(($e.message -replace '<[^>]+>', '')) }
                 } catch {}
             }
             if ($status -eq 401 -and $try -eq 1 -and (Update-AccessToken $script:Session)) { continue }
@@ -349,6 +355,11 @@ function Get-StopReason($R) {
     return ''
 }
 
+function Write-ListError([string]$What, $R) {
+    $stop = Get-StopReason $R
+    if ($stop) { Write-Warn $stop } else { Write-Fail "Could not list ${What}: $($R.Message)" }
+}
+
 function Get-CurrentSubscriptions {
     $ids = New-Object 'System.Collections.Generic.HashSet[string]'
     $page = ''
@@ -356,7 +367,7 @@ function Get-CurrentSubscriptions {
         $uri = 'https://www.googleapis.com/youtube/v3/subscriptions?part=snippet&mine=true&maxResults=50'
         if ($page) { $uri += "&pageToken=$page" }
         $r = Invoke-YtApi -Method Get -Uri $uri
-        if (-not $r.Ok) { Write-Fail "Could not list current subscriptions: $($r.Message)"; return $null }
+        if (-not $r.Ok) { Write-ListError 'current subscriptions' $r; return $null }
         foreach ($it in $r.Data.items) { [void]$ids.Add($it.snippet.resourceId.channelId) }
         $page = $r.Data.nextPageToken
     } while ($page)
@@ -505,7 +516,7 @@ function Get-MyPlaylists {
         $uri = 'https://www.googleapis.com/youtube/v3/playlists?part=snippet&mine=true&maxResults=50'
         if ($page) { $uri += "&pageToken=$page" }
         $r = Invoke-YtApi -Method Get -Uri $uri
-        if (-not $r.Ok) { Write-Fail "Could not list the account's playlists: $($r.Message)"; return $null }
+        if (-not $r.Ok) { Write-ListError "the account's playlists" $r; return $null }
         foreach ($it in $r.Data.items) {
             $k = "$($it.snippet.title)".Trim().ToLowerInvariant()
             if (-not $map.ContainsKey($k)) { $map[$k] = $it.id }
@@ -522,7 +533,7 @@ function Get-PlaylistVideoIds([string]$PlaylistId) {
         $uri = "https://www.googleapis.com/youtube/v3/playlistItems?part=contentDetails&maxResults=50&playlistId=$PlaylistId"
         if ($page) { $uri += "&pageToken=$page" }
         $r = Invoke-YtApi -Method Get -Uri $uri
-        if (-not $r.Ok) { Write-Fail "Could not list a playlist's videos: $($r.Message)"; return $null }
+        if (-not $r.Ok) { Write-ListError "a playlist's videos" $r; return $null }
         foreach ($it in $r.Data.items) { [void]$ids.Add($it.contentDetails.videoId) }
         $page = $r.Data.nextPageToken
     } while ($page)
@@ -640,10 +651,10 @@ function Start-PlaylistImport($Acct) {
             elseif ($r.Reason -match 'playlistContainsMaximumNumberOfVideos') {
                 Write-Host ''; Write-Warn "$($p.Title) is full (5,000 videos)."; break
             }
-            elseif ($r.Status -eq 404 -or $r.Reason -match 'videoNotFound|forbidden') {
+            elseif ($r.Status -eq 404 -or $r.Reason -match 'videoNotFound|forbidden|failedPrecondition' -or $r.Message -match 'Precondition check failed') {
                 $pGone++
                 Add-Content -Path $skipFile -Value $vid -Encoding ASCII
-                Write-Log "    unavailable $vid ($($r.Reason))"
+                Write-Log "    unavailable $vid ($($r.Reason): $($r.Message))"
             }
             else { $failed++; Write-Host ''; Write-Fail "Video $vid failed: $($r.Message)" }
             Write-Host ("`r    {0}/{1} done, {2} unavailable " -f ($i + 1), $p.Todo.Count, $pGone) -NoNewline
@@ -653,7 +664,7 @@ function Start-PlaylistImport($Acct) {
         $added += $pAdded; $gone += $pGone
         if ($stopped) { break }
         $doneLists++
-        Write-Ok "$($p.Title): added $pAdded$(if ($pGone) { ", $pGone unavailable (deleted or private)" })."
+        Write-Ok "$($p.Title): added $pAdded$(if ($pGone) { ", $pGone unavailable (deleted, private or restricted)" })."
     }
 
     Write-Host ''
