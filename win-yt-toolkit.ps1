@@ -1,5 +1,5 @@
 # ============================================================================
-# yt-toolkit.ps1 v1.1
+# yt-toolkit.ps1 v1.2
 # ============================================================================
 #
 # Imports YouTube subscriptions and playlists into a Google account from a
@@ -48,6 +48,9 @@
 #     asks you to sign in again when that happens.
 #
 # CHANGELOG (newest first)
+#   1.2  When YouTube answers "Requested entity already exists" (it does this
+#        on new playlists), wait, check whether the video went in, and add it
+#        again only if it didn't.
 #   1.1  New menu option: import playlists from a Takeout playlists folder,
 #        smallest first, keeping title, description, privacy and video order.
 #        Watch later becomes "Watch later (imported)". Unavailable videos are
@@ -64,7 +67,7 @@ param(
 )
 
 # ---------------------------------------------------------------- CONFIG ----
-$ScriptVersion  = '1.1'
+$ScriptVersion  = '1.2'
 $EdgeRoot       = Join-Path $env:LOCALAPPDATA 'EdgeTools'
 $DataDir        = Join-Path $EdgeRoot 'yt'
 $AccountsDir    = Join-Path $DataDir 'accounts'
@@ -526,6 +529,11 @@ function Get-PlaylistVideoIds([string]$PlaylistId) {
     return ,$ids
 }
 
+function Test-VideoInPlaylist([string]$PlaylistId, [string]$VideoId) {
+    $r = Invoke-YtApi -Method Get -Uri "https://www.googleapis.com/youtube/v3/playlistItems?part=id&maxResults=1&playlistId=$PlaylistId&videoId=$VideoId"
+    return ($r.Ok -and @($r.Data.items).Count -gt 0)
+}
+
 function Read-Selection([string]$Text, [int]$Max) {
     $picked = New-Object System.Collections.Generic.List[int]
     foreach ($part in $Text.Split(',')) {
@@ -621,6 +629,12 @@ function Start-PlaylistImport($Acct) {
             $vid = $p.Todo[$i]
             $body = @{ snippet = @{ playlistId = $p.Id; resourceId = @{ kind = 'youtube#video'; videoId = $vid } } }
             $r = Invoke-YtApi -Method Post -Uri 'https://www.googleapis.com/youtube/v3/playlistItems?part=snippet' -Body $body
+            for ($retry = 1; $retry -le 2 -and -not $r.Ok -and ($r.Status -eq 409 -or $r.Message -match 'already exists'); $retry++) {
+                Write-Log "    $vid got 'already exists', checking (try $retry)"
+                Start-Sleep -Seconds 5
+                if (Test-VideoInPlaylist $p.Id $vid) { $r = [pscustomobject]@{ Ok = $true }; break }
+                $r = Invoke-YtApi -Method Post -Uri 'https://www.googleapis.com/youtube/v3/playlistItems?part=snippet' -Body $body
+            }
             if ($r.Ok) { $pAdded++; Write-Log "    added $vid" }
             elseif ($stop = Get-StopReason $r) { $stopped = $stop; break }
             elseif ($r.Reason -match 'playlistContainsMaximumNumberOfVideos') {
