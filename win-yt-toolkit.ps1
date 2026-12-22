@@ -1,5 +1,5 @@
 # ============================================================================
-# yt-toolkit.ps1 v1.4
+# yt-toolkit.ps1 v1.5
 # ============================================================================
 #
 # Imports YouTube subscriptions and playlists into a Google account from a
@@ -33,8 +33,16 @@
 #   irm yt.vcc.net | iex
 #   & ([scriptblock]::Create((irm yt.vcc.net))) -CsvPath C:\path\subscriptions.csv
 #   & ([scriptblock]::Create((irm yt.vcc.net))) -PlaylistFolder C:\path\playlists
+#   Unattended:
+#   & ([scriptblock]::Create((irm yt.vcc.net))) -Account name@gmail.com `
+#       -Import Playlists -PlaylistFolder C:\path\playlists -Yes
 #
 # PARAMETERS
+#   -Account          Saved sign-in to use, by email (skips the account menu)
+#   -Import           Subscriptions or Playlists (skips the import menu and
+#                     exits when done)
+#   -Yes              No prompts: imports everything unfinished. Needs
+#                     -Account, -Import and the matching path
 #   -CsvPath          Takeout subscriptions.csv (asked for if not given)
 #   -PlaylistFolder   Takeout playlists folder (asked for if not given)
 #   -DelaySeconds     Pause between additions (default 3)
@@ -52,6 +60,9 @@
 #     asks you to sign in again when that happens.
 #
 # CHANGELOG (newest first)
+#   1.5  New flags -Account, -Import and -Yes, so an import can run without
+#        any prompts, for example from Task Scheduler. With -Yes, a sign-in
+#        that no longer works stops the script instead of opening a browser.
 #   1.4  A video refused with "Precondition check failed" is only marked
 #        unavailable after failing on two different days. After the first
 #        failure it is left alone for the rest of that day. Videos already
@@ -77,11 +88,14 @@
 param(
     [string]$CsvPath,
     [string]$PlaylistFolder,
+    [string]$Account,
+    [string]$Import,
+    [switch]$Yes,
     [int]$DelaySeconds = 3
 )
 
 # ---------------------------------------------------------------- CONFIG ----
-$ScriptVersion  = '1.4'
+$ScriptVersion  = '1.5'
 $EdgeRoot       = Join-Path $env:LOCALAPPDATA 'EdgeTools'
 $DataDir        = Join-Path $EdgeRoot 'yt'
 $AccountsDir    = Join-Path $DataDir 'accounts'
@@ -152,6 +166,7 @@ function Get-OAuthClient {
         Write-Info 'Using the OAuth client saved by gyb-toolkit.'
     }
     if (-not (Test-Path $ClientFile)) {
+        if ($Yes) { Write-Fail 'No OAuth client saved yet. Run yt-toolkit without -Yes once to set it up.'; return $null }
         Write-Warn 'No OAuth client found. Enter the Desktop client from your Cloud project.'
         $id     = (Read-Host 'Client ID').Trim()
         $secret = (Read-Host 'Client secret').Trim()
@@ -272,7 +287,11 @@ function Update-AccessToken($Acct) {
             refresh_token = $Acct.refresh_token; grant_type = 'refresh_token' }
         $Acct.access_token = $tok.access_token
         return $true
-    } catch { return $false }
+    } catch {
+        $script:TokenError = $_.Exception.Message
+        if ($_.ErrorDetails -and $_.ErrorDetails.Message) { $script:TokenError = $_.ErrorDetails.Message -replace '\s+', ' ' }
+        return $false
+    }
 }
 
 function Open-SavedAccount([string]$Path, $Client) {
@@ -282,9 +301,24 @@ function Open-SavedAccount([string]$Path, $Client) {
                                    access_token = $null; client = $Client }
     } catch { Write-Fail "Could not read the saved sign-in for $(Split-Path $Path -Leaf)."; return $null }
     if (Update-AccessToken $acct) { Write-Ok "Signed in as $($acct.email)."; return $acct }
+    if ($Yes) {
+        Write-Fail "The saved sign-in for $($acct.email) did not work: $script:TokenError"
+        Write-Warn 'If it has expired (Testing-mode sign-ins last 7 days), run yt-toolkit without -Yes and sign in again.'
+        return $null
+    }
     Write-Warn "The saved sign-in for $($acct.email) has expired (Testing-mode sign-ins last 7 days)."
     Write-Info 'Sign in again.'
     return (New-SignIn $Client)
+}
+
+function Get-NamedAccount([string]$Email, $Client) {
+    $file = @(Get-ChildItem $AccountsDir -Filter '*.json' -ErrorAction SilentlyContinue | Where-Object { $_.BaseName -eq $Email })
+    if (-not $file.Count) { Write-Fail "No saved sign-in for $Email. Run yt-toolkit without flags and sign in first."; return $null }
+    $a = Open-SavedAccount $file[0].FullName $Client
+    if (-not $a) { return $null }
+    if ($a.email -ne $Email) { Write-Fail "Signed in as $($a.email), not $Email. Nothing was imported."; return $null }
+    $script:Session = $a
+    return $a
 }
 
 function Select-Account($Client) {
@@ -427,7 +461,7 @@ function Start-Import($Acct) {
     if ($units -gt ($QuotaPerDay - 500)) {
         Write-Warn 'That may run past the daily quota. If it stops, run again after midnight Pacific to finish.'
     }
-    $go = Read-Choice "Subscribe $($Acct.email) to $($todo.Count) channels? (y/N)"
+    $go = if ($Yes) { 'y' } else { Read-Choice "Subscribe $($Acct.email) to $($todo.Count) channels? (y/N)" }
     if ($go -notmatch '^[Yy]') { Write-Info 'Cancelled.'; return }
 
     $added = 0; $dupes = 0; $gone = 0; $failed = 0; $stopped = ''
@@ -627,7 +661,7 @@ function Start-PlaylistImport($Acct) {
 
     Write-Host ''
     while ($true) {
-        $sel = Read-Choice 'Enter for all unfinished playlists, or numbers like 1,3-5'
+        $sel = if ($Yes) { '' } else { Read-Choice 'Enter for all unfinished playlists, or numbers like 1,3-5' }
         if (-not $sel) { $chosen = $pending; break }
         $nums = Read-Selection $sel $pls.Count
         if ($nums) { $chosen = @($nums | Sort-Object | ForEach-Object { $pls[$_ - 1] } | Where-Object { -not $_.Id -or $_.Todo.Count }); break }
@@ -641,7 +675,7 @@ function Start-PlaylistImport($Acct) {
     $days = [math]::Ceiling($units / $QuotaPerDay)
     Write-Info "$($chosen.Count) playlists ($newCount new), $videos videos to add, about $units quota units."
     if ($days -gt 1) { Write-Warn "That's about $days days of quota. Run this again each day after midnight Pacific until it's done." }
-    $go = Read-Choice "Import into $($Acct.email)? (y/N)"
+    $go = if ($Yes) { 'y' } else { Read-Choice "Import into $($Acct.email)? (y/N)" }
     if ($go -notmatch '^[Yy]') { Write-Info 'Cancelled.'; return }
 
     $added = 0; $gone = 0; $held = 0; $failed = 0; $made = 0; $doneLists = 0; $stopped = ''
@@ -723,13 +757,29 @@ function Invoke-Main {
     $script:LogFile = Join-Path $LogDir ("yt-toolkit_{0}.log" -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
     Write-Log "yt-toolkit v$ScriptVersion started"
 
+    if ($Import -and $Import -notin @('Subscriptions', 'Playlists')) {
+        Write-Fail '-Import must be Subscriptions or Playlists.'; return
+    }
+    if ($Yes) {
+        if (-not $Account -or -not $Import) { Write-Fail '-Yes also needs -Account and -Import.'; return }
+        if ($Import -eq 'Playlists' -and -not $PlaylistFolder) { Write-Fail '-Yes also needs -PlaylistFolder.'; return }
+        if ($Import -eq 'Subscriptions' -and -not $CsvPath) { Write-Fail '-Yes also needs -CsvPath.'; return }
+    }
+
     $client = Get-OAuthClient
     if (-not $client) { return }
     Write-Host ''
 
-    $acct = Select-Account $client
+    $acct = if ($Account) { Get-NamedAccount $Account $client } else { Select-Account $client }
     if (-not $acct) { return }
     Write-Host ''
+
+    if ($Import) {
+        if ($Import -eq 'Playlists') { Start-PlaylistImport $acct } else { Start-Import $acct }
+        Write-Host ''
+        Write-Info "Log: $script:LogFile"
+        return
+    }
 
     while ($true) {
         Write-Host 'What to import:' -ForegroundColor White
