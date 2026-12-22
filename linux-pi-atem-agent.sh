@@ -1,10 +1,10 @@
 #!/bin/bash
 set -e
 
-INSTALLER_VERSION="70"
+INSTALLER_VERSION="72"
 
 # ==========================================
-# ATEM AGENT (v70)
+# ATEM AGENT (v72)
 # ==========================================
 #
 # WHAT THIS SCRIPT DOES
@@ -14,14 +14,17 @@ INSTALLER_VERSION="70"
 # run it again with flags to control, test, or update the system.
 #
 # Once installed, a systemd service keeps monitor.js running and calls
-# this script (with no arguments) whenever the ATEM stops recording. The
-# full pipeline then runs:
+# this script (with --run) whenever the ATEM stops recording. The full
+# pipeline then runs:
 #
 #   1. AUTO-RECORD   — Triggers ATEM recording to start at a configured
 #                      time on configured day(s).
 #
 #   2. AUTO-STREAM   — Triggers ATEM streaming to start at a configured
 #                      time on configured day(s).
+#
+#                      If the ATEM is offline at either start time, an alert
+#                      is emailed and the start is retried for 15 minutes.
 #
 #   3. DOWNLOAD      — Downloads the latest MP4 files from the ATEM's
 #                      built-in FTP server when recording stops. Protected
@@ -63,6 +66,8 @@ INSTALLER_VERSION="70"
 #                              for auto-record/stream
 #     trigger.js               One-shot script to send record or stream
 #                              commands to the ATEM
+#     atem-cloudflared.log     Tunnel log from the latest run
+#     atem-httpd.log           File server log from the latest run
 #   ~/atem/                    Download destination for MP4 and M4A files
 #   /etc/systemd/system/
 #     atem-monitor.service     systemd service keeping monitor.js running
@@ -124,6 +129,10 @@ INSTALLER_VERSION="70"
 #   --test-stream
 #              Connect to ATEM and trigger START STREAMING.
 #
+#   --alert SUBJECT BODY
+#              Internal. Used by monitor.js to email an alert when a
+#              scheduled record/stream fails or starts late.
+#
 #   --help, -h Full usage guide.
 #
 # CONFIG FILE REFERENCE (~/atem.config)
@@ -175,12 +184,19 @@ INSTALLER_VERSION="70"
 #
 # TROUBLESHOOTING
 # ------------------------------------------
+# "Auto-Record FAILED" / "Auto-Stream FAILED" email:
+#   → ATEM was offline or rejected the command at the scheduled time.
+#     Check ATEM power/network: ping <ATEM_IP>. If it comes back within
+#     15 minutes it starts by itself; after that use --test-record or
+#     --test-stream, or start it on the ATEM.
+#
 # Tunnel URL not detected in email:
 #   → Retries up to 5 times at 30s intervals.
 #     If all fail, use --renotify once Cloudflare recovers.
 #
 # cloudflared update fails from service:
-#   → Requires /etc/sudoers.d/atem-cloudflared (auto-created by --install).
+#   → The email/log line gives the reason. "no permission to install" means
+#     /etc/sudoers.d/atem-cloudflared is missing or outdated: re-run --install.
 #
 # Download skipped (not right day / before hour):
 #   → Check DOWNLOAD_DAY and DOWNLOAD_AFTER_HOUR in atem.config.
@@ -198,6 +214,31 @@ INSTALLER_VERSION="70"
 #
 # CHANGELOG
 # ------------------------------------------
+# v72 - cloudflared update audit:
+#       - Fixed false "updated" message. The service had no permission for the
+#         final "sudo mv", and the failure was ignored. The sudoers rule now
+#         matches the exact commands used, and --install replaces an outdated
+#         rule instead of skipping it.
+#       - "updated" is only reported after re-reading the installed version.
+#         Failures now give the reason, and the leftover download is deleted.
+#       - wget: 3 tries, 60s stall limit (was wget's default 20 tries / 15 min).
+#         No limit on total download time.
+#       Tunnel/HTTP logs moved from /tmp to ~/atem-monitor-js. A manual
+#       "sudo --renotify" left root-owned logs in /tmp that the service could
+#       not delete, which ended the next run before the tunnel and email.
+#       --update: npm runs as the normal user (no root-owned files), and the
+#       service restarts if packages changed, unless download links are active.
+#
+# v71 - monitor.js: scheduled record/stream now checks the ATEM connection first.
+#       If the ATEM is offline or rejects the command, logs one line instead of
+#       a stack trace, emails an alert, and retries every 10s for 15 minutes
+#       (RETRY_MINUTES in monitor.js). A second email goes out if a retry works.
+#       A late retry never stops a recording that is already running, even with
+#       FORCE_NEW_RECORDING="true".
+#       Added --alert (internal, used by monitor.js to send those emails).
+#       Service: SuccessExitStatus=143 so a normal stop/reboot (SIGTERM) is no
+#       longer logged as "Failed with result 'exit-code'".
+#
 # v70 - --help: replaced box-drawing title with the plain ===== banner used
 #       by --status and install output (box broke alignment as version grew).
 #
@@ -452,38 +493,60 @@ _cf_arch() {
     esac
 }
 
+# cloudflared install paths. The sudoers rule in cmd_install must match the
+# install/mv commands in _cf_download_binary, or the service cannot install updates.
+CF_BIN="/usr/local/bin/cloudflared"
+CF_STAGED="$HOME_DIR/.cloudflared.download"
+CF_ERROR=""   # reason for the last _cf_download_binary failure
+
+# Installed (or given) cloudflared version, empty if it will not run
+_cf_version() {
+    "${1:-$CF_BIN}" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true
+}
+
 # _cf_download_binary URL
-# Downloads cloudflared to a temp file, verifies it, then atomically replaces
-# the installed binary. The existing binary is never touched until the new one
-# passes verification — a failed or corrupt download leaves the old one intact.
+# Downloads cloudflared to a temp file, verifies it, then swaps it into place.
+# The existing binary is never touched until the new one passes verification —
+# a failed or corrupt download leaves the old one intact. Returns 0 only if the
+# downloaded version is really the one installed. Sets CF_ERROR on failure.
 _cf_download_binary() {
-    local URL="$1"
-    local TMP_FILE
-    TMP_FILE=$(mktemp /tmp/cloudflared.XXXXXX)
+    local URL="$1" NEW_VER WGET_OPTS=(-q --tries=3 --timeout=60)
+    CF_ERROR=""
+    rm -f "$CF_STAGED"
 
     log "⬇️  Downloading cloudflared binary..."
 
-    if [ -t 1 ]; then
-        wget --show-progress -O "$TMP_FILE" "$URL"
-    else
-        wget -q -O "$TMP_FILE" "$URL" 2>/dev/null
-    fi
-    if [ $? -ne 0 ]; then
-        rm -f "$TMP_FILE"
+    # --timeout only limits stalls; a slow but moving download can take hours
+    if [ -t 1 ]; then WGET_OPTS+=(--show-progress); fi
+    if ! wget "${WGET_OPTS[@]}" -O "$CF_STAGED" "$URL"; then
+        CF_ERROR="download failed"
+        rm -f "$CF_STAGED"
         return 1
     fi
 
     # Verify before replacing
-    chmod +x "$TMP_FILE"
-    if ! "$TMP_FILE" --version >/dev/null 2>&1; then
-        log "   ⚠️ Downloaded binary failed verification — keeping existing binary"
-        rm -f "$TMP_FILE"
+    chmod +x "$CF_STAGED"
+    NEW_VER=$(_cf_version "$CF_STAGED")
+    if [[ -z "$NEW_VER" ]]; then
+        CF_ERROR="downloaded file is corrupt"
+        rm -f "$CF_STAGED"
         return 1
     fi
 
-    # Atomic replace — existing binary untouched until this point
-    sudo mv "$TMP_FILE" /usr/local/bin/cloudflared
-    sudo chmod +x /usr/local/bin/cloudflared
+    # Copy next to the live binary, then rename over it. The rename is atomic
+    # because both are on the same filesystem.
+    if ! sudo /usr/bin/install -m 755 -o root -g root "$CF_STAGED" "$CF_BIN.new" ||
+       ! sudo /usr/bin/mv -f "$CF_BIN.new" "$CF_BIN"; then
+        CF_ERROR="no permission to install"
+        rm -f "$CF_STAGED"
+        return 1
+    fi
+    rm -f "$CF_STAGED"
+
+    if [[ "$(_cf_version)" != "$NEW_VER" ]]; then
+        CF_ERROR="installed version did not change"
+        return 1
+    fi
     return 0
 }
 
@@ -548,25 +611,28 @@ cmd_install() {
         if _cf_download_binary "$CF_URL"; then
             echo ">>> cloudflared installed: $(cloudflared --version 2>&1 | head -1)"
         else
-            echo ">>> ❌ cloudflared install failed — continuing without it"
+            echo ">>> ❌ cloudflared install failed (${CF_ERROR}) — continuing without it"
         fi
     fi
 
     # --- sudoers rule for passwordless cloudflared update ---
     local SUDOERS_FILE="/etc/sudoers.d/atem-cloudflared"
-    local SUDOERS_RULE="${CURRENT_USER} ALL=(ALL) NOPASSWD: /usr/bin/curl * -o /usr/local/bin/cloudflared, /bin/chmod +x /usr/local/bin/cloudflared"
-    if [ -f "$SUDOERS_FILE" ] && grep -qF "$CURRENT_USER" "$SUDOERS_FILE" 2>/dev/null; then
-        echo ">>> Sudoers rule for cloudflared already exists. Skipping."
+    local SUDOERS_RULE="${CURRENT_USER} ALL=(root) NOPASSWD: /usr/bin/install -m 755 -o root -g root ${CF_STAGED} ${CF_BIN}.new, /usr/bin/mv -f ${CF_BIN}.new ${CF_BIN}"
+    if [ "$(sudo cat "$SUDOERS_FILE" 2>/dev/null || true)" = "$SUDOERS_RULE" ]; then
+        echo ">>> Sudoers rule for cloudflared is current. Skipping."
     else
-        echo ">>> Adding sudoers rule for passwordless cloudflared update..."
-        echo "$SUDOERS_RULE" | sudo tee "$SUDOERS_FILE" > /dev/null
-        sudo chmod 440 "$SUDOERS_FILE"
-        if ! sudo visudo -cf "$SUDOERS_FILE" >/dev/null 2>&1; then
-            echo "❌ Sudoers rule failed validation — removing."
-            sudo rm -f "$SUDOERS_FILE"
+        echo ">>> Writing sudoers rule for passwordless cloudflared update..."
+        # Validate a copy first so a bad rule never reaches /etc/sudoers.d
+        local SUDOERS_TMP
+        SUDOERS_TMP=$(mktemp)
+        echo "$SUDOERS_RULE" > "$SUDOERS_TMP"
+        if sudo visudo -cf "$SUDOERS_TMP" >/dev/null 2>&1; then
+            sudo install -m 440 -o root -g root "$SUDOERS_TMP" "$SUDOERS_FILE"
+            echo ">>> Sudoers rule written: $SUDOERS_FILE"
         else
-            echo ">>> Sudoers rule added: $SUDOERS_FILE"
+            echo "❌ Sudoers rule failed validation — not installed. cloudflared will not self-update."
         fi
+        rm -f "$SUDOERS_TMP"
     fi
 
     # --- Persistent journal ---
@@ -687,9 +753,9 @@ cmd_update() {
         else
             echo "   ⬆️  cloudflared v${CF_INSTALLED} -> v${CF_LATEST} — updating..."
             if _cf_download_binary "$CF_URL"; then
-                echo "   ✅ cloudflared updated to v${CF_LATEST}"
+                echo "   ✅ cloudflared updated to v$(_cf_version)"
             else
-                echo "   ❌ cloudflared download/verification failed — existing binary preserved"
+                echo "   ❌ cloudflared update failed (${CF_ERROR}) — still on v${CF_INSTALLED:-unknown}"
             fi
         fi
     fi
@@ -699,8 +765,30 @@ cmd_update() {
     echo ">>> Checking npm packages in $PROJECT_DIR..."
     if [ -f "$PROJECT_DIR/package.json" ]; then
         cd "$PROJECT_DIR"
-        npm update
-        echo "   ✅ npm packages updated"
+        # Run as the normal user, even under sudo, so no root-owned files are left
+        local -a AS_USER=()
+        if [ "$EUID" -eq 0 ]; then
+            chown -R "$CURRENT_USER:$CURRENT_USER" "$PROJECT_DIR"
+            AS_USER=(sudo -H -u "$CURRENT_USER")
+        fi
+        local NPM_BEFORE NPM_AFTER
+        NPM_BEFORE=$(cksum package-lock.json 2>/dev/null || true)
+        if ! "${AS_USER[@]}" npm update; then
+            echo "   ❌ npm update failed"
+        else
+            NPM_AFTER=$(cksum package-lock.json 2>/dev/null || true)
+            if [ "$NPM_BEFORE" = "$NPM_AFTER" ]; then
+                echo "   ✅ npm packages up to date"
+            elif pgrep -f "cloudflared tunnel" >/dev/null 2>&1; then
+                # Restarting the service would also stop the tunnel it started
+                echo "   ✅ npm packages updated"
+                echo "   ⚠️  Not restarting the service: download links are active and would stop."
+                echo "      New packages load at the next reboot or atemrestart."
+            else
+                echo "   ✅ npm packages updated — restarting service..."
+                sudo systemctl restart atem-monitor
+            fi
+        fi
     else
         echo "   ⚠️  $PROJECT_DIR/package.json not found (run --install first)"
     fi
@@ -806,6 +894,14 @@ cmd_test_email() {
 }
 
 # ==========================================
+# cmd_alert SUBJECT BODY — alert email (called by monitor.js)
+# ==========================================
+cmd_alert() {
+    load_config
+    send_notification "${1:-ALERT}" "${2:-No details provided.}"
+}
+
+# ==========================================
 # cmd_test_record — trigger ATEM recording
 # ==========================================
 cmd_test_record() {
@@ -871,6 +967,10 @@ FLAGS:
 
   --test-stream  Connect to ATEM and trigger START STREAMING.
 
+  --alert SUBJECT BODY
+                 Internal: used by monitor.js to email an alert when a
+                 scheduled record/stream fails or starts late.
+
   --help, -h     Show this help text.
 
 CONFIG FILE:  ~/atem.config
@@ -888,6 +988,8 @@ CONFIG FILE:  ~/atem.config
         start fresh. Prevents sunday school merging with the sermon.
     ENABLE_AUTO_STREAM="true|false"
     STREAM_START_TIME="HH:MM"     Time to start streaming (24h)
+    If the ATEM is offline at a start time, an alert is emailed and
+    the start is retried for 15 minutes.
 
   DOWNLOAD:
     ENABLE_DOWNLOAD="true|false"
@@ -1007,8 +1109,8 @@ JSEOF
 
     # monitor.js
     cat > "$PROJECT_DIR/monitor.js" <<JSEOF
-const { Atem } = require('atem-connection');
-const { exec } = require('child_process');
+const { Atem, AtemConnectionStatus } = require('atem-connection');
+const { exec, execFile } = require('child_process');
 const fs = require('fs');
 
 const configPath = '${CONFIG_FILE}';
@@ -1025,7 +1127,11 @@ function loadConfig() {
 loadConfig();
 
 const ATEM_IP = config.ATEM_IP || '${DEFAULT_ATEM_IP}';
-const SCRIPT_TO_RUN = '${AGENT_SCRIPT} --run';
+const AGENT_SCRIPT = '${AGENT_SCRIPT}';
+const SCRIPT_TO_RUN = AGENT_SCRIPT + ' --run';
+
+const RETRY_MINUTES = 15;        // keep retrying a failed scheduled start this long
+const COMMAND_TIMEOUT = 15000;   // ms to wait for the ATEM to acknowledge a command
 
 console.log('-------------------------------------');
 console.log('📡 ATEM MONITOR STARTED');
@@ -1060,12 +1166,110 @@ myAtem.on('stateChanged', (state, pathToChange) => {
     }
 });
 
+// SCHEDULED STARTS
+const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+const hhmm = (d) => \`\${String(d.getHours()).padStart(2, '0')}:\${String(d.getMinutes()).padStart(2, '0')}\`;
+
+function isRecordingNow() {
+    // State is stale while disconnected, so only trust it when connected
+    if (myAtem.status !== AtemConnectionStatus.CONNECTED) return false;
+    const rec = myAtem.state && myAtem.state.recording;
+    return !!(rec && rec.status && rec.status.state === 1);
+}
+
+function sendAlert(subject, lines) {
+    execFile(AGENT_SCRIPT, ['--alert', subject, lines.join('\n')], (error, stdout) => {
+        if (stdout && stdout.trim()) console.log(stdout.trim());
+        if (error) console.log(\`❌ Alert email failed: \${subject}\`);
+    });
+}
+
+// Send one command; fails if the ATEM is offline, rejects it, or never answers
+async function sendToAtem(command) {
+    if (myAtem.status !== AtemConnectionStatus.CONNECTED) throw new Error('ATEM not connected');
+    let timer;
+    const timeout = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('ATEM did not respond')), COMMAND_TIMEOUT);
+    });
+    try { await Promise.race([command(), timeout]); } finally { clearTimeout(timer); }
+}
+
+async function startRecord(isRetry) {
+    if (isRecordingNow()) {
+        // On a retry, someone may have already started it by hand — leave it alone
+        if (isRetry) return;
+        if (config.FORCE_NEW_RECORDING === 'true') {
+            console.log('⏰ Recording already active — stopping for fresh start');
+            await sendToAtem(() => myAtem.stopRecording());
+            await sleep(10000);
+        }
+    }
+    await sendToAtem(() => myAtem.startRecording());
+}
+
+async function startStream() {
+    await sendToAtem(() => myAtem.startStreaming());
+}
+
+const jobs = {
+    record: { name: 'Auto-Record', enableKey: 'ENABLE_AUTO_RECORD', start: startRecord, pending: false },
+    stream: { name: 'Auto-Stream', enableKey: 'ENABLE_AUTO_STREAM', start: startStream, pending: false }
+};
+
+function triggerJob(job) {
+    console.log(\`⏰ TRIGGER: \${job.name}\`);
+    job.pending = true;
+    job.busy = false;
+    job.failed = false;
+    job.scheduled = hhmm(new Date());
+    job.deadline = Date.now() + RETRY_MINUTES * 60000;
+}
+
+async function runJob(job) {
+    if (!job.pending || job.busy) return;
+    if (config[job.enableKey] !== 'true') { job.pending = false; return; }
+    if (job.failed && Date.now() > job.deadline) {
+        job.pending = false;
+        console.log(\`❌ \${job.name} gave up after \${RETRY_MINUTES} minutes\`);
+        return;
+    }
+    job.busy = true;
+    try {
+        await job.start(job.failed);
+        job.pending = false;
+        if (job.failed) {
+            const at = hhmm(new Date());
+            console.log(\`✅ \${job.name} started late at \${at}\`);
+            sendAlert(\`\${job.name} started late\`, [
+                \`\${job.name} was scheduled for \${job.scheduled} and started at \${at}.\`
+            ]);
+        }
+    } catch (e) {
+        // Log and email the first failure only; later retries stay quiet
+        if (!job.failed) {
+            job.failed = true;
+            const reason = String((e && e.message) || e).split('\n')[0];
+            const until = hhmm(new Date(job.deadline));
+            console.log(\`⚠️ \${job.name} failed — \${reason}. Retrying until \${until}\`);
+            sendAlert(\`\${job.name} FAILED\`, [
+                \`\${job.name} did not start at \${job.scheduled}.\`,
+                \`Reason: \${reason} (\${ATEM_IP})\`,
+                '',
+                \`Retrying until \${until}. You will get another email if it starts.\`,
+                'If not, check that the ATEM is powered on and connected to the network.'
+            ]);
+        }
+    } finally {
+        job.busy = false;
+    }
+}
+
 // SCHEDULER
 setInterval(() => {
     loadConfig();
     const now = new Date();
     const day = now.getDay();
-    const currentTime = \`\${String(now.getHours()).padStart(2, '0')}:\${String(now.getMinutes()).padStart(2, '0')}\`;
+    const currentTime = hhmm(now);
 
     if (currentTime === '00:00') { recordTriggered = false; streamTriggered = false; }
 
@@ -1079,28 +1283,14 @@ setInterval(() => {
 
     if (config.ENABLE_AUTO_RECORD === 'true' && currentTime === config.RECORD_START_TIME && !recordTriggered) {
         recordTriggered = true;
-        const isCurrentlyRecording = myAtem.state &&
-            myAtem.state.recording &&
-            myAtem.state.recording.status &&
-            myAtem.state.recording.status.state === 1;
-
-        if (isCurrentlyRecording && config.FORCE_NEW_RECORDING === 'true') {
-            console.log('⏰ TRIGGER: Auto-Record (recording active — stopping for fresh start)');
-            myAtem.stopRecording().catch(console.error);
-            setTimeout(() => {
-                console.log('⏰ TRIGGER: Auto-Record (starting fresh recording)');
-                myAtem.startRecording().catch(console.error);
-            }, 10000);
-        } else {
-            console.log('⏰ TRIGGER: Auto-Record');
-            myAtem.startRecording().catch(console.error);
-        }
+        triggerJob(jobs.record);
     }
     if (config.ENABLE_AUTO_STREAM === 'true' && currentTime === config.STREAM_START_TIME && !streamTriggered) {
         streamTriggered = true;
-        console.log('⏰ TRIGGER: Auto-Stream');
-        myAtem.startStreaming().catch(console.error);
+        triggerJob(jobs.stream);
     }
+    runJob(jobs.record);
+    runJob(jobs.stream);
 }, 10000);
 
 myAtem.connect(ATEM_IP);
@@ -1261,6 +1451,7 @@ WorkingDirectory=$PROJECT_DIR
 ExecStart=/usr/bin/node monitor.js
 Restart=always
 RestartSec=5
+SuccessExitStatus=143
 [Install]
 WantedBy=multi-user.target
 EOF
@@ -1463,11 +1654,12 @@ _tunnel_and_notify() {
     local -n _AUDIO="$3"
 
     local TUNNEL_URL=""
-    local CF_LOG="/tmp/atem-cloudflared.log"
-    local HTTPD_LOG="/tmp/atem-httpd.log"
+    local CF_LOG="$PROJECT_DIR/atem-cloudflared.log"
+    local HTTPD_LOG="$PROJECT_DIR/atem-httpd.log"
 
-    # Remove stale log files from previous runs (avoids permission issues if a
-    # prior run was killed mid-way and left root-owned files behind)
+    # Remove logs from previous runs. They live in a folder the user owns, so
+    # this also works on root-owned files left by a manual "sudo" run (in /tmp
+    # it did not, and set -e then ended the run before the tunnel and email).
     rm -f "$CF_LOG" "$HTTPD_LOG"
 
     if [ "${ENABLE_TUNNEL:-false}" = "true" ]; then
@@ -1478,37 +1670,27 @@ _tunnel_and_notify() {
             CF_BIN_ARCH=$(_cf_arch)
             CF_URL="https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${CF_BIN_ARCH}"
 
-            _cf_download() {
-                local reason="$1" from_ver="$2" to_ver="$3"
+            # Update before starting the tunnel. A failure never stops the run.
+            local CF_INSTALLED CF_LATEST
+            CF_INSTALLED=$(_cf_version)
+            CF_LATEST=$(curl -fsSL "https://api.github.com/repos/cloudflare/cloudflared/releases/latest" \
+                        | grep '"tag_name"' | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
+
+            if [[ -z "$CF_INSTALLED" ]]; then
+                # Installed binary will not run — replace it
                 if _cf_download_binary "$CF_URL"; then
-                    if [[ "$reason" == "reinstalled" ]]; then
-                        email_log "☁️  cloudflared reinstalled v${from_ver} -> v${from_ver}"
-                    else
-                        email_log "☁️  cloudflared updated v${from_ver} -> v${to_ver}"
-                    fi
-                    return 0
+                    email_log "☁️  cloudflared reinstalled v$(_cf_version)"
                 else
-                    email_log "⚠️ cloudflared download failed — existing binary preserved"
-                    return 1
+                    email_log "⚠️ cloudflared is broken and reinstall failed (${CF_ERROR})"
                 fi
-            }
-
-            if ! cloudflared --version >/dev/null 2>&1; then
-                _cf_download "reinstalled" "unknown" "unknown" || true
+            elif [[ -z "$CF_LATEST" ]]; then
+                email_log "☁️  cloudflared v${CF_INSTALLED} (update check unavailable)"
+            elif [[ "$CF_INSTALLED" == "$CF_LATEST" ]]; then
+                email_log "☁️  cloudflared up to date v${CF_INSTALLED}"
+            elif _cf_download_binary "$CF_URL"; then
+                email_log "☁️  cloudflared updated v${CF_INSTALLED} -> v$(_cf_version)"
             else
-                local CF_INSTALLED CF_LATEST
-                CF_INSTALLED=$(cloudflared --version 2>&1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
-                CF_LATEST=$(curl -fsSL "https://api.github.com/repos/cloudflare/cloudflared/releases/latest" \
-                            | grep '"tag_name"' | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
-
-                if [[ -z "$CF_LATEST" ]]; then
-                    email_log "☁️  cloudflared v${CF_INSTALLED} (update check unavailable)"
-                elif [[ "$CF_INSTALLED" == "$CF_LATEST" ]]; then
-                    email_log "☁️  cloudflared up to date v${CF_INSTALLED}"
-                else
-                    _cf_download "updated" "$CF_INSTALLED" "$CF_LATEST" || \
-                        email_log "☁️  cloudflared v${CF_INSTALLED} (update to v${CF_LATEST} failed)"
-                fi
+                email_log "⚠️ cloudflared update to v${CF_LATEST} failed (${CF_ERROR}) — using v${CF_INSTALLED}"
             fi
 
             # Kill any previous tunnel and HTTP server
@@ -1648,6 +1830,7 @@ case "${1:-}" in
     --on-demand)          cmd_on_demand              ;;
     --renotify)           cmd_renotify "${2:-}"      ;;
     --test-email)         cmd_test_email             ;;
+    --alert)              cmd_alert "${2:-}" "${3:-}" ;;
     --test-record)        cmd_test_record            ;;
     --test-stream)        cmd_test_stream            ;;
     --help|-h)            cmd_help                   ;;
