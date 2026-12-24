@@ -10,7 +10,7 @@ param(
     [switch]$Help
 )
 
-# mkv-fix.ps1 - v2.7
+# mkv-fix.ps1 - v2.9
 #
 # Batch remuxes .mp4 / .avi / .mkv files into clean, correctly tagged MKVs
 # for Plex using mkvmerge, and keeps the originals in an _originals folder
@@ -32,6 +32,11 @@ param(
 #   - Embedded subtitle tracks named SDH / CC get the hearing-impaired flag.
 #   - MP4 track names (e.g. "English[Forced]") are carried into the MKV.
 #   - Matching English SRT files are muxed in (forced / SDH flagged by name).
+#   - The title field, global tags and track tags are removed. Track names,
+#     languages, flags and chapters are not tags and are kept. mkvmerge's own
+#     statistics tags are ignored (it rewrites them in every file).
+#     An MKV that needs nothing else is edited in place with mkvpropedit: no
+#     rewrite, and no copy in _originals.
 #
 # OPTIONAL:
 #   - Strip: drop audio and subtitle tracks tagged with a non-English language.
@@ -55,13 +60,11 @@ param(
 #   rename, the next run finishes the rename (Name.mkv.tmp -> Name.mkv).
 #
 # SHOW TAGS (-ShowTags):
-#   Lists what each file's metadata holds, in the plan and for files that need
-#   no changes. Display only - tags are never edited.
+#   Lists what each file's title and tags contain, before they are removed. Use
+#   with -WhatIf to look without changing anything.
 #     title        the file's title field
 #     global tag   tags about the whole file (comment, encoder, IMDB id...)
 #     track tag    tags on one video / audio / subtitle track
-#     statistics   per-track bitrate etc. that mkvmerge writes itself; shown as
-#                  one short line
 #     mp4 tag      an MP4's own tags
 #
 # PURGE (-Purge):
@@ -89,7 +92,7 @@ param(
 #   -Remove <list>   Comma-separated literal strings to cut from output names.
 #                    Example: -Remove '.Rus.Eng,.REPACK'
 #   -First <n>       Only convert the first n files that need work.
-#   -ShowTags        List title, global tags and track tags for every file.
+#   -ShowTags        List what the title and tags contain.
 #   -Purge           Delete _originals folders under -Path instead of converting.
 #   -WhatIf          Show the plan and stop. Changes nothing.
 #   -Yes             Skip the confirmation prompt (for unattended runs).
@@ -115,6 +118,13 @@ param(
 #   Deleted files may not be recoverable - -Purge lists everything and asks first.
 #
 # CHANGELOG (newest first):
+#   2.9 - MKVs that only need the title / tags removed are edited in place with
+#         mkvpropedit (seconds, no rewrite, no copy in _originals)
+#   2.8 - Title, global tags and track tags are removed from every file by default
+#         (an MKV that still has any counts as needing work)
+#         Removed the show-tags question; -ShowTags stays as a command-line option
+#         Statistics no longer shown
+#         mkvmerge options are passed in a file (PowerShell 5.1 drops empty ones)
 #   2.7 - Numbered start menu: Convert, Purge, Convert and purge (converts, then
 #         offers to purge the same folder)
 #         Added -ShowTags (asked in interactive mode): lists title, global tags,
@@ -168,7 +178,7 @@ param(
 #   1.0 - Initial release: remux, English tagging, SRT pickup, SDH flag,
 #         -Test/-Clean/-Help, -LiteralPath throughout
 
-$VERSION = "2.7"
+$VERSION = "2.9"
 
 # --- CONFIGURATION ---
 $ToolsRoot         = Join-Path -Path "$env:LOCALAPPDATA" -ChildPath "EdgeTools"
@@ -226,7 +236,7 @@ function Show-Help {
     Write-Host "    -Strip           Drop non-English audio and subtitle tracks."
     Write-Host "    -Remove <list>   Comma-separated strings to cut from output names."
     Write-Host "    -First <n>       Only convert the first n files that need work."
-    Write-Host "    -ShowTags        List title, global tags and track tags for every file."
+    Write-Host "    -ShowTags        List what the title and tags contain."
     Write-Host "    -Purge           Delete _originals folders under -Path (asks first)."
     Write-Host "    -WhatIf          Show the plan and stop."
     Write-Host "    -Yes             Don't ask for confirmation."
@@ -236,6 +246,8 @@ function Show-Help {
     Write-Host "    - Subtitle tracks named Forced -> forced flag; SDH/CC -> hearing-impaired"
     Write-Host "    - Matching English SRTs muxed in (Name.srt, Name.en.srt, Name.en.SDH.srt,"
     Write-Host "      Name.en.forced.srt); beside the video first, then anywhere under -Path"
+    Write-Host "    - Title, global tags and track tags removed (if an MKV needs nothing else,"
+    Write-Host "      it is edited in place: fast, but no copy goes to _originals)"
     Write-Host ""
     Write-Host "  OUTPUT AND ORIGINALS" -ForegroundColor Yellow
     Write-Host "    Every output is Name.mkv. The source and SRTs used move to an _originals"
@@ -574,7 +586,7 @@ function Format-TagValue {
 function Get-TagLines {
     # What a file's metadata holds, one string per line to show
     param($File, $Info, $Mp4)
-    if (-not $Info) { return }
+    if (-not $Info) { "tags: could not be read"; return }
     if ($Mp4) { foreach ($t in $Mp4.Tags) { "mp4 tag: $t" }; return }
 
     $title = [string]$Info.container.properties.title
@@ -594,7 +606,6 @@ function Get-TagLines {
     catch { "tags: could not be read"; return }
     finally { Remove-Item -LiteralPath $xmlFile -Force -ErrorAction SilentlyContinue }
 
-    $stats = @{}
     foreach ($tag in $xml.SelectNodes("/Tags/Tag")) {
         $uid = $tag.SelectSingleNode("Targets/TrackUID")
         $label = "global tag"
@@ -606,21 +617,15 @@ function Get-TagLines {
         elseif ($tag.SelectSingleNode("Targets/ChapterUID | Targets/EditionUID")) { $label = "chapter tag" }
         elseif ($tag.SelectSingleNode("Targets/AttachmentUID")) { $label = "attachment tag" }
 
-        $bps = $null
         foreach ($simple in $tag.SelectNodes(".//Simple")) {
             $nameNode = $simple.SelectSingleNode("Name")
             $valueNode = $simple.SelectSingleNode("String")
             $name = if ($nameNode) { $nameNode.InnerText } else { "(no name)" }
-            if ($uid -and $name -match $StatTagPattern) {
-                if ($name -match '^BPS' -and $valueNode) { $bps = $valueNode.InnerText }
-                continue
-            }
+            if ($uid -and $name -match $StatTagPattern) { continue }   # mkvmerge's own statistics
             $value = if ($valueNode) { Format-TagValue $valueNode.InnerText } else { "(binary)" }
             "${label}: $name = $value"
         }
-        if ($track -and $bps -match '^\d+$') { $stats[[int]$track.id] = "$($track.type) $($track.id) $([math]::Round([double]$bps / 1000)) kb/s" }
     }
-    if ($stats.Count -gt 0) { "statistics: " + (($stats.Keys | Sort-Object | ForEach-Object { $stats[$_] }) -join ", ") }
 }
 
 # ============================================================
@@ -759,10 +764,30 @@ function Get-FilePlan {
         $notes += "add sub: $($s.File.Name)$label$where"
     }
 
+    # Title and tags (counts exclude mkvmerge's own statistics)
+    $otherWork = ($notes.Count -gt 0) -or -not $isMkv -or -not $inPlace
+    $title = [string]$Info.container.properties.title
+    $globalTags = [int]($Info.global_tags | Measure-Object -Property num_entries -Sum).Sum
+    $trackTags = [int]($Info.track_tags | Measure-Object -Property num_entries -Sum).Sum
+    if ($title) { $notes += "remove title: '$(Format-TagValue $title)'" }
+    if ($globalTags + $trackTags -gt 0) { $notes += "remove tags: $globalTags global, $trackTags track" }
+
     if ($isMkv -and -not $inPlace) { $notes += "rename" }
 
     if ($isMkv -and $notes.Count -eq 0) {
         return New-Skip $File "nothing to change"
+    }
+
+    # Only the title / tags to fix: edit the file directly instead of rewriting it
+    if (-not $otherWork) {
+        $editArgs = @()
+        if ($trackTags -gt 0) { $editArgs += "--tags"; $editArgs += "all:" }
+        elseif ($globalTags -gt 0) { $editArgs += "--tags"; $editArgs += "global:" }
+        if ($title) { $editArgs += @("--edit", "info", "--delete", "title") }
+        return [pscustomobject]@{
+            IsSkip = $false; Kind = "EditTags"; File = $File; OutputPath = $outputPath; EditArgs = $editArgs
+            Notes = @("edit in place (no copy kept)") + $notes; Warnings = $warnings; TrackCount = @($Info.tracks).Count
+        }
     }
 
     # Never overwrite something already in _originals
@@ -845,11 +870,35 @@ function Invoke-Plan {
         return $true
     }
 
+    if ($Plan.Kind -eq "EditTags") {
+        $editArgs = @($Plan.File.FullName) + $Plan.EditArgs
+        $result = & $MkvPropEdit @editArgs 2>&1
+        $code = $LASTEXITCODE
+        $after = Get-MkvInfo $Plan.File.FullName
+        $problem = $null
+        if ($code -ge 2) { $problem = "mkvpropedit failed (exit $code)" }
+        elseif (-not $after -or @($after.tracks).Count -ne $Plan.TrackCount) { $problem = "file doesn't read back correctly - check it" }
+        elseif ($after.container.properties.title -or @($after.global_tags).Count -gt 0 -or @($after.track_tags).Count -gt 0) { $problem = "title or tags are still there" }
+        if ($problem) {
+            Write-Status "x" $problem 4
+            $result | Where-Object { "$_" -match "Error" } | Select-Object -Last 3 | ForEach-Object { Write-Detail "$_" }
+            return $false
+        }
+        Write-Status "+" "Tags removed" 4
+        return $true
+    }
+
     if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force }
 
-    $mkvArgs = @("-o", $tmp) + $Plan.SourceArgs + @($Plan.File.FullName) + $Plan.SrtArgs
-    $result = & $MkvMerge @mkvArgs 2>&1
-    $code = $LASTEXITCODE
+    # Options go in a JSON file: PowerShell 5.1 drops empty arguments (--title "")
+    [string[]]$mkvArgs = @("-o", $tmp, "--title", "", "--no-global-tags", "--no-track-tags") + $Plan.SourceArgs + @($Plan.File.FullName) + $Plan.SrtArgs
+    $optFile = [System.IO.Path]::GetTempFileName()
+    try {
+        [System.IO.File]::WriteAllText($optFile, (ConvertTo-Json -InputObject $mkvArgs), (New-Object System.Text.UTF8Encoding($false)))
+        $result = & $MkvMerge "@$optFile" 2>&1
+        $code = $LASTEXITCODE
+    }
+    finally { Remove-Item -LiteralPath $optFile -Force -ErrorAction SilentlyContinue }
 
     # Exit 1 is "warnings", but a reader that gave up mid-file means a short output
     $aborted = @($result | Where-Object { "$_" -match $AbortPattern })
@@ -1002,15 +1051,13 @@ function Read-Settings {
     }
     $s = $false
     $r = ""
-    $t = $false
     if ($doConvert) {
         $s = Read-YesNo "Strip non-English audio and subtitle tracks?"
         if (Read-YesNo "Cut text from output names?") {
             $r = Read-Host "  Text to cut (exact, case-sensitive, comma-separated)"
         }
-        $t = Read-YesNo "Show the tags in each file?" $true
     }
-    return [pscustomobject]@{ Convert = $doConvert; Purge = $doPurge; Path = $p; Strip = $s; Remove = $r; ShowTags = $t }
+    return [pscustomobject]@{ Convert = $doConvert; Purge = $doPurge; Path = $p; Strip = $s; Remove = $r }
 }
 
 # ============================================================
@@ -1034,6 +1081,7 @@ function Invoke-Convert {
     }
     $MkvMerge = $tool.Exe
     $MkvExtract = Join-Path -Path (Split-Path $tool.Exe -Parent) -ChildPath "mkvextract.exe"
+    $MkvPropEdit = Join-Path -Path (Split-Path $tool.Exe -Parent) -ChildPath "mkvpropedit.exe"
 
     $RemoveList = @()
     if ($Remove) { $RemoveList = @($Remove -split "," | Where-Object { $_ -ne "" }) }
@@ -1079,7 +1127,7 @@ function Invoke-Convert {
     if ($First -gt 0 -and $plans.Count -gt $First) { $plans = @($plans | Select-Object -First $First) }
 
     # --- TAGS in files the plan won't list (above the plan, so the plan stays by the prompt) ---
-    $tagged = @($skips | Where-Object { $_.PSObject.Properties["TagLines"] })
+    $tagged = @($skips | Where-Object { $_.PSObject.Properties["TagLines"] -and $_.TagLines.Count -gt 0 })
     if ($ShowTags -and $tagged.Count -gt 0) {
         Write-Host ""
         Write-Host "  TAGS IN SKIPPED FILES" -ForegroundColor Yellow
@@ -1105,7 +1153,7 @@ function Invoke-Convert {
         Write-Host "  [$i] $rel" -ForegroundColor White
         Write-Detail "-> $(Split-Path $p.OutputPath -Leaf)"
         foreach ($n in $p.Notes) { Write-Detail $n }
-        if ($ShowTags -and $p.Kind -eq "Convert") { Write-TagLines $p.TagLines }
+        if ($ShowTags -and $p.Kind -ne "Finish") { Write-TagLines $p.TagLines }
         foreach ($w in $p.Warnings) { Write-Status "!" $w 6 }
     }
 
@@ -1127,7 +1175,9 @@ function Invoke-Convert {
     if ($WhatIf) { Write-Status "*" "WhatIf: no changes made."; return $true }
 
     if (-not $Yes) {
-        Write-Detail "Originals and SRTs used will move to an $OriginalsFolder folder beside each file." 2
+        $edits = @($plans | Where-Object { $_.Kind -eq "EditTags" }).Count
+        if ($edits -lt $plans.Count) { Write-Detail "Originals and SRTs used will move to an $OriginalsFolder folder beside each file." 2 }
+        if ($edits -gt 0) { Write-Detail "$edits file(s) only need tags removed: edited in place, no copy kept." 2 }
         if (-not (Read-YesNo "Process $($plans.Count) file(s)?")) { Write-Status "*" "Cancelled."; return $false }
         Write-Host ""
     }
@@ -1142,7 +1192,7 @@ function Invoke-Convert {
 
     Write-Host ""
     $level = if ($failed -gt 0) { "!" } else { "+" }
-    Write-Status $level "Finished: $ok converted, $failed failed, $($skips.Count) skipped."
+    Write-Status $level "Finished: $ok done, $failed failed, $($skips.Count) skipped."
     return $true
 }
 
@@ -1156,7 +1206,7 @@ function Main {
         $settings = Read-Settings $defaultPath
         if (-not $settings) { return }
         $doConvert = $settings.Convert; $Purge = $settings.Purge; $Path = $settings.Path
-        $Strip = $settings.Strip; $Remove = $settings.Remove; $ShowTags = $settings.ShowTags
+        $Strip = $settings.Strip; $Remove = $settings.Remove
     }
     elseif (-not $Path) { $Path = $defaultPath }
 
