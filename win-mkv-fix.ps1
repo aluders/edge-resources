@@ -3,13 +3,14 @@ param(
     [switch]$Strip,
     [string]$Remove = "",
     [int]$First = 0,
+    [switch]$ShowTags,
     [switch]$Purge,
     [switch]$WhatIf,
     [switch]$Yes,
     [switch]$Help
 )
 
-# mkv-fix.ps1 - v2.6
+# mkv-fix.ps1 - v2.7
 #
 # Batch remuxes .mp4 / .avi / .mkv files into clean, correctly tagged MKVs
 # for Plex using mkvmerge, and keeps the originals in an _originals folder
@@ -53,9 +54,20 @@ param(
 #   do. If a run was interrupted after the original was moved but before the
 #   rename, the next run finishes the rename (Name.mkv.tmp -> Name.mkv).
 #
+# SHOW TAGS (-ShowTags):
+#   Lists what each file's metadata holds, in the plan and for files that need
+#   no changes. Display only - tags are never edited.
+#     title        the file's title field
+#     global tag   tags about the whole file (comment, encoder, IMDB id...)
+#     track tag    tags on one video / audio / subtitle track
+#     statistics   per-track bitrate etc. that mkvmerge writes itself; shown as
+#                  one short line
+#     mp4 tag      an MP4's own tags
+#
 # PURGE (-Purge):
 #   Lists every _originals folder under -Path with file counts and sizes, asks,
 #   then deletes them. Every folder named _originals under -Path is included.
+#   Menu option 3 converts, then goes straight to this for the same folder.
 #
 # SUBTITLE MATCHING:
 #   An SRT matches a video when its name is the video's name followed by a dot:
@@ -66,7 +78,8 @@ param(
 #   Show.E1 will not pick up Show.E10.en.srt.
 #
 # USAGE:
-#   .\mkv-fix.ps1                          <- interactive (asks everything)
+#   .\mkv-fix.ps1                          <- interactive menu: convert, purge,
+#                                             or convert and purge
 #   .\mkv-fix.ps1 -Path <folder> [options] <- convert
 #   .\mkv-fix.ps1 -Path <folder> -Purge    <- delete _originals folders
 #
@@ -76,6 +89,7 @@ param(
 #   -Remove <list>   Comma-separated literal strings to cut from output names.
 #                    Example: -Remove '.Rus.Eng,.REPACK'
 #   -First <n>       Only convert the first n files that need work.
+#   -ShowTags        List title, global tags and track tags for every file.
 #   -Purge           Delete _originals folders under -Path instead of converting.
 #   -WhatIf          Show the plan and stop. Changes nothing.
 #   -Yes             Skip the confirmation prompt (for unattended runs).
@@ -101,6 +115,11 @@ param(
 #   Deleted files may not be recoverable - -Purge lists everything and asks first.
 #
 # CHANGELOG (newest first):
+#   2.7 - Numbered start menu: Convert, Purge, Convert and purge (converts, then
+#         offers to purge the same folder)
+#         Added -ShowTags (asked in interactive mode): lists title, global tags,
+#         track tags and MP4 tags while analyzing
+#         A failed final rename is now reported as a failure, not as done
 #   2.6 - .plexignore now contains just *; -Purge deletes every _originals
 #         folder under -Path (no marker check - the listing and confirmation
 #         are the safeguard); purge warning simplified
@@ -149,7 +168,7 @@ param(
 #   1.0 - Initial release: remux, English tagging, SRT pickup, SDH flag,
 #         -Test/-Clean/-Help, -LiteralPath throughout
 
-$VERSION = "2.6"
+$VERSION = "2.7"
 
 # --- CONFIGURATION ---
 $ToolsRoot         = Join-Path -Path "$env:LOCALAPPDATA" -ChildPath "EdgeTools"
@@ -167,6 +186,8 @@ $SrtEnglishTokens  = @("eng", "en", "english")
 $ForcedPattern     = '(?i)forced'
 $SdhPattern        = '(?i)\bSDH\b|\bCC\b|closed caption'
 $OriginalsFolder   = "_originals"
+$StatTagPattern    = '^(BPS|DURATION|NUMBER_OF_FRAMES|NUMBER_OF_BYTES|SOURCE_ID|_STATISTICS_\w+)(-\w+)?$'
+$TagValueLength    = 120   # longer tag values are cut in the listing
 $DurationTolerance = 2   # seconds; checked for MKV and MP4 sources
 $AbortPattern      = '(?i)aborting|could not read|truncated|premature end'
 # ---------------------
@@ -196,7 +217,7 @@ function Show-Help {
     Write-Host "  ------------------------------------------------------------------" -ForegroundColor DarkGray
     Write-Host ""
     Write-Host "  USAGE" -ForegroundColor Yellow
-    Write-Host "    .\mkv-fix.ps1                           interactive"
+    Write-Host "    .\mkv-fix.ps1                           interactive menu"
     Write-Host "    .\mkv-fix.ps1 -Path <folder> [options]  convert"
     Write-Host "    .\mkv-fix.ps1 -Path <folder> -Purge     delete _originals folders"
     Write-Host ""
@@ -205,6 +226,7 @@ function Show-Help {
     Write-Host "    -Strip           Drop non-English audio and subtitle tracks."
     Write-Host "    -Remove <list>   Comma-separated strings to cut from output names."
     Write-Host "    -First <n>       Only convert the first n files that need work."
+    Write-Host "    -ShowTags        List title, global tags and track tags for every file."
     Write-Host "    -Purge           Delete _originals folders under -Path (asks first)."
     Write-Host "    -WhatIf          Show the plan and stop."
     Write-Host "    -Yes             Don't ask for confirmation."
@@ -431,14 +453,41 @@ function Get-Mp4Boxes {
     return $boxes
 }
 
+function Get-Mp4Tags {
+    # Text tags from moov/udta/meta/ilst, as "name = value"
+    param([byte[]]$Buf, $Top)
+    $known = @{ "?nam" = "title"; "?cmt" = "comment"; "?too" = "encoder"; "?day" = "date"; "?gen" = "genre"; "?ART" = "artist"
+                "?alb" = "album"; "tvsh" = "show"; "tven" = "episode id"; "tvnn" = "network"; "desc" = "description"
+                "ldes" = "long description"; "cprt" = "copyright" }
+    foreach ($udta in ($Top | Where-Object { $_.Type -eq "udta" })) {
+        foreach ($meta in (Get-Mp4Boxes $Buf $udta.Data $udta.End | Where-Object { $_.Type -eq "meta" })) {
+            $ilst = Get-Mp4Boxes $Buf ($meta.Data + 4) $meta.End | Where-Object { $_.Type -eq "ilst" } | Select-Object -First 1
+            if (-not $ilst) { continue }
+            foreach ($item in (Get-Mp4Boxes $Buf $ilst.Data $ilst.End)) {
+                if ($item.Type -eq "covr") { "cover art (image)"; continue }
+                $parts = @(Get-Mp4Boxes $Buf $item.Data $item.End)
+                $name = if ($known.ContainsKey($item.Type)) { $known[$item.Type] } else { $item.Type }
+                $custom = $parts | Where-Object { $_.Type -eq "name" } | Select-Object -First 1   # "----" items carry their own name
+                if ($custom) { $name = [System.Text.Encoding]::UTF8.GetString($Buf, $custom.Data + 4, $custom.End - $custom.Data - 4) }
+                foreach ($d in ($parts | Where-Object { $_.Type -eq "data" -and ($_.End - $_.Data) -gt 8 })) {
+                    if ((Get-UInt32BE $Buf $d.Data) -ne 1) { continue }   # 1 = UTF-8 text
+                    "$name = " + (Format-TagValue ([System.Text.Encoding]::UTF8.GetString($Buf, $d.Data + 8, $d.End - $d.Data - 8)))
+                }
+            }
+        }
+    }
+}
+
 function Get-Mp4Header {
     # mkvmerge doesn't report MP4 track names or duration, so read the moov box.
-    # Returns Names = @{ <mp4 track_ID> = <name> } and Duration (seconds or $null).
+    # Returns Names = @{ <mp4 track_ID> = <name> }, Duration (seconds or $null) and
+    # Tags (text tags as "name = value").
     # Names come from trak/udta/name; the handler name is used only when it
     # looks meaningful (forced / SDH / CC).
     param([string]$FilePath)
     $names = @{}
     $duration = $null
+    $tagList = @()
     $fs = $null
     try {
         $fs = [System.IO.File]::OpenRead($FilePath)
@@ -462,7 +511,7 @@ function Get-Mp4Header {
             }
             $fs.Position = $start + $size
         }
-        if (-not $moov) { return [pscustomobject]@{ Names = $names; Duration = $null } }
+        if (-not $moov) { return [pscustomobject]@{ Names = $names; Duration = $null; Tags = @() } }
 
         $top = Get-Mp4Boxes $moov 0 $moov.Length
         $mvhd = $top | Where-Object { $_.Type -eq "mvhd" } | Select-Object -First 1
@@ -476,6 +525,8 @@ function Get-Mp4Header {
             }
             if ($scale -gt 0 -and $units -gt 0) { $duration = [double]$units / $scale }
         }
+
+        if ($ShowTags) { $tagList = @(Get-Mp4Tags $moov $top) }
 
         foreach ($trak in ($top | Where-Object { $_.Type -eq "trak" })) {
             $trackId = $null
@@ -509,7 +560,67 @@ function Get-Mp4Header {
     }
     catch { }
     finally { if ($fs) { $fs.Dispose() } }
-    return [pscustomobject]@{ Names = $names; Duration = $duration }
+    return [pscustomobject]@{ Names = $names; Duration = $duration; Tags = $tagList }
+}
+
+function Format-TagValue {
+    # One line, no control characters, cut to a readable length
+    param([string]$Text)
+    $t = ($Text -replace '[\x00-\x1F\x7F]+', ' ').Trim()
+    if ($t.Length -gt $TagValueLength) { $t = $t.Substring(0, $TagValueLength) + "... ($($t.Length) characters)" }
+    return $t
+}
+
+function Get-TagLines {
+    # What a file's metadata holds, one string per line to show
+    param($File, $Info, $Mp4)
+    if (-not $Info) { return }
+    if ($Mp4) { foreach ($t in $Mp4.Tags) { "mp4 tag: $t" }; return }
+
+    $title = [string]$Info.container.properties.title
+    if ($title) { "title: " + (Format-TagValue $title) }
+    if ($File.Extension -ine ".mkv") { return }
+
+    # Via a file, not the console, so accented text survives
+    $xmlFile = [System.IO.Path]::GetTempFileName()
+    $xml = New-Object System.Xml.XmlDocument
+    $xml.XmlResolver = $null
+    try {
+        $null = & $MkvExtract $File.FullName tags $xmlFile 2>&1
+        if ($LASTEXITCODE -ge 2) { throw "mkvextract exit $LASTEXITCODE" }
+        if ((Get-Item -LiteralPath $xmlFile).Length -eq 0) { return }   # no tags at all
+        $xml.Load($xmlFile)
+    }
+    catch { "tags: could not be read"; return }
+    finally { Remove-Item -LiteralPath $xmlFile -Force -ErrorAction SilentlyContinue }
+
+    $stats = @{}
+    foreach ($tag in $xml.SelectNodes("/Tags/Tag")) {
+        $uid = $tag.SelectSingleNode("Targets/TrackUID")
+        $label = "global tag"
+        $track = $null
+        if ($uid) {
+            $track = $Info.tracks | Where-Object { [string]$_.properties.uid -eq $uid.InnerText } | Select-Object -First 1
+            $label = if ($track) { "track tag, $($track.type) $($track.id)" } else { "track tag" }
+        }
+        elseif ($tag.SelectSingleNode("Targets/ChapterUID | Targets/EditionUID")) { $label = "chapter tag" }
+        elseif ($tag.SelectSingleNode("Targets/AttachmentUID")) { $label = "attachment tag" }
+
+        $bps = $null
+        foreach ($simple in $tag.SelectNodes(".//Simple")) {
+            $nameNode = $simple.SelectSingleNode("Name")
+            $valueNode = $simple.SelectSingleNode("String")
+            $name = if ($nameNode) { $nameNode.InnerText } else { "(no name)" }
+            if ($uid -and $name -match $StatTagPattern) {
+                if ($name -match '^BPS' -and $valueNode) { $bps = $valueNode.InnerText }
+                continue
+            }
+            $value = if ($valueNode) { Format-TagValue $valueNode.InnerText } else { "(binary)" }
+            "${label}: $name = $value"
+        }
+        if ($track -and $bps -match '^\d+$') { $stats[[int]$track.id] = "$($track.type) $($track.id) $([math]::Round([double]$bps / 1000)) kb/s" }
+    }
+    if ($stats.Count -gt 0) { "statistics: " + (($stats.Keys | Sort-Object | ForEach-Object { $stats[$_] }) -join ", ") }
 }
 
 # ============================================================
@@ -552,7 +663,7 @@ function New-Skip {
 }
 
 function Get-FilePlan {
-    param($File, $SrtIndex)
+    param($File, $SrtIndex, $Info, $Mp4)
 
     $isMkv = ($File.Extension -ieq ".mkv")
     $outputPath = Get-OutputPath $File
@@ -560,17 +671,15 @@ function Get-FilePlan {
     if (-not $inPlace -and (Test-Path -LiteralPath $outputPath)) {
         return New-Skip $File "output name already taken ($(Split-Path $outputPath -Leaf))" $true
     }
-    $info = Get-MkvInfo $File.FullName
-    if (-not $info) {
+    if (-not $Info) {
         return New-Skip $File "mkvmerge can't read this file" $true
     }
 
     $mp4Names = @{}
     $sourceDuration = $null
-    if ($File.Extension -ieq ".mp4") {
-        $mp4 = Get-Mp4Header $File.FullName
-        $mp4Names = $mp4.Names
-        $sourceDuration = $mp4.Duration
+    if ($Mp4) {
+        $mp4Names = $Mp4.Names
+        $sourceDuration = $Mp4.Duration
     }
 
     # Pass 1: classify every track
@@ -772,7 +881,12 @@ function Invoke-Plan {
         catch { Write-Status "!" "Could not move $($s.File.Name) to $($OriginalsFolder): $($_.Exception.Message)" 4 }
     }
 
-    [System.IO.File]::Move($tmp, $Plan.OutputPath)
+    try { [System.IO.File]::Move($tmp, $Plan.OutputPath) }
+    catch {
+        Write-Status "x" "Converted, but the final rename failed: $($_.Exception.Message)" 4
+        Write-Detail "The finished file is $leaf.tmp - run this again to finish it."
+        return $false
+    }
     $suffix = if ($code -eq 1) { " (mkvmerge warnings)" } else { "" }
     Write-Status "+" "Done -> $leaf$suffix" 4
     return $true
@@ -857,12 +971,28 @@ function Read-YesNo {
 
 function Read-Settings {
     param([string]$DefaultPath)
+    $bar = "  " + ("=" * 60)
+    $line = "  " + ("-" * 60)
     Write-Host ""
-    Write-Host "  mkv-fix v$VERSION" -ForegroundColor Cyan
+    Write-Host $bar -ForegroundColor DarkCyan
+    Write-Host "  MKV-FIX v$VERSION" -ForegroundColor Cyan
+    Write-Host $bar -ForegroundColor DarkCyan
     Write-Host "  (run with -Help to see the direct-use options)" -ForegroundColor DarkGray
     Write-Host ""
-    $m = Read-Host "  [C]onvert files or [P]urge $OriginalsFolder folders (C)"
-    $isPurge = ($m -match '^(?i)p')
+    Write-Host "  1) Convert files" -ForegroundColor White
+    Write-Host "  2) Purge $OriginalsFolder folders" -ForegroundColor White
+    Write-Host "  3) Convert and purge" -ForegroundColor White
+    Write-Host "  Q) Quit" -ForegroundColor White
+    Write-Host $line -ForegroundColor DarkGray
+    while ($true) {
+        $m = "$(Read-Host '  Select')".Trim()
+        if ($m -ieq "q") { return $null }
+        if ($m -in @("1", "2", "3")) { break }
+        Write-Status "!" "Enter 1, 2, 3 or Q" 2
+    }
+    $doConvert = ($m -ne "2")
+    $doPurge = ($m -ne "1")
+    Write-Host ""
     while ($true) {
         $p = Read-Host "  Folder to scan [$DefaultPath]"
         if ([string]::IsNullOrWhiteSpace($p)) { $p = $DefaultPath }
@@ -872,43 +1002,38 @@ function Read-Settings {
     }
     $s = $false
     $r = ""
-    if (-not $isPurge) {
+    $t = $false
+    if ($doConvert) {
         $s = Read-YesNo "Strip non-English audio and subtitle tracks?"
         if (Read-YesNo "Cut text from output names?") {
             $r = Read-Host "  Text to cut (exact, case-sensitive, comma-separated)"
         }
+        $t = Read-YesNo "Show the tags in each file?" $true
     }
-    return [pscustomobject]@{ Purge = $isPurge; Path = $p; Strip = $s; Remove = $r }
+    return [pscustomobject]@{ Convert = $doConvert; Purge = $doPurge; Path = $p; Strip = $s; Remove = $r; ShowTags = $t }
 }
 
 # ============================================================
 # MAIN
 # ============================================================
 
-function Main {
-    if ($Help -or ($Path -in @("--help", "-help", "-h", "/h", "/?", "-?", "help", "?"))) { Show-Help; return }
+function Write-TagLines {
+    param($Lines)
+    if (@($Lines).Count -eq 0) { Write-Detail "no tags"; return }
+    foreach ($l in $Lines) { Write-Host "      $l" -ForegroundColor DarkCyan }
+}
 
-    $defaultPath = if ($ScriptDir) { $ScriptDir } else { (Get-Location).Path }
-
-    if ($Interactive) {
-        $settings = Read-Settings $defaultPath
-        $Purge = $settings.Purge; $Path = $settings.Path; $Strip = $settings.Strip; $Remove = $settings.Remove
-    }
-    elseif (-not $Path) { $Path = $defaultPath }
-
-    if (-not (Test-Path -LiteralPath $Path -PathType Container)) { Write-Status "x" "Folder not found: $Path"; return }
-    $Path = (Get-Item -LiteralPath $Path).FullName
-
-    if ($Purge) { Invoke-Purge; return }
-
+function Invoke-Convert {
+    # Returns $false if cancelled or unable to start, otherwise $true
     # Portable MKVToolNix in EdgeTools, installed / updated as needed
     Initialize-Web
     $tool = Update-MkvToolNix
     if (-not $tool) {
         Write-Status "x" "MKVToolNix isn't installed and couldn't be downloaded. The first run needs internet access."
-        return
+        return $false
     }
     $MkvMerge = $tool.Exe
+    $MkvExtract = Join-Path -Path (Split-Path $tool.Exe -Parent) -ChildPath "mkvextract.exe"
 
     $RemoveList = @()
     if ($Remove) { $RemoveList = @($Remove -split "," | Where-Object { $_ -ne "" }) }
@@ -924,7 +1049,7 @@ function Main {
     $srtIndex = @($all | Where-Object { $_.Extension -ieq ".srt" })
     $temps = @($all | Where-Object { $_.Name -like "*.mkv.tmp" })
 
-    if ($videos.Count -eq 0 -and $temps.Count -eq 0) { Write-Status "!" "No .mp4, .avi or .mkv files found."; return }
+    if ($videos.Count -eq 0 -and $temps.Count -eq 0) { Write-Status "!" "No .mp4, .avi or .mkv files found."; return $true }
 
     # Leftover Name.mkv.tmp with no source still waiting to produce it = a run
     # that stopped after moving the original. If it reads cleanly, finish it.
@@ -942,10 +1067,28 @@ function Main {
     }
 
     Write-Status "*" "Inspecting $($videos.Count) file(s)..."
-    foreach ($v in $videos) { $results += Get-FilePlan $v $srtIndex }
+    foreach ($v in $videos) {
+        $info = Get-MkvInfo $v.FullName
+        $mp4 = if ($info -and $v.Extension -ieq ".mp4") { Get-Mp4Header $v.FullName } else { $null }
+        $result = Get-FilePlan $v $srtIndex $info $mp4
+        if ($ShowTags) { $result | Add-Member -NotePropertyName TagLines -NotePropertyValue @(Get-TagLines $v $info $mp4) }
+        $results += $result
+    }
     $plans = @($results | Where-Object { -not $_.IsSkip })
     $skips = @($results | Where-Object { $_.IsSkip })
     if ($First -gt 0 -and $plans.Count -gt $First) { $plans = @($plans | Select-Object -First $First) }
+
+    # --- TAGS in files the plan won't list (above the plan, so the plan stays by the prompt) ---
+    $tagged = @($skips | Where-Object { $_.PSObject.Properties["TagLines"] })
+    if ($ShowTags -and $tagged.Count -gt 0) {
+        Write-Host ""
+        Write-Host "  TAGS IN SKIPPED FILES" -ForegroundColor Yellow
+        Write-Host ""
+        foreach ($s in $tagged) {
+            Write-Host "  $($s.File.FullName.Substring($Path.Length).TrimStart('\', '/'))" -ForegroundColor White
+            Write-TagLines $s.TagLines
+        }
+    }
 
     # --- PLAN ---
     Write-Host ""
@@ -962,6 +1105,7 @@ function Main {
         Write-Host "  [$i] $rel" -ForegroundColor White
         Write-Detail "-> $(Split-Path $p.OutputPath -Leaf)"
         foreach ($n in $p.Notes) { Write-Detail $n }
+        if ($ShowTags -and $p.Kind -eq "Convert") { Write-TagLines $p.TagLines }
         foreach ($w in $p.Warnings) { Write-Status "!" $w 6 }
     }
 
@@ -979,12 +1123,12 @@ function Main {
     }
     Write-Host ""
 
-    if ($plans.Count -eq 0) { Write-Status "+" "Nothing to do."; return }
-    if ($WhatIf) { Write-Status "*" "WhatIf: no changes made."; return }
+    if ($plans.Count -eq 0) { Write-Status "+" "Nothing to convert."; return $true }
+    if ($WhatIf) { Write-Status "*" "WhatIf: no changes made."; return $true }
 
     if (-not $Yes) {
         Write-Detail "Originals and SRTs used will move to an $OriginalsFolder folder beside each file." 2
-        if (-not (Read-YesNo "Process $($plans.Count) file(s)?")) { Write-Status "*" "Cancelled."; return }
+        if (-not (Read-YesNo "Process $($plans.Count) file(s)?")) { Write-Status "*" "Cancelled."; return $false }
         Write-Host ""
     }
 
@@ -999,6 +1143,29 @@ function Main {
     Write-Host ""
     $level = if ($failed -gt 0) { "!" } else { "+" }
     Write-Status $level "Finished: $ok converted, $failed failed, $($skips.Count) skipped."
+    return $true
+}
+
+function Main {
+    if ($Help -or ($Path -in @("--help", "-help", "-h", "/h", "/?", "-?", "help", "?"))) { Show-Help; return }
+
+    $defaultPath = if ($ScriptDir) { $ScriptDir } else { (Get-Location).Path }
+
+    $doConvert = -not $Purge
+    if ($Interactive) {
+        $settings = Read-Settings $defaultPath
+        if (-not $settings) { return }
+        $doConvert = $settings.Convert; $Purge = $settings.Purge; $Path = $settings.Path
+        $Strip = $settings.Strip; $Remove = $settings.Remove; $ShowTags = $settings.ShowTags
+    }
+    elseif (-not $Path) { $Path = $defaultPath }
+
+    if (-not (Test-Path -LiteralPath $Path -PathType Container)) { Write-Status "x" "Folder not found: $Path"; return }
+    $Path = (Get-Item -LiteralPath $Path).FullName
+
+    # Convert and purge: cancelling the convert (or a missing tool) stops there
+    if ($doConvert) { if (-not (Invoke-Convert)) { return } }
+    if ($Purge) { Invoke-Purge }
 }
 
 Main
