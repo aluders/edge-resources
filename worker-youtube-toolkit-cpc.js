@@ -1,5 +1,5 @@
 /********************************************************************
-  YouTube Toolkit  v1.2
+  YouTube Toolkit  v1.3
   --------------------------------------------------
   Combines the YouTube Scheduler and YouTube Redirect
   workers into a single deployment per church.
@@ -11,10 +11,27 @@
                      crosses a UTC hour boundary you may need 3 crons.
                      Example (9 AM service): * 15, * 16, * 17 * * sun
                      Example (10:30 service): * 17, * 18 * * sun
-    - End stream:    Single cron at the UTC hour that falls within your
-                     end window in both seasons (window must be wide enough
-                     to contain both PT times).
-                     Example: 0 20 * * sun covers 1PM PDT / 12PM PST
+    - End stream:    One cron listing both UTC hours that can equal your
+                     end time. The window check skips the wrong one.
+                     Example (1 PM end): 0 20,21 * * sun
+    - Holidays:      One cron covering the UTC date(s) and hour(s) of the
+                     holiday go-live window (see Holiday Go-Live below)
+    Hours can be combined in one trigger, e.g. * 15,16,17 * * sun
+
+  Holiday Go-Live (go-live only):
+    Takes a broadcast live on a specific date. It does NOT create the
+    broadcast or end the stream.
+    1. Create the broadcast in YouTube Studio for that date, using the
+       usual stream key. Turn Auto-start OFF.
+    2. Add the date and Pacific window to the HOLIDAY_GO_LIVE constant:
+         "2026-12-24 15:55-16:10"
+    3. Add a cron covering that window in UTC. PST is +8, PDT is +7, and
+       evening services can land on the next UTC day.
+       Example (Dec 24, 3:55-4:10 PM PST): * 0,23 24,25 12 *
+    - Crons repeat yearly but do nothing unless the date is listed
+    - If a listed date is a Sunday, its window(s) replace the normal
+      Sunday go-live window that day
+    - Supports one waiting broadcast per day (matched by date, not time)
 
   Redirect Routes (subdomain-based):
     live.*  → Latest live / upcoming / recent stream
@@ -63,6 +80,13 @@
     - last.*?refresh  Bypass cache
 
   Changelog:
+    v1.3 - Added holiday go-live: HOLIDAY_GO_LIVE and
+           ENABLE_HOLIDAY_GO_LIVE constants
+         - NOTIFICATION_BODY is now generic so it fits any service
+         - live.* now picks the soonest upcoming broadcast and ignores
+           ones more than 6 hours past their start time
+         - live.* is now cached for 5 minutes (CACHE_TTL_LIVE)
+         - ?test now shows holiday entries and flags invalid ones
     v1.2 - Added LIVE_TITLE_PREFIX and LAST_TITLE_PREFIX: each redirect
            route now only considers videos whose title starts with its
            prefix (case-insensitive; "" = no filtering)
@@ -101,6 +125,12 @@ const GO_LIVE_START_MIN_PT = 27;   // Minute to start attempting (PT)
 const GO_LIVE_END_HOUR_PT = 10;     // Hour to stop attempting (PT)
 const GO_LIVE_END_MIN_PT = 35;     // Minute to stop attempting (PT)
 
+// HOLIDAY GO LIVE: Extra dates to go live, as "YYYY-MM-DD HH:MM-HH:MM" (24-hour PT)
+// Go-live only. Each date also needs a cron covering it (see Holiday Go-Live above)
+const HOLIDAY_GO_LIVE = [
+  "2026-12-24 17:27-17:35",  // Christmas Eve, 5:30 PM
+];
+
 // END STREAM TIMING: When to automatically end the live stream
 const END_STREAM_START_HOUR_PT = 13;
 const END_STREAM_START_MIN_PT = 0;
@@ -123,7 +153,7 @@ const YT_STREAM_ID = "xZ8LTstrCOotf74qO0dOFA1768252326942616";
 // GO-LIVE NOTIFICATION: Keep subject and body short for SMS gateways (plain text only, no emoji)
 // NOTIFICATION_TO is set as a plain text Cloudflare environment variable (not in code)
 const NOTIFICATION_SUBJECT = "CPC Live";
-const NOTIFICATION_BODY = "Sunday service is now live.";
+const NOTIFICATION_BODY = "Service is now live.";
 
 /********************************************************************
   REDIRECT CONFIGURATION
@@ -141,9 +171,10 @@ const LAST_TITLE_PREFIX = "CPC Live - ";
 // Higher = finds older matches; no extra API quota cost (still 2 calls).
 const REDIRECT_SCAN_LIMIT = 50;
 
-const CACHE_TTL      = 21600; // 6 hours
+const CACHE_TTL      = 21600; // 6 hours (last.*)
+const CACHE_TTL_LIVE = 300;   // 5 minutes (live.*) - short so it follows broadcast changes
 // Prefixes are part of the cache key so changing them busts the cache automatically
-const CACHE_KEY_LIVE = `https://cache.local/yt-redirect-live/${UPLOADS_PLAYLIST_ID}/${encodeURIComponent(LIVE_TITLE_PREFIX)}`;
+const CACHE_KEY_LIVE = `https://cache.local/yt-redirect-live-v2/${UPLOADS_PLAYLIST_ID}/${encodeURIComponent(LIVE_TITLE_PREFIX)}`;
 const CACHE_KEY_LAST = `https://cache.local/yt-redirect-last/${UPLOADS_PLAYLIST_ID}/${encodeURIComponent(LAST_TITLE_PREFIX)}`;
 
 /********************************************************************
@@ -152,10 +183,11 @@ const CACHE_KEY_LAST = `https://cache.local/yt-redirect-last/${UPLOADS_PLAYLIST_
 const ENABLE_SCHEDULING = true;
 const ENABLE_GO_LIVE = true;
 const ENABLE_AUTO_END = true;
-const ENABLE_GO_LIVE_NOTIFICATION = false;
-const ENABLE_NOTIFICATION_SUBJECT = true;  // Set to false to omit subject (cleaner for SMS gateways)
+const ENABLE_HOLIDAY_GO_LIVE = true;  // Uses the HOLIDAY_GO_LIVE list; also needs ENABLE_GO_LIVE
+const ENABLE_GO_LIVE_NOTIFICATION = true;
+const ENABLE_NOTIFICATION_SUBJECT = false;  // Set to false to omit subject (cleaner for SMS gateways)
 const ENABLE_REDIRECT = true;
-const VERBOSE_LOGGING = true;
+const VERBOSE_LOGGING = false;
 const DEVELOPER_MODE = false;
 
 function devModeOn() {
@@ -250,15 +282,28 @@ export default {
       return;
     }
 
-    // SUNDAY GO-LIVE
-    if (!cronString.includes("sun")) {
-      console.log("⚠️  Unknown cron pattern - not Thursday, not Sunday");
+    // HOLIDAY LOOKUP: any windows listed for today's Pacific date?
+    const isSundayCron = cronString.includes("sun");
+    const holiday = ENABLE_HOLIDAY_GO_LIVE
+      ? parseHolidayGoLive(HOLIDAY_GO_LIVE)
+      : { entries: [], invalid: [] };
+    if (holiday.invalid.length) {
+      console.error(`⚠️ Ignored invalid HOLIDAY_GO_LIVE entries: ${holiday.invalid.join(" | ")}`);
+    }
+    const todayDate = `${pt.year}-${pt.month}-${pt.day}`;
+    const holidayWindows = holiday.entries.filter(h => h.date === todayDate);
+    const isHoliday = holidayWindows.length > 0;
+
+    // SUNDAY / HOLIDAY GO-LIVE
+    if (!isSundayCron && !isHoliday) {
+      if (!VERBOSE_LOGGING) logSimple("⏭️ No Sunday or holiday go-live for this cron today");
+      logKeyValue("Reason", "Not Thursday, not Sunday, and today is not in HOLIDAY_GO_LIVE");
       logKeyValue("Cron Pattern", cronString);
       console.log("Skipping all logic\n" + "=".repeat(60) + "\n");
       return;
     }
 
-    logSection("SUNDAY GO-LIVE CHECK");
+    logSection(isHoliday ? "HOLIDAY GO-LIVE CHECK" : "SUNDAY GO-LIVE CHECK");
 
     if (!ENABLE_GO_LIVE) {
       logKeyValue("Status", "⚠️ DISABLED");
@@ -277,37 +322,35 @@ export default {
     const currentHour = parseInt(pt.hour, 10);
     const currentMin = parseInt(pt.minute, 10);
     const currentTimeMinutes = currentHour * 60 + currentMin;
-    const windowStartMinutes = GO_LIVE_START_HOUR_PT * 60 + GO_LIVE_START_MIN_PT;
-    const windowEndMinutes = GO_LIVE_END_HOUR_PT * 60 + GO_LIVE_END_MIN_PT;
+    // Holiday windows replace the Sunday window on listed dates
+    const goLiveWindows = isHoliday ? holidayWindows : [{
+      start: GO_LIVE_START_HOUR_PT * 60 + GO_LIVE_START_MIN_PT,
+      end:   GO_LIVE_END_HOUR_PT * 60 + GO_LIVE_END_MIN_PT
+    }];
+    const windowLabel = goLiveWindows.map(formatWindow).join(", ");
 
     logKeyValue("Current Time (PT)", `${currentHour}:${pad2(currentMin)}`);
-    logKeyValue("Window Start", `${GO_LIVE_START_HOUR_PT}:${pad2(GO_LIVE_START_MIN_PT)}`);
-    logKeyValue("Window End", `${GO_LIVE_END_HOUR_PT}:${pad2(GO_LIVE_END_MIN_PT)}`);
+    logKeyValue("Go-Live Window(s)", windowLabel);
 
-    const inWindow = currentTimeMinutes >= windowStartMinutes && currentTimeMinutes <= windowEndMinutes;
+    const inWindow = goLiveWindows.some(w => currentTimeMinutes >= w.start && currentTimeMinutes <= w.end);
 
     logKeyValue("Inside Window?", inWindow ? "✅ YES - WILL ATTEMPT GO-LIVE" : "❌ NO - SKIPPING");
 
     if (!VERBOSE_LOGGING && !inWindow) {
-      logSimple(`⏭️ Outside window (${currentHour}:${pad2(currentMin)} not in ${GO_LIVE_START_HOUR_PT}:${pad2(GO_LIVE_START_MIN_PT)}-${GO_LIVE_END_HOUR_PT}:${pad2(GO_LIVE_END_MIN_PT)})`);
+      logSimple(`⏭️ Outside ${isHoliday ? "holiday " : ""}window (${currentHour}:${pad2(currentMin)} not in ${windowLabel})`);
     }
 
     if (!inWindow) {
       logSubSection("WHY SKIPPING: Outside Time Window");
       logKeyValue("Current Time", `${currentHour}:${pad2(currentMin)}`);
-      logKeyValue("Window", `${GO_LIVE_START_HOUR_PT}:${pad2(GO_LIVE_START_MIN_PT)} - ${GO_LIVE_END_HOUR_PT}:${pad2(GO_LIVE_END_MIN_PT)}`);
-      if (currentTimeMinutes < windowStartMinutes) {
-        logKeyValue("Reason", "Too early");
-      } else {
-        logKeyValue("Reason", "Too late");
-      }
+      logKeyValue("Window", windowLabel);
       console.log("\n" + "=".repeat(60) + "\n");
       // No return - fall through to end-stream check
     } else {
 
     // INSIDE WINDOW - ATTEMPT GO-LIVE
     logSubSection("🎬 EXECUTING GO-LIVE SEQUENCE");
-    if (!VERBOSE_LOGGING) logSimple(`🎬 Inside window - attempting go-live...`);
+    if (!VERBOSE_LOGGING) logSimple(`🎬 Inside ${isHoliday ? "holiday " : ""}window - attempting go-live...`);
 
     ctx.waitUntil(
       (async () => {
@@ -363,6 +406,7 @@ export default {
     } // end of else (inWindow go-live)
 
     // CHECK FOR AUTO-END STREAM WINDOW
+    if (!isSundayCron) return; // Holiday crons only handle go-live
     if (!ENABLE_AUTO_END) return;
 
     logSection("AUTO-END STREAM CHECK");
@@ -478,8 +522,10 @@ export default {
 
         await cache.put(
           cacheReq,
-          new Response(result.id, { headers: { "Content-Type": "text/plain" } }).clone(),
-          { expirationTtl: CACHE_TTL }
+          new Response(result.id, { headers: {
+            "Content-Type":  "text/plain",
+            "Cache-Control": `public, max-age=${isLive ? CACHE_TTL_LIVE : CACHE_TTL}`
+          } })
         );
 
         return redirectForMode(result.id, isEmbed);
@@ -611,6 +657,13 @@ export default {
       report += `  Target: ${GO_LIVE_START_HOUR_PT}:${pad2(GO_LIVE_START_MIN_PT)} - ${GO_LIVE_END_HOUR_PT}:${pad2(GO_LIVE_END_MIN_PT)} PT\n`;
       report += `  In Window: ${inWindow ? "YES ✅" : "NO ⏭️"}\n`;
 
+      const holidayCfg = parseHolidayGoLive(HOLIDAY_GO_LIVE);
+      report += `\nHOLIDAY GO-LIVE\n`;
+      report += `  ENABLE_HOLIDAY_GO_LIVE: ${ENABLE_HOLIDAY_GO_LIVE}\n`;
+      if (!holidayCfg.entries.length && !holidayCfg.invalid.length) report += `  HOLIDAY_GO_LIVE: Not set\n`;
+      holidayCfg.entries.forEach(h => { report += `  ✅ ${h.date} ${formatWindow(h)} PT\n`; });
+      holidayCfg.invalid.forEach(t => { report += `  ❌ Invalid, ignored: ${t}\n`; });
+
       report += `\nDST INFORMATION\n`;
       report += `  17 UTC = ${getPacificTimeParts(new Date(Date.UTC(2025, 1, 1, 17, 0))).hour}:00 PT (winter/PST)\n`;
       report += `  18 UTC = ${getPacificTimeParts(new Date(Date.UTC(2025, 1, 1, 18, 0))).hour}:00 PT (winter/PST)\n`;
@@ -619,6 +672,7 @@ export default {
       report += `  CHANNEL_ID: ${CHANNEL_ID}\n`;
       report += `  UPLOADS_PLAYLIST_ID: ${UPLOADS_PLAYLIST_ID}\n`;
       report += `  CACHE_TTL: ${CACHE_TTL} seconds (${CACHE_TTL / 3600} hours)\n`;
+      report += `  CACHE_TTL_LIVE: ${CACHE_TTL_LIVE} seconds\n`;
 
       report += `\nDEVELOPER MODE: ${DEVELOPER_MODE}\n`;
 
@@ -735,17 +789,22 @@ async function handleLive(authHeader) {
   if (target) { reason = "live"; }
 
   if (!target) {
-    target = videos.find(
-      v =>
-        v.snippet.liveBroadcastContent === "upcoming" ||
-        (v.liveStreamingDetails?.scheduledStartTime && !v.liveStreamingDetails?.actualEndTime)
-    );
-    if (target) { reason = "upcoming"; }
+    // Soonest first; skip broadcasts that never happened (6+ hours past start)
+    const staleCutoff = Date.now() - 6 * 60 * 60 * 1000;
+    const startOf = v => new Date(v.liveStreamingDetails?.scheduledStartTime || 0).getTime();
+    target = videos
+      .filter(v =>
+        (v.snippet.liveBroadcastContent === "upcoming" ||
+          (v.liveStreamingDetails?.scheduledStartTime && !v.liveStreamingDetails?.actualEndTime)) &&
+        startOf(v) >= staleCutoff
+      )
+      .sort((a, b) => startOf(a) - startOf(b))[0];
+    if (target) { reason = "soonest upcoming"; }
   }
 
   if (!target) {
     videos.sort((a, b) => new Date(b.snippet.publishedAt) - new Date(a.snippet.publishedAt));
-    target = videos[0];
+    target = videos.find(v => v.snippet.liveBroadcastContent !== "upcoming") || videos[0];
     reason = "newest matching upload (no live or upcoming found)";
   }
 
@@ -1390,6 +1449,33 @@ async function sendNotificationEmail(token, env) {
   } catch (err) {
     return `❌ Error: ${err.toString()}`;
   }
+}
+
+/********************************************************************
+  HELPER: HOLIDAY GO-LIVE
+  Parses HOLIDAY_GO_LIVE entries like "2026-12-24 15:55-16:10" (24-hour PT).
+  Bad entries are reported, never fatal, so Sundays keep working.
+********************************************************************/
+function parseHolidayGoLive(list) {
+  const entries = [], invalid = [];
+  for (const text of list.map(t => String(t).trim()).filter(Boolean)) {
+    const m = text.match(/^(\d{4}-\d{2}-\d{2})\s+(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})$/);
+    const d = m && new Date(`${m[1]}T00:00:00Z`);
+    const dateOk = d && !isNaN(d) && d.toISOString().startsWith(m[1]);
+    const start = m && +m[2] * 60 + +m[3];
+    const end   = m && +m[4] * 60 + +m[5];
+    if (!dateOk || +m[2] > 23 || +m[4] > 23 || +m[3] > 59 || +m[5] > 59 || end < start) {
+      invalid.push(text);
+    } else {
+      entries.push({ date: m[1], start, end });
+    }
+  }
+  return { entries, invalid };
+}
+
+function formatWindow({ start, end }) {
+  const t = mins => `${Math.floor(mins / 60)}:${pad2(mins % 60)}`;
+  return `${t(start)}-${t(end)}`;
 }
 
 /********************************************************************
