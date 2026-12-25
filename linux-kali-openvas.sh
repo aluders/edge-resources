@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# KALI SCRIPT v2.1
+# KALI SCRIPT v2.2
 # ==============================================================================
 #
 # WHAT IT DOES
@@ -58,7 +58,7 @@
 #   sudo ./kali-script.sh --backup
 #   sudo ./kali-script.sh --restore ~/kali-backup-20260911-193000.tar.gz
 #
-# NOTES — Kali Script v2.1
+# NOTES — Kali Script v2.2
 # -----
 #   - Must run as root (re-execs with sudo).
 #   - Built against Kali 2026.3 rolling, amd64, GVM 25.04.x stack as
@@ -99,6 +99,9 @@
 #
 # VERSION HISTORY
 # ----------------
+#   v2.2 - Fixed intermittent "Installed speedtest is not Ookla". grep -q
+#          quit on the first match, speedtest died of SIGPIPE, and
+#          pipefail turned the match into a failure.
 #   v2.1 - --clean. Lists, confirms (type "clean" unless -y), then removes:
 #          stopped PostgreSQL clusters older than the online one holding
 #          gvmd, their now-unused postgresql-VER packages, gvmd
@@ -142,7 +145,7 @@
 #   v1.0 - Initial release from live recon of the existing Kali GVM VM.
 # ==============================================================================
 set -uo pipefail
-SCRIPT_VERSION="2.1"
+SCRIPT_VERSION="2.2"
 GSAD_LISTEN="0.0.0.0"
 GSAD_PORT="443"
 GSAD_OVERRIDE_DIR="/etc/systemd/system/gsad.service.d"
@@ -736,10 +739,12 @@ speedtest_bin() {
   command -v speedtest 2>/dev/null || return 1
 }
 speedtest_is_ookla() {
-  local bin
+  local bin help
   bin=$(speedtest_bin) || return 1
   # --version is just "1.2.0.84" — the Ookla string lives in --help.
-  "$bin" --help 2>&1 | grep -qi "ookla"
+  # Capture first: piping into grep -q can SIGPIPE speedtest under pipefail.
+  help=$("$bin" --help 2>&1)
+  grep -qi "ookla" <<<"$help"
 }
 speedtest_version_string() {
   local bin
