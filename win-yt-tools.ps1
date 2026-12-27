@@ -1,5 +1,5 @@
 # ============================================================================
-# yt-toolkit.ps1 v1.5
+# yt-tools.ps1 v1.6
 # ============================================================================
 #
 # Imports YouTube subscriptions and playlists into a Google account from a
@@ -60,6 +60,8 @@
 #     asks you to sign in again when that happens.
 #
 # CHANGELOG (newest first)
+#   1.6  Renamed from yt-toolkit.ps1 to yt-tools.ps1. Log files are now named
+#        yt-tools_<date>.log. Saved sign-ins and data stay in EdgeTools\yt.
 #   1.5  New flags -Account, -Import and -Yes, so an import can run without
 #        any prompts, for example from Task Scheduler. With -Yes, a sign-in
 #        that no longer works stops the script instead of opening a browser.
@@ -95,7 +97,7 @@ param(
 )
 
 # ---------------------------------------------------------------- CONFIG ----
-$ScriptVersion  = '1.5'
+$ScriptVersion  = '1.6'
 $EdgeRoot       = Join-Path $env:LOCALAPPDATA 'EdgeTools'
 $DataDir        = Join-Path $EdgeRoot 'yt'
 $AccountsDir    = Join-Path $DataDir 'accounts'
@@ -126,7 +128,7 @@ function Show-Header {
     $bar = '=' * 60
     Write-Host ''
     Write-Host $bar -ForegroundColor DarkCyan
-    Write-Host "  YT TOOLKIT v$ScriptVersion" -ForegroundColor Cyan
+    Write-Host "  YT TOOLS v$ScriptVersion" -ForegroundColor Cyan
     Write-Host '  YouTube subscription and playlist import' -ForegroundColor Gray
     Write-Host $bar -ForegroundColor DarkCyan
     Write-Host ''
@@ -166,7 +168,7 @@ function Get-OAuthClient {
         Write-Info 'Using the OAuth client saved by gyb-toolkit.'
     }
     if (-not (Test-Path $ClientFile)) {
-        if ($Yes) { Write-Fail 'No OAuth client saved yet. Run yt-toolkit without -Yes once to set it up.'; return $null }
+        if ($Yes) { Write-Fail 'No OAuth client saved yet. Run yt-tools without -Yes once to set it up.'; return $null }
         Write-Warn 'No OAuth client found. Enter the Desktop client from your Cloud project.'
         $id     = (Read-Host 'Client ID').Trim()
         $secret = (Read-Host 'Client secret').Trim()
@@ -303,7 +305,7 @@ function Open-SavedAccount([string]$Path, $Client) {
     if (Update-AccessToken $acct) { Write-Ok "Signed in as $($acct.email)."; return $acct }
     if ($Yes) {
         Write-Fail "The saved sign-in for $($acct.email) did not work: $script:TokenError"
-        Write-Warn 'If it has expired (Testing-mode sign-ins last 7 days), run yt-toolkit without -Yes and sign in again.'
+        Write-Warn 'If it has expired (Testing-mode sign-ins last 7 days), run yt-tools without -Yes and sign in again.'
         return $null
     }
     Write-Warn "The saved sign-in for $($acct.email) has expired (Testing-mode sign-ins last 7 days)."
@@ -313,7 +315,7 @@ function Open-SavedAccount([string]$Path, $Client) {
 
 function Get-NamedAccount([string]$Email, $Client) {
     $file = @(Get-ChildItem $AccountsDir -Filter '*.json' -ErrorAction SilentlyContinue | Where-Object { $_.BaseName -eq $Email })
-    if (-not $file.Count) { Write-Fail "No saved sign-in for $Email. Run yt-toolkit without flags and sign in first."; return $null }
+    if (-not $file.Count) { Write-Fail "No saved sign-in for $Email. Run yt-tools without flags and sign in first."; return $null }
     $a = Open-SavedAccount $file[0].FullName $Client
     if (-not $a) { return $null }
     if ($a.email -ne $Email) { Write-Fail "Signed in as $($a.email), not $Email. Nothing was imported."; return $null }
@@ -754,8 +756,8 @@ function Invoke-Main {
     foreach ($d in @($DataDir, $AccountsDir, $LogDir)) {
         if (-not (Test-Path $d)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
     }
-    $script:LogFile = Join-Path $LogDir ("yt-toolkit_{0}.log" -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
-    Write-Log "yt-toolkit v$ScriptVersion started"
+    $script:LogFile = Join-Path $LogDir ("yt-tools_{0}.log" -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
+    Write-Log "yt-tools v$ScriptVersion started"
 
     if ($Import -and $Import -notin @('Subscriptions', 'Playlists')) {
         Write-Fail '-Import must be Subscriptions or Playlists.'; return
