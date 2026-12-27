@@ -1,7 +1,7 @@
 # ============================================================
 # wu-tools.ps1
 # ============================================================
-# Windows Update toolkit. Run with no arguments for a menu:
+# Windows Update tools. Run with no arguments for a menu:
 #
 #   1) Reset Windows Update - then asks whether to run the
 #      disk cleanup stage, and whether to include DISM
@@ -73,7 +73,7 @@
 #          ... would no longer be valid" under irm | iex. Dropped
 #          [ValidateSet] on -Action; the value is checked in MAIN.
 #   v1.0 - Merged Reset-WindowsUpdate.ps1 v2.1 and
-#          Hide-WindowsUpdateKB.ps1 v2.0 into one toolkit with
+#          Hide-WindowsUpdateKB.ps1 v2.0 into one script with
 #          a start menu and -Action for non-interactive runs.
 #          Hide/unhide changes from Hide-WindowsUpdateKB v2.0:
 #          searches with explicit criteria (not-installed +
