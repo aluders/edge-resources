@@ -1,11 +1,11 @@
 # ==============================================================
-# ps-upload-b2.ps1 - Backblaze B2 upload
+# backblaze.ps1 - Backblaze B2 upload
 # Edge Integrated - Edge Tools
 #
 # Usage:
 #   irm backblaze.vcc.net | iex
 #   & ([scriptblock]::Create((irm backblaze.vcc.net))) -Bucket my-bucket -Path /path/to/dir
-#   ./ps-upload-b2.ps1 <AppId> <AppKey> <Bucket> <Path> -Prefix backups/2026-12/
+#   ./backblaze.ps1 <AppId> <AppKey> <Bucket> <Path> -Prefix backups/2026-12/
 #
 # Parameters (all optional, prompted for if omitted). With the first
 # four given there are no prompts at all:
