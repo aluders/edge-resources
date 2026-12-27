@@ -1,45 +1,72 @@
-# =============================================================================
-# backblaze.ps1  v1.2
-# -----------------------------------------------------------------------------
-# B2 Upload Automation Script (Windows / PowerShell)
+# ==============================================================
+# ps-upload-b2.ps1 - Backblaze B2 upload
+# Edge Integrated - Edge Tools
 #
-# Interactive PowerShell port of backblaze.sh. Run with:
+# Usage:
 #   irm backblaze.vcc.net | iex
+#   & ([scriptblock]::Create((irm backblaze.vcc.net))) -Bucket my-bucket -Path /path/to/dir
+#   ./ps-upload-b2.ps1 <AppId> <AppKey> <Bucket> <Path> -Prefix backups/2026-12/
 #
-# Two backends:
-#   rclone  -- multipart / chunked upload (recommended for large files / NAS)
-#   native  -- B2 b2_upload_file over HttpClient (single request, max 5 GB/file)
+# Parameters (all optional, prompted for if omitted). With the first
+# four given there are no prompts at all:
+#   -AppId       B2 application key ID
+#   -AppKey      B2 application key
+#   -Bucket      Bucket ID or name
+#   -Path        Local file, or folder uploaded recursively
+#   -Prefix      Remote path prefix, e.g. backups/2026-12/
+#   -Mode        auto | rclone | native (default auto)
+#   -BucketName  Bucket name for rclone, if it can't be looked up
+#   -Cutoff      auto: warn if native has to send a file this big (bytes)
+#   -SkipHash    rclone: --b2-disable-checksum (no full-file SHA-1)
+#   -ChunkSize   rclone chunk size (default 96M)
+#   -Transfers   rclone parallel transfers (default 4)
+#   -NoInstall   Don't download rclone if it's missing
 #
-# MODE BEHAVIOR:
-#   auto    Prefer rclone. If missing, download portable rclone to
-#           %LOCALAPPDATA%\EdgeTools\backblaze\rclone\. Fall back to native.
-#   rclone  rclone only; download if needed, stop if unavailable
-#   native  B2 native API only (no rclone download)
+# Modes:
+#   auto    Prefer rclone, downloading a portable copy if there isn't
+#           one. Falls back to native.
+#   rclone  Multipart upload, best for large files. Stops if unavailable
+#   native  B2 API directly. One request per file, 5 GB max
 #
-# PROMPTS:
-#   App Key ID, App Key (hidden), bucket id or name, remote prefix,
-#   local file or folder, mode. Advanced prompt covers bucket name,
-#   auto cutoff, skip hash, chunk size, transfers, and no-install.
+# Notes:
+#   Runs on Windows, macOS and Linux (Windows PowerShell 5.1 or
+#   PowerShell 7+). No admin, Homebrew, jq or python needed.
+#   Blocks idle sleep while running on Windows and macOS.
+#   Run as a file, the exit code is 0 on success and 1 on failure.
 #
-# REQUIREMENTS / DEPENDENCIES
-#   Windows PowerShell 5.1 or PowerShell 7+
-#   HTTPS access to api.backblazeb2.com (and downloads.rclone.org for rclone)
-#   No jq / python / shasum needed -- JSON, SHA-1, and URL encoding are native
+#   Data folder: %LOCALAPPDATA%\EdgeTools\backblaze on Windows,
+#   ~/.local/share/EdgeTools/backblaze elsewhere. Holds portable
+#   rclone and an empty rclone.conf. Credentials are never saved;
+#   rclone gets them through its environment.
 #
-# DATA
-#   %LOCALAPPDATA%\EdgeTools\backblaze\rclone\rclone.exe   portable rclone
-#   %LOCALAPPDATA%\EdgeTools\backblaze\rclone.conf         empty; credentials
-#                                                          go to rclone via env
+#   ASCII only, so it survives irm | iex without charset issues.
 #
-# NOTES
-#   Script is ASCII-only so it survives irm | iex without charset issues.
-#   Uses 'return', never 'exit', so it will not close the caller's window.
-#
-# CHANGELOG
-#   1.2  Block sleep at launch, before prompts (doubles as a keep-awake tool)
-#   1.1  Block idle sleep while uploading (SetThreadExecutionState, no admin)
-#   1.0  Initial PowerShell port of backblaze.sh v1.6 (interactive only)
-# =============================================================================
+# Changelog:
+#   1.3 - Runs on macOS and Linux, replacing mac-upload-b2.sh. Added
+#         its command-line options, and exit codes when run as a file.
+#         Native: an unreadable file no longer stops the whole upload
+#   1.2 - Block sleep at launch, before prompts (doubles as a keep-awake tool)
+#   1.1 - Block idle sleep while uploading (SetThreadExecutionState, no admin)
+#   1.0 - Initial PowerShell port of backblaze.sh v1.6 (interactive only)
+# ==============================================================
+param(
+    [string]$AppId,
+    [string]$AppKey,
+    [string]$Bucket,
+    [string]$Path,
+    [string]$Prefix,
+    [string]$Mode,
+    [string]$BucketName,
+    [string]$Cutoff,
+    [switch]$SkipHash,
+    [string]$ChunkSize,
+    [string]$Transfers,
+    [switch]$NoInstall
+)
+
+# Under irm | iex there's no script file, and exit would close the window
+$RunFromFile = [bool]$MyInvocation.MyCommand.Path
+$Outcome     = @{ Ok = $false }
 
 & {
 
@@ -47,16 +74,20 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference    = 'SilentlyContinue'
 
 # ---- CONFIG -----------------------------------------------------------------
-$Version          = '1.2'
+$Version          = '1.3'
 $DefaultMode      = 'auto'
 $DefaultCutoff    = 209715200          # 200 MiB: auto mode warns above this on native
 $DefaultChunk     = '96M'
 $DefaultTransfers = 4
 $RcloneUpCutoff   = '200M'
 $NativeMaxBytes   = 5000000000         # B2 single-request upload limit
-$DataDir          = Join-Path $env:LOCALAPPDATA 'EdgeTools\backblaze'
+$OnWindows        = $env:OS -eq 'Windows_NT'
+$DataRoot         = if ($OnWindows) { $env:LOCALAPPDATA } else { Join-Path $HOME '.local/share' }
+$DataDir          = Join-Path (Join-Path $DataRoot 'EdgeTools') 'backblaze'
 $RcloneDir        = Join-Path $DataDir 'rclone'
+$RcloneExe        = if ($OnWindows) { 'rclone.exe' } else { 'rclone' }
 $RcloneConf       = Join-Path $DataDir 'rclone.conf'
+$RcloneUrl        = 'https://downloads.rclone.org/rclone-current-{0}-{1}.zip'   # OS, CPU
 $B2AuthUrl        = 'https://api.backblazeb2.com/b2api/v2/b2_authorize_account'
 # -----------------------------------------------------------------------------
 
@@ -65,6 +96,7 @@ Add-Type -AssemblyName System.Net.Http
 
 $IsPS7 = $PSVersionTable.PSVersion.Major -ge 6
 $B2    = @{ Auth = $null; BucketId = ''; BucketName = ''; UploadUrl = ''; UploadToken = '' }
+$Awake = @{ Proc = $null }
 $Http  = New-Object System.Net.Http.HttpClient
 $Http.Timeout = [Threading.Timeout]::InfiniteTimeSpan
 
@@ -76,10 +108,20 @@ function Write-Err  ([string]$m) { Write-Host "[x] $m" -ForegroundColor Red }
 
 # ---- sleep prevention ----------------------------------------------------------
 function Set-KeepAwake([bool]$On) {
-    # ES_CONTINUOUS (0x80000000) | ES_SYSTEM_REQUIRED (0x1). Display may still
+    # Windows: ES_CONTINUOUS (0x80000000) | ES_SYSTEM_REQUIRED (0x1). Display may still
     # turn off. Released automatically if this PowerShell process exits.
-    if ($env:OS -ne 'Windows_NT') { return }
     try {
+        if ($IsMacOS) {
+            if ($On) {
+                # -w: caffeinate also quits by itself if this process dies
+                $Awake.Proc = Start-Process caffeinate -ArgumentList '-i', '-w', $PID -PassThru
+                Write-Info 'Sleep blocked until this script ends or the window is closed.'
+            } elseif ($Awake.Proc) {
+                $Awake.Proc | Stop-Process -ErrorAction SilentlyContinue
+            }
+            return
+        }
+        if (-not $OnWindows) { return }
         if (-not ('EdgeTools.Power' -as [type])) {
             Add-Type -Namespace EdgeTools -Name Power -MemberDefinition @'
 [DllImport("kernel32.dll")]
@@ -124,13 +166,22 @@ function Read-YesNo([string]$Prompt, [bool]$Default) {
     $v.Trim() -match '^(y|yes)$'
 }
 
+# Returns the full path, or $null if it doesn't exist
+function Resolve-LocalPath([string]$p) {
+    # Strip quotes added by drag-and-drop / "Copy as path"
+    $p = $p.Trim().Trim('"').Trim("'")
+    if (-not $p) { return $null }
+    # Dragging into a Mac terminal escapes spaces: /Volumes/My\ Drive
+    if (-not $OnWindows -and -not (Test-Path -LiteralPath $p)) { $p = $p -replace '\\(.)', '$1' }
+    if (-not (Test-Path -LiteralPath $p)) { return $null }
+    (Resolve-Path -LiteralPath $p).ProviderPath
+}
+
 function Read-LocalPath {
     while ($true) {
-        # Strip quotes added by drag-and-drop / "Copy as path"
-        $p = (Read-Host 'Local file or folder path').Trim().Trim('"').Trim("'")
-        if ($p -and (Test-Path -LiteralPath $p)) {
-            return (Resolve-Path -LiteralPath $p).ProviderPath
-        }
+        $p    = Read-Host 'Local file or folder path'
+        $full = Resolve-LocalPath $p
+        if ($full) { return $full }
         Write-Warn "Not a file or directory: $p"
     }
 }
@@ -145,7 +196,9 @@ function Format-Prefix([string]$p) {
 # ---- file helpers --------------------------------------------------------------
 function Get-SourceFiles {
     if ($IsDir) {
-        Get-ChildItem -LiteralPath $LocalPath -File -Recurse -Force | Sort-Object FullName
+        # Symlinks are skipped on macOS/Linux, same as rclone does
+        Get-ChildItem -LiteralPath $LocalPath -File -Recurse -Force |
+            Where-Object { $OnWindows -or $_.LinkType -ne 'SymbolicLink' } | Sort-Object FullName
     } else {
         Get-Item -LiteralPath $LocalPath -Force
     }
@@ -153,12 +206,14 @@ function Get-SourceFiles {
 
 function Get-RemoteName($File) {
     if ($IsDir) {
-        $root = $LocalPath.TrimEnd('\', '/')
-        $rel  = $File.FullName.Substring($root.Length).TrimStart('\', '/')
+        $root = $LocalPath.TrimEnd([IO.Path]::DirectorySeparatorChar)
+        $rel  = $File.FullName.Substring($root.Length).TrimStart([IO.Path]::DirectorySeparatorChar)
     } else {
         $rel = $File.Name
     }
-    $Prefix + $rel.Replace('\', '/')
+    # A backslash is a legal filename character outside Windows
+    if ($OnWindows) { $rel = $rel.Replace('\', '/') }
+    $Prefix + $rel
 }
 
 function ConvertTo-B2Name([string]$Name) {
@@ -167,7 +222,7 @@ function ConvertTo-B2Name([string]$Name) {
 }
 
 function ConvertTo-ArgString([string[]]$Items) {
-    # Windows command-line quoting for ProcessStartInfo.Arguments
+    # Quoting for ProcessStartInfo.Arguments (.NET parses it the same on every OS)
     ($Items | ForEach-Object {
         if ($_ -and $_ -notmatch '[\s"]') { $_ }
         else { '"' + (($_ -replace '(\\*)"', '$1$1\"') -replace '(\\+)$', '$1$1') + '"' }
@@ -261,7 +316,19 @@ function Send-B2File($File, [string]$RemoteName) {
         Write-Err '     Larger than the 5 GB single-request limit. Use rclone mode.'
         return $false
     }
-    $sha1    = (Get-FileHash -LiteralPath $File.FullName -Algorithm SHA1).Hash.ToLowerInvariant()
+    # .NET rather than Get-FileHash, which can't open names containing a backslash
+    $stream = $null
+    $hasher = [Security.Cryptography.SHA1]::Create()
+    try {
+        $stream = [IO.File]::OpenRead($File.FullName)
+        $sha1   = [BitConverter]::ToString($hasher.ComputeHash($stream)).Replace('-', '').ToLowerInvariant()
+    } catch {
+        Write-Err "     Can't read file: $($_.Exception.Message)"
+        return $false
+    } finally {
+        if ($stream) { $stream.Dispose() }
+        $hasher.Dispose()
+    }
     $encoded = ConvertTo-B2Name $RemoteName
 
     for ($attempt = 1; $attempt -le 3; $attempt++) {
@@ -340,25 +407,31 @@ function Invoke-NativeBackend {
 function Find-Rclone {
     $cmd = Get-Command rclone -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($cmd) { return $cmd.Source }
-    $local = Join-Path $RcloneDir 'rclone.exe'
-    if (Test-Path -LiteralPath $local) { return $local }
+    # Homebrew folders are often missing from PATH
+    foreach ($p in (Join-Path $RcloneDir $RcloneExe), '/opt/homebrew/bin/rclone', '/usr/local/bin/rclone') {
+        if (Test-Path -LiteralPath $p) { return $p }
+    }
     $null
 }
 
 function Install-Rclone {
-    $cpu  = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
-    $arch = switch ($cpu) { 'ARM64' { 'arm64' } 'x86' { '386' } default { 'amd64' } }
-    $url  = "https://downloads.rclone.org/rclone-current-windows-$arch.zip"
-    $tmp  = Join-Path $env:TEMP ("rclone-" + [guid]::NewGuid().ToString('N'))
+    $os  = if ($OnWindows) { 'windows' } elseif ($IsMacOS) { 'osx' } else { 'linux' }
+    $cpu = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 }
+           elseif ($OnWindows) { $env:PROCESSOR_ARCHITECTURE }
+           else { [string][Runtime.InteropServices.RuntimeInformation]::OSArchitecture }
+    $arch = switch ($cpu) { 'ARM64' { 'arm64' } 'x86' { '386' } 'Arm' { 'arm-v7' } default { 'amd64' } }
+    $url  = $RcloneUrl -f $os, $arch
+    $tmp  = Join-Path ([IO.Path]::GetTempPath()) ("rclone-" + [guid]::NewGuid().ToString('N'))
     $zip  = "$tmp.zip"
-    Write-Info "rclone not found. Downloading portable rclone ($arch)..."
+    Write-Info "rclone not found. Downloading portable rclone ($os $arch)..."
     try {
         Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
         Expand-Archive -LiteralPath $zip -DestinationPath $tmp -Force
-        $exe = Get-ChildItem -LiteralPath $tmp -Recurse -Filter 'rclone.exe' | Select-Object -First 1
-        if (-not $exe) { throw 'rclone.exe not found in archive.' }
+        $exe = Get-ChildItem -LiteralPath $tmp -Recurse -File -Filter $RcloneExe | Select-Object -First 1
+        if (-not $exe) { throw "$RcloneExe not found in archive." }
         New-Item -ItemType Directory -Path $RcloneDir -Force | Out-Null
-        Copy-Item -LiteralPath $exe.FullName -Destination (Join-Path $RcloneDir 'rclone.exe') -Force
+        Copy-Item -LiteralPath $exe.FullName -Destination (Join-Path $RcloneDir $RcloneExe) -Force
+        if (-not $OnWindows) { & chmod +x (Join-Path $RcloneDir $RcloneExe) }   # unzipping drops this
         Write-Ok "rclone installed to $RcloneDir"
         return $true
     } catch {
@@ -372,14 +445,14 @@ function Install-Rclone {
 function Get-RcloneBin {
     $bin = Find-Rclone
     if ($bin) { return $bin }
-    if ($NoInstall) { Write-Warn 'rclone not found and no-install was set.'; return $null }
+    if ($NoInstall) { Write-Warn 'rclone not found and -NoInstall was set.'; return $null }
     if (Install-Rclone) { return (Find-Rclone) }
     $null
 }
 
 function Invoke-RcloneBackend {
     if (-not $B2.BucketName) {
-        Write-Err 'rclone needs a bucket name. Enter a name as the bucket, or set one under advanced options.'
+        Write-Err 'rclone needs a bucket name. Enter a name as the bucket, or set -BucketName.'
         return $false
     }
     $dest = (":b2:$($B2.BucketName)/$Prefix").TrimEnd('/')
@@ -429,42 +502,62 @@ function Invoke-RcloneBackend {
 
 # ==== main ====================================================================
 try {
+    $bar = '=' * 60
     Write-Host ''
-    Write-Host "=== B2 Upload  v$Version ===" -ForegroundColor Cyan
+    Write-Host $bar -ForegroundColor DarkCyan
+    Write-Host "B2 UPLOAD V$Version" -ForegroundColor Cyan
+    Write-Host $bar -ForegroundColor DarkCyan
     Write-Host ''
-    Set-KeepAwake $true
 
-    $AppId     = Read-Required 'B2 Application Key ID'
-    $AppKey    = Read-Secret   'B2 Application Key'
-    $BucketRef = Read-Required 'Bucket ID or name'
-    $Prefix    = Format-Prefix (Read-Default 'Remote prefix (optional, e.g. backups/2026-11/)' '')
-    $LocalPath = Read-LocalPath
-    $IsDir     = (Get-Item -LiteralPath $LocalPath -Force).PSIsContainer
-
-    do {
-        $Mode = (Read-Default 'Mode: auto | rclone | native' $DefaultMode).ToLowerInvariant()
-        if ($Mode -eq 'curl') { $Mode = 'native' }
-    } until ($Mode -in 'auto', 'rclone', 'native')
-
-    $Cutoff    = [int64]$DefaultCutoff
-    $SkipHash  = $false
-    $ChunkSize = $DefaultChunk
-    $Transfers = $DefaultTransfers
-    $NoInstall = $false
-
-    if (Read-YesNo 'Advanced options?' $false) {
-        $bn = Read-Default 'Bucket name for rclone (blank = resolve automatically)' ''
-        if ($bn) { $B2.BucketName = $bn }
-        do { $c = Read-Default 'Auto cutoff in bytes' "$DefaultCutoff" } until ($c -match '^\d+$')
-        $Cutoff    = [int64]$c
-        $SkipHash  = Read-YesNo 'Skip rclone full-file SHA-1 (--b2-disable-checksum)?' $false
-        $ChunkSize = Read-Default 'rclone chunk size' $DefaultChunk
-        do { $t = Read-Default 'rclone parallel transfers' "$DefaultTransfers" } until ($t -match '^\d+$' -and [int]$t -gt 0)
-        $Transfers = [int]$t
-        $NoInstall = Read-YesNo 'Do not download rclone if missing?' $false
+    # Check what was passed in before asking for anything
+    if ($Mode -eq 'curl') { $Mode = 'native' }      # name used by the old bash version
+    if ($Mode -and $Mode -notin 'auto', 'rclone', 'native') { throw "-Mode must be auto, rclone or native (got '$Mode')." }
+    if ($Cutoff -and $Cutoff -notmatch '^\d+$')           { throw '-Cutoff must be a number of bytes.' }
+    if ($Transfers -and $Transfers -notmatch '^[1-9]\d*$') { throw '-Transfers must be a number above 0.' }
+    if ($Path) {
+        $LocalPath = Resolve-LocalPath $Path
+        if (-not $LocalPath) { throw "Not a file or directory: $Path" }
     }
 
-    Write-Host '------------------------------------'
+    Set-KeepAwake $true
+
+    $Ask         = -not ($AppId -and $AppKey -and $Bucket -and $Path)
+    $AskAdvanced = $Ask -and -not ($BucketName -or $Cutoff -or $SkipHash -or $ChunkSize -or $Transfers -or $NoInstall)
+
+    if (-not $AppId)  { $AppId  = Read-Required 'B2 Application Key ID' }
+    if (-not $AppKey) { $AppKey = Read-Secret   'B2 Application Key' }
+    $BucketRef = if ($Bucket) { $Bucket } else { Read-Required 'Bucket ID or name' }
+    if ($Ask -and -not $Prefix) { $Prefix = Read-Default 'Remote prefix (optional, e.g. backups/2026-11/)' '' }
+    $Prefix = Format-Prefix $Prefix
+    if (-not $Path) { $LocalPath = Read-LocalPath }
+    $IsDir = (Get-Item -LiteralPath $LocalPath -Force).PSIsContainer
+
+    if (-not $Mode) {
+        $Mode = $DefaultMode
+        if ($Ask) {
+            do {
+                $Mode = (Read-Default 'Mode: auto | rclone | native' $DefaultMode).ToLowerInvariant()
+                if ($Mode -eq 'curl') { $Mode = 'native' }
+            } until ($Mode -in 'auto', 'rclone', 'native')
+        }
+    }
+
+    if (-not $Cutoff)    { $Cutoff    = $DefaultCutoff }
+    if (-not $ChunkSize) { $ChunkSize = $DefaultChunk }
+    if (-not $Transfers) { $Transfers = $DefaultTransfers }
+
+    if ($AskAdvanced -and (Read-YesNo 'Advanced options?' $false)) {
+        $BucketName = Read-Default 'Bucket name for rclone (blank = resolve automatically)' ''
+        do { $Cutoff = Read-Default 'Auto cutoff in bytes' "$DefaultCutoff" } until ($Cutoff -match '^\d+$')
+        $SkipHash  = Read-YesNo 'Skip rclone full-file SHA-1 (--b2-disable-checksum)?' $false
+        $ChunkSize = Read-Default 'rclone chunk size' $DefaultChunk
+        do { $Transfers = Read-Default 'rclone parallel transfers' "$DefaultTransfers" } until ($Transfers -match '^[1-9]\d*$')
+        $NoInstall = Read-YesNo 'Do not download rclone if missing?' $false
+    }
+    $Cutoff = [int64]$Cutoff
+    if ($BucketName) { $B2.BucketName = $BucketName }
+
+    Write-Host ('-' * 60) -ForegroundColor DarkCyan
 
     # ---- decide backend ----
     $Largest = [int64]((@(Get-SourceFiles) | Measure-Object -Property Length -Maximum).Maximum)
@@ -505,15 +598,15 @@ try {
     Write-Info "Bucket name: $nameShown"
 
     if ($Chosen -eq 'rclone') {
-        if (Invoke-RcloneBackend) { return }
+        if (Invoke-RcloneBackend) { $Outcome.Ok = $true; return }
         if ($Mode -eq 'auto') {
             Write-Warn 'rclone failed; falling back to native...'
-            [void](Invoke-NativeBackend)
+            $Outcome.Ok = Invoke-NativeBackend
         }
         return
     }
 
-    [void](Invoke-NativeBackend)
+    $Outcome.Ok = Invoke-NativeBackend
 }
 catch {
     Write-Err $_.Exception.Message
@@ -525,3 +618,5 @@ finally {
 }
 
 }
+
+if ($RunFromFile) { exit $(if ($Outcome.Ok) { 0 } else { 1 }) }
