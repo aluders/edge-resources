@@ -1,5 +1,5 @@
 # ============================================================
-# WU-TOOLKIT.PS1
+# wu-tools.ps1
 # ============================================================
 # Windows Update toolkit. Run with no arguments for a menu:
 #
@@ -44,12 +44,12 @@
 #
 # USAGE:
 #   irm wu.vcc.net | iex                  menu
-#   .\wu-toolkit.ps1                      menu
-#   .\wu-toolkit.ps1 -Action Reset        reset + cleanup, no prompts
-#   .\wu-toolkit.ps1 -Action Reset -ComponentCleanup
-#   .\wu-toolkit.ps1 -Action Reset -TempAgeHours 0
-#   .\wu-toolkit.ps1 -Action Hide -KB 5129195
-#   .\wu-toolkit.ps1 -Action Unhide -KB KB5129195
+#   .\wu-tools.ps1                        menu
+#   .\wu-tools.ps1 -Action Reset          reset + cleanup, no prompts
+#   .\wu-tools.ps1 -Action Reset -ComponentCleanup
+#   .\wu-tools.ps1 -Action Reset -TempAgeHours 0
+#   .\wu-tools.ps1 -Action Hide -KB 5129195
+#   .\wu-tools.ps1 -Action Unhide -KB KB5129195
 #
 #   Must be run elevated.
 #
@@ -57,6 +57,8 @@
 #     & ([scriptblock]::Create((irm wu.vcc.net))) -Action Hide -KB 5129195
 #
 # CHANGELOG (newest first):
+#   v1.6 - Renamed wu-toolkit.ps1 -> wu-tools.ps1; banner reads
+#          "WU Tools".
 #   v1.5 - Section headers match netscan: DarkCyan bars, Cyan title
 #          (magenta was hard to read).
 #   v1.4 - Section titles magenta instead of green, so they don't
@@ -100,7 +102,7 @@ param(
 # ============================================================
 # CONFIG
 # ============================================================
-$ScriptVersion   = "1.5"
+$ScriptVersion   = "1.6"
 $ClearCrashDumps = $true          # MEMORY.DMP, Minidump, LiveKernelReports, WER queues
 
 # Stop order. usosvc first - it can trigger wuauserv back up.
@@ -564,7 +566,7 @@ function Invoke-KBVisibility {
 # ============================================================
 # MAIN
 # ============================================================
-Write-Section "WU Toolkit v$ScriptVersion"
+Write-Section "WU Tools v$ScriptVersion"
 
 if (-not (Test-Admin)) {
     Write-Status "This script must be run as Administrator." "Error"
