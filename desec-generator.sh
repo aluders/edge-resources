@@ -1,78 +1,99 @@
 #!/bin/bash
-
-################################################################################
-# deSEC Dynamic DNS Generator
-################################################################################
-#
-# Description:
-#   Sets up or tears down a complete DDNS entry on deSEC for a single
-#   subdomain. In create mode, this registers the subdomain as a DNS record
-#   and provisions a restricted API token scoped exclusively to that record,
-#   ready to drop into a router or UDM as DDNS credentials. In remove mode,
-#   it deletes the token and the associated DNS records.
-#
-#   Create steps performed:
-#     1. Authenticate (API token, or email/password -- flags or interactive)
-#     2. Verify the target domain exists on the account
-#     3. Create an A record for the subdomain (1.1.1.1 placeholder) if one
-#        does not exist yet -- the router will update it on first DDNS check
-#     4. Create a new restricted API token named for the subdomain
-#     5. Attach a default deny-all policy, then grant write-only access to
-#        just the A and AAAA RRsets for the target subname
-#
-#   Remove steps performed:
-#     1. Authenticate (same as above)
-#     2. Verify the target domain exists on the account
-#     3. Find all tokens whose name matches the derived token name
-#     4. Confirm before deleting (lists matches if more than one found)
-#     5. Delete the matching token(s) -- policies are removed automatically
-#     6. Delete the A and AAAA RRsets for the subname
+# ==============================================================
+# desec-generator.sh - deSEC dynamic DNS generator
+# Edge Integrated - Edge Tools
 #
 # Usage:
-#   ./desec.sh [--email EMAIL] [--password PASSWORD]
-#              [--token TOKEN] [--domain FULLDOMAIN]
-#   ./desec.sh --remove [--token TOKEN] [--domain FULLDOMAIN]
-#   ./desec.sh --help
+#   ./desec-generator.sh
+#   ./desec-generator.sh --token TOKEN --domain test.example.com
+#   ./desec-generator.sh --remove --token TOKEN --domain test.example.com
 #
-#   --email/--password and --token are mutually exclusive; if neither is
-#   given, the script prompts interactively (token recommended if 2FA is
-#   enabled on the account).
+# Options (all optional):
+#   --email     deSEC account email, with --password
+#   --password  deSEC account password, with --email
+#   --token     deSEC API token (instead of email/password, needed
+#               with 2FA)
+#   --domain    Full name, e.g. test.example.com
+#   --remove    Remove the entry instead of creating it
+#   --help      Show usage
 #
-# Output:
-#   FQDN / Username / Password / Server / Protocol values ready to drop
-#   into a router or UDM DDNS configuration.
+# Notes:
+#   Sets up or tears down a complete DDNS entry on deSEC for a
+#   single subdomain. Needs curl and jq. PowerShell version:
+#   ps-desec.ps1.
 #
-# Version:     1.3
-# Last Update: 2026-10-21
+#   Create:
+#
+#     - Verifies the domain exists on the account
+#     - Creates an A record (1.1.1.1 placeholder) if there isn't
+#       one; the router updates it on its first DDNS check
+#     - Creates a restricted API token named for the subdomain
+#     - Attaches a default deny-all policy, then grants write
+#       access to just the A and AAAA records for that name
+#     - Prints the router settings and copies them to the
+#       clipboard
+#
+#   Remove:
+#
+#     - Finds all tokens whose name matches (e.g. test-com) and
+#       confirms first
+#     - Deletes the matching token(s); policies are removed
+#       automatically
+#     - Deletes the A and AAAA records for the name
 #
 # Changelog:
-#   1.3 - Added --remove mode to delete a DDNS token and its RRsets
-#   1.2 - Removed apostrophes from comments to avoid nano syntax highlighting
-#         artifacts; bumped version and date
-#   1.1 - Auto-copy the final DDNS settings summary to the clipboard
-#         (pbcopy / xclip / xsel / clip.exe, with fallback notice)
+#   1.4 - House style: standard header, DarkCyan bars with a Cyan
+#         title, [+]/[*]/[!]/[x] messages, 1) style menu. An
+#         option with no value no longer hangs
+#   1.3 - Added --remove mode to delete a DDNS token and its
+#         RRsets
+#   1.2 - Removed apostrophes from comments to avoid nano syntax
+#         highlighting artifacts; bumped version and date
+#   1.1 - Auto-copy the final DDNS settings summary to the
+#         clipboard (pbcopy / xclip / xsel / clip.exe, with
+#         fallback notice)
 #   1.0 - Initial version
-#
-################################################################################
+# ==============================================================
 
-echo "=== deSEC Dynamic DNS Generator ==="
+# ---- CONFIG --------------------------------------------------
+SCRIPT_VERSION="1.4"
+# --------------------------------------------------------------
 
-################################################################################
-# PARSE FLAGS
-################################################################################
+# ---- Output --------------------------------------------------
+RESET=$'\033[0m'; BOLD=$'\033[1m'; DIM=$'\033[2m'
+CYAN=$'\033[0;96m'; GREEN=$'\033[0;32m'; YELLOW=$'\033[1;33m'; RED=$'\033[0;31m'
+DARKCYAN=$'\033[38;5;32m'   # fixed color; some themes make cyan and bright cyan identical
 
+ok()   { echo "${GREEN}[+]${RESET} $*"; }
+info() { echo "${CYAN}[*]${RESET} $*"; }
+warn() { echo "${YELLOW}[!]${RESET} $*"; }
+err()  { echo "${RED}[x]${RESET} $*" >&2; }
+die()  { err "$*"; exit 1; }
+
+rule() { echo "${DARKCYAN}------------------------------------------------------------${RESET}"; }
+section() {
+  local BAR="============================================================"
+  echo
+  echo "${DARKCYAN}${BAR}${RESET}"
+  echo "${CYAN}$1${RESET}"
+  echo "${DARKCYAN}${BAR}${RESET}"
+}
+
+# ---- Options -------------------------------------------------
 EMAIL=""
 PASSWORD=""
 AUTH_TOKEN=""
 FULLDOMAIN=""
 REMOVE_MODE=false
 
+need_value() { [[ $# -ge 2 ]] || die "$1 needs a value."; }
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --email)    EMAIL="$2";      shift 2 ;;
-    --password) PASSWORD="$2";   shift 2 ;;
-    --token)    AUTH_TOKEN="$2"; shift 2 ;;
-    --domain)   FULLDOMAIN="$2"; shift 2 ;;
+    --email)    need_value "$@"; EMAIL="$2";      shift 2 ;;
+    --password) need_value "$@"; PASSWORD="$2";   shift 2 ;;
+    --token)    need_value "$@"; AUTH_TOKEN="$2"; shift 2 ;;
+    --domain)   need_value "$@"; FULLDOMAIN="$2"; shift 2 ;;
     --remove)   REMOVE_MODE=true; shift ;;
     --help)
       echo ""
@@ -89,26 +110,19 @@ while [[ $# -gt 0 ]]; do
       exit 0
       ;;
     *)
-      echo ""
-      echo "Unknown flag: $1"
-      echo ""
-      echo "Usage: $0 [--email EMAIL] [--password PASSWORD] [--token TOKEN] [--domain DOMAIN] [--remove]"
-      echo "Run '$0 --help' for more information."
-      exit 1
+      die "Unknown flag: $1. Run '$0 --help' for usage."
       ;;
   esac
 done
 
+section "DESEC DDNS GENERATOR V${SCRIPT_VERSION}"
 
-################################################################################
-# LOGIN
-################################################################################
-
+# ---- Login ---------------------------------------------------
 if [[ -n "$AUTH_TOKEN" ]]; then
-  echo "✔ Using provided API token."
+  ok "Using provided API token."
 
 elif [[ -n "$EMAIL" && -n "$PASSWORD" ]]; then
-  echo "Logging into deSEC..."
+  info "Logging into deSEC..."
 
   LOGIN_PAYLOAD=$(jq -c -n --arg email "$EMAIL" --arg password "$PASSWORD" '$ARGS.named')
 
@@ -119,37 +133,38 @@ elif [[ -n "$EMAIL" && -n "$PASSWORD" ]]; then
   AUTH_TOKEN=$(echo "$LOGIN_RESPONSE" | jq -r '.token')
 
   if [[ "$AUTH_TOKEN" == "null" || -z "$AUTH_TOKEN" ]]; then
-    echo "❌ Login failed:"
-    echo "$LOGIN_RESPONSE"
+    err "Login failed:"
+    echo "    $LOGIN_RESPONSE"
     exit 1
   fi
 
-  echo "✔ Login successful."
+  ok "Login successful."
 
 else
-  echo "Authentication method:"
-  echo "  1) Email + Password (no 2FA)"
-  echo "  2) API Token (recommended if 2FA is enabled)"
-  read -p "Choose [1/2]: " AUTH_METHOD
+  echo
+  echo "1) Email + password (no 2FA)"
+  echo "2) API token (needed if 2FA is enabled)"
+  rule
+  read -r -p "Select [1]: " AUTH_METHOD
   echo ""
 
   if [[ "$AUTH_METHOD" == "2" ]]; then
-    read -s -p "API Token: " AUTH_TOKEN
+    read -r -s -p "API Token: " AUTH_TOKEN
     echo ""
     if [[ -z "$AUTH_TOKEN" ]]; then
-      echo "❌ No token provided."
+      err "No token provided."
       exit 1
     fi
-    echo "✔ Using provided API token."
+    ok "Using provided API token."
 
   else
-    read -p "Email: " EMAIL
-    read -s -p "Password: " PASSWORD
+    read -r -p "Email: " EMAIL
+    read -r -s -p "Password: " PASSWORD
     echo ""
 
     LOGIN_PAYLOAD=$(jq -c -n --arg email "$EMAIL" --arg password "$PASSWORD" '$ARGS.named')
 
-    echo "Logging into deSEC..."
+    info "Logging into deSEC..."
 
     LOGIN_RESPONSE=$(curl -s -X POST https://desec.io/api/v1/auth/login/ \
       -H "Content-Type: application/json" \
@@ -158,22 +173,18 @@ else
     AUTH_TOKEN=$(echo "$LOGIN_RESPONSE" | jq -r '.token')
 
     if [[ "$AUTH_TOKEN" == "null" || -z "$AUTH_TOKEN" ]]; then
-      echo "❌ Login failed:"
-      echo "$LOGIN_RESPONSE"
+      err "Login failed:"
+      echo "    $LOGIN_RESPONSE"
       exit 1
     fi
 
-    echo "✔ Login successful."
+    ok "Login successful."
   fi
 fi
 
-
-################################################################################
-# DOMAIN INPUT + PARSE
-################################################################################
-
+# ---- Domain --------------------------------------------------
 if [[ -z "$FULLDOMAIN" ]]; then
-  read -p "Full domain (example: test.example.com): " FULLDOMAIN
+  read -r -p "Full domain (example: test.example.com): " FULLDOMAIN
 fi
 
 SUBNAME="${FULLDOMAIN%%.*}"
@@ -181,20 +192,14 @@ DOMAIN="${FULLDOMAIN#*.}"
 TLD="${DOMAIN##*.}"
 TOKEN_NAME="${SUBNAME}-${TLD}"
 
-echo ""
-echo "Parsed:"
-echo "  Subname: $SUBNAME"
-echo "  Domain:  $DOMAIN"
-echo "  TLD:     $TLD"
-echo "  Token:   $TOKEN_NAME"
-echo ""
+info "Parsed:"
+echo "    Subname: $SUBNAME"
+echo "    Domain:  $DOMAIN"
+echo "    TLD:     $TLD"
+echo "    Token:   $TOKEN_NAME"
 
-
-################################################################################
-# VALIDATE DOMAIN EXISTS
-################################################################################
-
-echo "Checking if domain '$DOMAIN' exists..."
+# ---- Check domain --------------------------------------------
+info "Checking if domain '$DOMAIN' exists..."
 
 DOMAIN_LIST=$(curl -s -X GET https://desec.io/api/v1/domains/ \
   -H "Authorization: Token $AUTH_TOKEN")
@@ -202,27 +207,21 @@ DOMAIN_LIST=$(curl -s -X GET https://desec.io/api/v1/domains/ \
 DOMAIN_EXISTS=$(echo "$DOMAIN_LIST" | jq -r --arg d "$DOMAIN" '.[] | select(.name == $d)')
 
 if [[ -z "$DOMAIN_EXISTS" ]]; then
-  echo "❌ ERROR: Domain '$DOMAIN' not found."
-  echo "Available domains:"
+  err "Domain '$DOMAIN' not found."
+  info "Available domains:"
   echo "$DOMAIN_LIST" | jq -r '.[].name'
   exit 1
 fi
 
-echo "✔ Domain exists."
-echo ""
+ok "Domain exists."
 
-
-################################################################################
-# REMOVE MODE
-################################################################################
-
+# ---- Remove --------------------------------------------------
 if [[ "$REMOVE_MODE" == true ]]; then
 
-  echo "=== Remove Mode ==="
-  echo ""
+  section "REMOVE $FULLDOMAIN"
 
   # Find all tokens matching the derived token name
-  echo "Looking for token(s) named '$TOKEN_NAME'..."
+  info "Looking for token(s) named '$TOKEN_NAME'..."
 
   ALL_TOKENS=$(curl -s -X GET https://desec.io/api/v1/auth/tokens/ \
     -H "Authorization: Token $AUTH_TOKEN")
@@ -233,25 +232,25 @@ if [[ "$REMOVE_MODE" == true ]]; then
   MATCH_COUNT=$(echo "$MATCHING_TOKENS" | jq 'length')
 
   if [[ "$MATCH_COUNT" -eq 0 ]]; then
-    echo "❌ No token found with name '$TOKEN_NAME'."
+    err "No token found with name '$TOKEN_NAME'."
     exit 1
   fi
 
-  echo "Found $MATCH_COUNT token(s) matching '$TOKEN_NAME':"
+  info "Found $MATCH_COUNT token(s) matching '$TOKEN_NAME':"
   echo "$MATCHING_TOKENS" | jq -r '.[] | "  ID: \(.id)  Name: \(.name)"'
   echo ""
 
   # Confirm before deleting
-  read -p "Delete all matching token(s) and remove A/AAAA RRsets for $FULLDOMAIN? [y/N] " CONFIRM
+  read -r -p "Delete all matching token(s) and remove A/AAAA RRsets for $FULLDOMAIN? [y/N] " CONFIRM
   if [[ ! "$CONFIRM" =~ ^[Yy]$ ]]; then
-    echo "Aborted."
+    info "Aborted."
     exit 0
   fi
   echo ""
 
   # Delete each matching token
   echo "$MATCHING_TOKENS" | jq -r '.[].id' | while read -r TID; do
-    echo "Deleting token ID: $TID..."
+    info "Deleting token ID: $TID..."
 
     DEL_TOKEN_RESPONSE=$(curl -s -w "\n%{http_code}" \
       -X DELETE "https://desec.io/api/v1/auth/tokens/$TID/" \
@@ -260,18 +259,18 @@ if [[ "$REMOVE_MODE" == true ]]; then
     DEL_TOKEN_CODE=$(echo "$DEL_TOKEN_RESPONSE" | tail -n1)
 
     if [[ "$DEL_TOKEN_CODE" == "204" ]]; then
-      echo "✔ Token $TID deleted."
+      ok "Token $TID deleted."
     else
       DEL_TOKEN_BODY=$(echo "$DEL_TOKEN_RESPONSE" | sed '$d')
-      echo "❌ Failed to delete token $TID"
-      echo "HTTP $DEL_TOKEN_CODE"
-      echo "$DEL_TOKEN_BODY"
+      err "Failed to delete token $TID"
+      echo "    HTTP $DEL_TOKEN_CODE"
+      echo "    $DEL_TOKEN_BODY"
     fi
   done
   echo ""
 
   # Delete A RRset
-  echo "Deleting A RRset for $FULLDOMAIN..."
+  info "Deleting A RRset for $FULLDOMAIN..."
 
   DEL_A_RESPONSE=$(curl -s -w "\n%{http_code}" \
     -X DELETE "https://desec.io/api/v1/domains/$DOMAIN/rrsets/$SUBNAME/A/" \
@@ -280,18 +279,18 @@ if [[ "$REMOVE_MODE" == true ]]; then
   DEL_A_CODE=$(echo "$DEL_A_RESPONSE" | tail -n1)
 
   if [[ "$DEL_A_CODE" == "204" ]]; then
-    echo "✔ A RRset deleted."
+    ok "A RRset deleted."
   elif [[ "$DEL_A_CODE" == "404" ]]; then
-    echo "! A RRset not found; skipping."
+    warn "A RRset not found; skipping."
   else
     DEL_A_BODY=$(echo "$DEL_A_RESPONSE" | sed '$d')
-    echo "❌ Failed to delete A RRset"
-    echo "HTTP $DEL_A_CODE"
-    echo "$DEL_A_BODY"
+    err "Failed to delete A RRset"
+    echo "    HTTP $DEL_A_CODE"
+    echo "    $DEL_A_BODY"
   fi
 
   # Delete AAAA RRset
-  echo "Deleting AAAA RRset for $FULLDOMAIN..."
+  info "Deleting AAAA RRset for $FULLDOMAIN..."
 
   DEL_AAAA_RESPONSE=$(curl -s -w "\n%{http_code}" \
     -X DELETE "https://desec.io/api/v1/domains/$DOMAIN/rrsets/$SUBNAME/AAAA/" \
@@ -300,30 +299,23 @@ if [[ "$REMOVE_MODE" == true ]]; then
   DEL_AAAA_CODE=$(echo "$DEL_AAAA_RESPONSE" | tail -n1)
 
   if [[ "$DEL_AAAA_CODE" == "204" ]]; then
-    echo "✔ AAAA RRset deleted."
+    ok "AAAA RRset deleted."
   elif [[ "$DEL_AAAA_CODE" == "404" ]]; then
-    echo "! AAAA RRset not found; skipping."
+    warn "AAAA RRset not found; skipping."
   else
     DEL_AAAA_BODY=$(echo "$DEL_AAAA_RESPONSE" | sed '$d')
-    echo "❌ Failed to delete AAAA RRset"
-    echo "HTTP $DEL_AAAA_CODE"
-    echo "$DEL_AAAA_BODY"
+    err "Failed to delete AAAA RRset"
+    echo "    HTTP $DEL_AAAA_CODE"
+    echo "    $DEL_AAAA_BODY"
   fi
 
   echo ""
-  echo "=============================================="
-  echo " Removal complete for $FULLDOMAIN"
-  echo "=============================================="
-  echo ""
+  ok "Removal complete for $FULLDOMAIN"
   exit 0
 fi
 
-
-################################################################################
-# CHECK / CREATE A RRSET IF MISSING
-################################################################################
-
-echo "Checking existing RRsets for '$DOMAIN'..."
+# ---- A record ------------------------------------------------
+info "Checking existing RRsets for '$DOMAIN'..."
 
 RRSETS=$(curl -s -X GET https://desec.io/api/v1/domains/"$DOMAIN"/rrsets/ \
   -H "Authorization: Token $AUTH_TOKEN")
@@ -331,8 +323,8 @@ RRSETS=$(curl -s -X GET https://desec.io/api/v1/domains/"$DOMAIN"/rrsets/ \
 A_RRSET_EXISTS=$(echo "$RRSETS" | jq -r --arg s "$SUBNAME" '.[] | select(.subname == $s and .type == "A")')
 
 if [[ -z "$A_RRSET_EXISTS" ]]; then
-  echo "No A record found for $FULLDOMAIN."
-  echo "Creating initial A RRset with 1.1.1.1 ..."
+  info "No A record found for $FULLDOMAIN."
+  info "Creating initial A RRset with 1.1.1.1 ..."
 
   A_CREATE_PAYLOAD=$(jq -c -n \
     --arg subname "$SUBNAME" \
@@ -348,25 +340,19 @@ if [[ -z "$A_RRSET_EXISTS" ]]; then
   A_CREATE_CODE=$(echo "$A_CREATE_RESPONSE" | tail -n1)
 
   if [[ "$A_CREATE_CODE" != "201" ]]; then
-    echo "❌ Failed to create initial A RRset for $FULLDOMAIN"
-    echo "HTTP $A_CREATE_CODE"
-    echo "$A_CREATE_BODY"
+    err "Failed to create initial A RRset for $FULLDOMAIN"
+    echo "    HTTP $A_CREATE_CODE"
+    echo "    $A_CREATE_BODY"
     exit 1
   fi
 
-  echo "✔ A RRset created for $FULLDOMAIN with 1.1.1.1 (TTL 3600)."
+  ok "A RRset created for $FULLDOMAIN with 1.1.1.1 (TTL 3600)."
 else
-  echo "✔ A record already exists for $FULLDOMAIN; not creating a new RRset."
+  ok "A record already exists for $FULLDOMAIN; not creating a new RRset."
 fi
 
-echo ""
-
-
-################################################################################
-# CREATE RESTRICTED TOKEN
-################################################################################
-
-echo "Creating restricted token '$TOKEN_NAME'..."
+# ---- Restricted token ----------------------------------------
+info "Creating restricted token '$TOKEN_NAME'..."
 
 TOKEN_CREATE_PAYLOAD=$(jq -c -n --arg name "$TOKEN_NAME" '$ARGS.named')
 
@@ -379,20 +365,15 @@ RESTRICTED_TOKEN=$(echo "$TOKEN_CREATE_RESPONSE" | jq -r '.token')
 TOKEN_ID=$(echo "$TOKEN_CREATE_RESPONSE" | jq -r '.id')
 
 if [[ -z "$TOKEN_ID" || "$TOKEN_ID" == "null" ]]; then
-  echo "❌ Failed to create restricted token:"
-  echo "$TOKEN_CREATE_RESPONSE"
+  err "Failed to create restricted token:"
+  echo "    $TOKEN_CREATE_RESPONSE"
   exit 1
 fi
 
-echo "✔ Restricted token created. ID: $TOKEN_ID"
-echo ""
+ok "Restricted token created. ID: $TOKEN_ID"
 
-
-################################################################################
-# DEFAULT POLICY
-################################################################################
-
-echo "Creating default policy…"
+# ---- Default policy ------------------------------------------
+info "Creating default policy..."
 
 DEFAULT_POLICY_PAYLOAD=$(jq -c -n '{domain:null, subname:null, type:null}')
 
@@ -406,21 +387,16 @@ DEFAULT_BODY=$(echo "$DEFAULT_RESPONSE" | sed '$d')
 DEFAULT_CODE=$(echo "$DEFAULT_RESPONSE" | tail -n1)
 
 if [[ "$DEFAULT_CODE" != "201" ]]; then
-  echo "❌ Failed to create DEFAULT policy"
-  echo "HTTP $DEFAULT_CODE"
-  echo "$DEFAULT_BODY"
+  err "Failed to create DEFAULT policy"
+  echo "    HTTP $DEFAULT_CODE"
+  echo "    $DEFAULT_BODY"
   exit 1
 fi
 
-echo "✔ Default policy created."
-echo ""
+ok "Default policy created."
 
-
-################################################################################
-# A RECORD POLICY
-################################################################################
-
-echo "Creating A-record policy…"
+# ---- A record policy -----------------------------------------
+info "Creating A-record policy..."
 
 A_POLICY_PAYLOAD=$(jq -c -n \
   --arg domain "$DOMAIN" \
@@ -437,21 +413,16 @@ A_BODY=$(echo "$A_RESPONSE" | sed '$d')
 A_CODE=$(echo "$A_RESPONSE" | tail -n1)
 
 if [[ "$A_CODE" != "201" ]]; then
-  echo "❌ Failed to create A policy"
-  echo "HTTP $A_CODE"
-  echo "$A_BODY"
+  err "Failed to create A policy"
+  echo "    HTTP $A_CODE"
+  echo "    $A_BODY"
   exit 1
 fi
 
-echo "✔ A record policy created."
-echo ""
+ok "A record policy created."
 
-
-################################################################################
-# AAAA RECORD POLICY
-################################################################################
-
-echo "Creating AAAA-record policy…"
+# ---- AAAA record policy --------------------------------------
+info "Creating AAAA-record policy..."
 
 AAAA_POLICY_PAYLOAD=$(jq -c -n \
   --arg domain "$DOMAIN" \
@@ -468,55 +439,44 @@ AAAA_BODY=$(echo "$AAAA_RESPONSE" | sed '$d')
 AAAA_CODE=$(echo "$AAAA_RESPONSE" | tail -n1)
 
 if [[ "$AAAA_CODE" != "201" ]]; then
-  echo "❌ Failed to create AAAA policy"
-  echo "HTTP $AAAA_CODE"
-  echo "$AAAA_BODY"
+  err "Failed to create AAAA policy"
+  echo "    HTTP $AAAA_CODE"
+  echo "    $AAAA_BODY"
   exit 1
 fi
 
-echo "✔ AAAA record policy created."
-echo ""
+ok "AAAA record policy created."
 
-
-################################################################################
-# FINISH
-################################################################################
-
+# ---- Finish --------------------------------------------------
 SUMMARY=$(cat <<EOF
-==============================================
- Restricted Token Successfully Created!
+Token name:   $TOKEN_NAME
+Token ID:     $TOKEN_ID
 
- Token name:   $TOKEN_NAME
- Token ID:     $TOKEN_ID
-
- DDNS Settings:
- FQDN:         $FULLDOMAIN
- Username:     $FULLDOMAIN
- Password:     $RESTRICTED_TOKEN
- Server:       update.dedyn.io
- UniFi:        update.dedyn.io/?myipv4=%i
- Protocol:     dyndns2
-==============================================
+FQDN:         $FULLDOMAIN
+Username:     $FULLDOMAIN
+Password:     $RESTRICTED_TOKEN
+Server:       update.dedyn.io
+UniFi:        update.dedyn.io/?myipv4=%i
+Protocol:     dyndns2
 EOF
 )
 
-echo ""
+section "DDNS SETTINGS"
 echo "$SUMMARY"
 echo ""
 
 if command -v pbcopy >/dev/null 2>&1; then
   printf '%s' "$SUMMARY" | pbcopy
-  echo "✔ Settings copied to clipboard (pbcopy)."
+  ok "Settings copied to clipboard (pbcopy)."
 elif command -v xclip >/dev/null 2>&1; then
   printf '%s' "$SUMMARY" | xclip -selection clipboard
-  echo "✔ Settings copied to clipboard (xclip)."
+  ok "Settings copied to clipboard (xclip)."
 elif command -v xsel >/dev/null 2>&1; then
   printf '%s' "$SUMMARY" | xsel --clipboard --input
-  echo "✔ Settings copied to clipboard (xsel)."
+  ok "Settings copied to clipboard (xsel)."
 elif command -v clip.exe >/dev/null 2>&1; then
   printf '%s' "$SUMMARY" | clip.exe
-  echo "✔ Settings copied to clipboard (clip.exe)."
+  ok "Settings copied to clipboard (clip.exe)."
 else
-  echo "! No clipboard utility found (pbcopy/xclip/xsel/clip.exe); settings not copied automatically."
+  warn "No clipboard utility found (pbcopy/xclip/xsel/clip.exe); settings not copied automatically."
 fi
-echo ""

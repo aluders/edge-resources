@@ -1,38 +1,60 @@
 #!/usr/bin/env bash
-#
-# split-ics.sh
-# Splits large iCalendar (.ics) exports into smaller files that Google
-# Calendar's web importer will accept. Each chunk keeps the original
-# calendar header (including VTIMEZONE blocks), and all events sharing a
-# UID (a recurring series plus its edited occurrences) stay together.
+# ==============================================================
+# ics-split.sh - Split large calendar exports for Google Calendar
+# Edge Integrated - Edge Tools
 #
 # Usage:
-#   ./split-ics.sh                     Split every .ics in the current directory
-#   ./split-ics.sh /path/to/file.ics   Split one specific file
+#   ./ics-split.sh                     Split every .ics in the current directory
+#   ./ics-split.sh /path/to/file.ics   Split one specific file
 #
-# Output:
-#   ./<name>_split/<name>_part01.ics, _part02.ics, ... in the working directory
+# Notes:
+#   Splits large iCalendar (.ics) exports into smaller files that
+#   Google Calendar's web importer will accept. Each chunk keeps
+#   the original calendar header (including VTIMEZONE blocks), and
+#   all events sharing a UID (a recurring series plus its edited
+#   occurrences) stay together.
+#
+#   Output, in the working directory:
+#
+#     ./<name>_split/<name>_part01.ics, _part02.ics, ...
 #
 # Changelog:
-#   1.2 - Runs on all .ics files in the current directory when no file is given;
-#         output folders now go in the working directory
-#   1.1 - Lowered chunk size to 500 KB (896 KB chunks failed to import)
+#   1.3 - House style: standard header, DarkCyan bars with a Cyan
+#         title. No change to what it does
+#   1.2 - Runs on all .ics files in the current directory when no
+#         file is given; output folders now go in the working
+#         directory
+#   1.1 - Lowered chunk size to 500 KB (896 KB chunks failed to
+#         import)
 #   1.0 - Initial release
-#
+# ==============================================================
 
-VERSION="1.2"
-
-# ---------------- CONFIG ----------------
+# ---- CONFIG --------------------------------------------------
+SCRIPT_VERSION="1.3"
 MAX_BYTES=500000        # Target max size per chunk (~0.5 MB)
-# ----------------------------------------
+# --------------------------------------------------------------
 
-GREEN='\033[0;32m'; CYAN='\033[0;36m'; YELLOW='\033[1;33m'; RED='\033[0;31m'; NC='\033[0m'
-ok()   { echo -e "${GREEN}[+]${NC} $*"; }
-info() { echo -e "${CYAN}[*]${NC} $*"; }
-warn() { echo -e "${YELLOW}[!]${NC} $*"; }
-err()  { echo -e "${RED}[x]${NC} $*"; }
-fail() { err "$*"; exit 1; }
+# ---- Output --------------------------------------------------
+RESET=$'\033[0m'; BOLD=$'\033[1m'; DIM=$'\033[2m'
+CYAN=$'\033[0;96m'; GREEN=$'\033[0;32m'; YELLOW=$'\033[1;33m'; RED=$'\033[0;31m'
+DARKCYAN=$'\033[38;5;32m'   # fixed color; some themes make cyan and bright cyan identical
 
+ok()   { echo "${GREEN}[+]${RESET} $*"; }
+info() { echo "${CYAN}[*]${RESET} $*"; }
+warn() { echo "${YELLOW}[!]${RESET} $*"; }
+err()  { echo "${RED}[x]${RESET} $*" >&2; }
+die()  { err "$*"; exit 1; }
+
+rule() { echo "${DARKCYAN}------------------------------------------------------------${RESET}"; }
+section() {
+  local BAR="============================================================"
+  echo
+  echo "${DARKCYAN}${BAR}${RESET}"
+  echo "${CYAN}$1${RESET}"
+  echo "${DARKCYAN}${BAR}${RESET}"
+}
+
+# ---- Split one file ------------------------------------------
 split_ics() {
     local SRC="$1"
     local BASE OUT_DIR SRC_BYTES EVENTS SERIES PARTS OVERSIZE
@@ -122,16 +144,17 @@ split_ics() {
     ls -lh "$OUT_DIR"/*.ics | awk '{print "    " $5 "\t" $NF}'
 }
 
-info "split-ics.sh v${VERSION}"
+# ---- Main ----------------------------------------------------
+section "ICS SPLIT V${SCRIPT_VERSION}"
 
 if [[ -n "$1" ]]; then
-    [[ -f "$1" ]] || fail "File not found: $1"
+    [[ -f "$1" ]] || die "File not found: $1"
     FILES=("$1")
 else
     shopt -s nullglob nocaseglob
     FILES=(./*.ics)
     shopt -u nullglob nocaseglob
-    (( ${#FILES[@]} > 0 )) || fail "No .ics files found in $PWD"
+    (( ${#FILES[@]} > 0 )) || die "No .ics files found in $PWD"
     info "Found ${#FILES[@]} .ics file(s) in $PWD"
 fi
 
