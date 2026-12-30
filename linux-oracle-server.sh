@@ -1,71 +1,92 @@
 #!/bin/bash
+# ==============================================================
+# oracle-server.sh - Cloudflare Tunnel + file server (Oracle Linux ARM64)
+# Edge Integrated - Edge Tools
+#
+# Usage:
+#   ./oracle-server.sh             Install (idempotent)
+#   ./oracle-server.sh --status
+#
+# Options (all optional):
+#   --status     Tunnel, config, services, versions
+#   --logs       Recent journalctl for both services
+#   --restart    Restart cloudflared + fileserver
+#   --update     Update cloudflared, fastfetch, speedtest
+#   --uninstall  Remove services, binary, configs
+#   --version    Print script version
+#   --help       Show help
+#
+# Notes:
+#   Installs and manages a Cloudflare Tunnel paired with a Python
+#   file server on an Oracle Linux ARM64 instance. Also installs
+#   fastfetch and Ookla Speedtest CLI (latest upstream releases,
+#   bypassing dnf).
+#
+# Changelog:
+#   3.3 - House style: standard header, DarkCyan bars with a Cyan
+#         title. --update keeps the tunnel running while it
+#         downloads, so a failed download no longer takes it down.
+#         Running the installer again no longer stops at the
+#         SELinux step, saves a copy of a changed config.yml
+#         before replacing it, restarts the services, and always
+#         uses this tunnel's own credentials file. Failed
+#         fastfetch and speedtest downloads show their error
+#   3.2 - Directory listings now use a dark theme (dark bg, light
+#         text, blue links). Still shows human-readable sizes.
+#   3.1 - Directory listings now show human-readable file sizes
+#         (KB/MB/GB etc., similar to ls -lh). Custom Python
+#         handler replaces stock http.server. Version scheme
+#         switched to sequential 2-digit (1.9 -> 2.0 -> 2.1 ...).
+#   3.0 - Call remove_impostor_speedtest() *before* install/check
+#         (step 11 + --update) so pip uninstall can't delete our
+#         binary as collateral. Removed the reactive reinstall
+#         from 2.9.
+#   2.9 - After pip uninstall, re-verify $SPEEDTEST_BIN and
+#         reinstall Ookla if it was deleted (pip removes every
+#         path in its record).
+#   2.8 - Also uninstall pip-installed speedtest-cli even if not
+#         in PATH (dead weight; real conflict was a shell alias we
+#         leave alone).
+#   2.7 - Confirm remove_impostor_speedtest() outcome with
+#         [+]/[x].
+#   2.6 - remove_impostor_speedtest(): remove non-Ookla
+#         'speedtest' earlier in PATH (dnf if rpm-owned, else rm).
+#         Called from step 11 and --update.
+#   2.5 - Skip cloudflared download if already present (idempotent
+#         re-runs; --update is for upgrades).
+#   2.4 - Capture DNS route output; report via [+]/[x] instead of
+#         dumping cloudflared's raw log.
+#   2.3 - DOMAIN fixed to files.edgeintegrated.net (was
+#         placeholder; prior runs left a stray CNAME - remove
+#         manually in dashboard).
+#   2.2 - fastfetch version: take field 2 (not the arch suffix).
+#         speedtest checks use $SPEEDTEST_BIN (sudo secure_path
+#         issue).
+#   2.1 - Pin HOME=/home/opc for tunnel route dns too.
+#   2.0 - Idempotent auth + tunnel create: skip login if cert.pem
+#         exists; reuse existing tunnel by name.
+#   1.9 - Call "$CLOUDFLARED_BIN" directly (sudo secure_path). Pin
+#         HOME=/home/opc for login/create/delete.
+#   1.8 - Atomic download (temp + mv) to avoid ETXTBSY on live
+#         binary.
+#   1.7 - Added fastfetch + Ookla speedtest (latest upstream
+#         aarch64).
+#   1.6 - Capture full curl response before grep (avoid SIGPIPE
+#         noise).
+#   1.5 - --update: skip download if already on latest GitHub tag.
+#   1.4 - Dropped DNS lookup from --status.
+#   1.3 - --status DNS lookup: 3s/1-try timeout.
+#   1.2 - --update reports version before/after; --status reuses
+#         helper.
+#   1.1 - Versioned header, colorized status, --version / --help.
+#   1.0 - Initial: install, --status, --logs, --restart, --update,
+#         --uninstall.
+# ==============================================================
+
 set -euo pipefail
-############################################
-# Oracle Cloudflare Tunnel + File Server
-#
-# Installs and manages a Cloudflare Tunnel paired with a
-# Python file server on an Oracle Linux ARM64 instance.
-#
-# Also installs fastfetch and Ookla Speedtest CLI (latest
-# upstream releases, bypassing dnf).
-#
-# USAGE
-#   ./oracle-fileserver.sh              # Install (idempotent)
-#   ./oracle-fileserver.sh --status     # Tunnel, config, services, versions
-#   ./oracle-fileserver.sh --logs       # Recent journalctl for both services
-#   ./oracle-fileserver.sh --restart    # Restart cloudflared + fileserver
-#   ./oracle-fileserver.sh --update     # Update cloudflared, fastfetch, speedtest
-#   ./oracle-fileserver.sh --uninstall  # Remove services, binary, configs
-#   ./oracle-fileserver.sh --version    # Print script version
-#   ./oracle-fileserver.sh --help       # Show help
-#
-# VERSION 3.2
-#
-# CHANGELOG (newest first):
-#   3.2  - Directory listings now use a dark theme (dark bg, light text,
-#          blue links). Still shows human-readable sizes.
-#   3.1  - Directory listings now show human-readable file sizes
-#          (KB/MB/GB etc., similar to ls -lh). Custom Python handler
-#          replaces stock http.server. Version scheme switched to
-#          sequential 2-digit (1.9 → 2.0 → 2.1 …).
-#   3.0  - Call remove_impostor_speedtest() *before* install/check
-#          (step 11 + --update) so pip uninstall can't delete our
-#          binary as collateral. Removed the reactive reinstall from 2.9.
-#   2.9  - After pip uninstall, re-verify $SPEEDTEST_BIN and reinstall
-#          Ookla if it was deleted (pip removes every path in its record).
-#   2.8  - Also uninstall pip-installed speedtest-cli even if not in PATH
-#          (dead weight; real conflict was a shell alias we leave alone).
-#   2.7  - Confirm remove_impostor_speedtest() outcome with [+]/[x].
-#   2.6  - remove_impostor_speedtest(): remove non-Ookla 'speedtest'
-#          earlier in PATH (dnf if rpm-owned, else rm). Called from
-#          step 11 and --update.
-#   2.5  - Skip cloudflared download if already present (idempotent
-#          re-runs; --update is for upgrades).
-#   2.4  - Capture DNS route output; report via [+]/[x] instead of
-#          dumping cloudflared's raw log.
-#   2.3  - DOMAIN fixed to files.edgeintegrated.net (was placeholder;
-#          prior runs left a stray CNAME — remove manually in dashboard).
-#   2.2  - fastfetch version: take field 2 (not the arch suffix).
-#          speedtest checks use $SPEEDTEST_BIN (sudo secure_path issue).
-#   2.1  - Pin HOME=/home/opc for tunnel route dns too.
-#   2.0  - Idempotent auth + tunnel create: skip login if cert.pem
-#          exists; reuse existing tunnel by name.
-#   1.9  - Call "$CLOUDFLARED_BIN" directly (sudo secure_path).
-#          Pin HOME=/home/opc for login/create/delete.
-#   1.8  - Atomic download (temp + mv) to avoid ETXTBSY on live binary.
-#   1.7  - Added fastfetch + Ookla speedtest (latest upstream aarch64).
-#   1.6  - Capture full curl response before grep (avoid SIGPIPE noise).
-#   1.5  - --update: skip download if already on latest GitHub tag.
-#   1.4  - Dropped DNS lookup from --status.
-#   1.3  - --status DNS lookup: 3s/1-try timeout.
-#   1.2  - --update reports version before/after; --status reuses helper.
-#   1.1  - Versioned header, colorized status, --version / --help.
-#   1.0  - Initial: install, --status, --logs, --restart, --update, --uninstall.
-############################################
-VERSION="3.2"
-############################################
-# CONFIGURATION
-############################################
+
+# ---- CONFIG --------------------------------------------------
+SCRIPT_VERSION="3.3"
 TUNNEL_NAME="oracle"
 DOMAIN="files.edgeintegrated.net"
 FILE_DIR="/home/opc/files"
@@ -76,18 +97,32 @@ CONFIG_DIR="/home/opc/.cloudflared"
 CONFIG_YAML="$CONFIG_DIR/config.yml"
 SYSTEMD_CF="/etc/systemd/system/cloudflared.service"
 SYSTEMD_FS="/etc/systemd/system/fileserver.service"
-############################################
-# STATUS OUTPUT HELPERS
-############################################
-COLOR_GREEN='\033[0;32m'
-COLOR_CYAN='\033[0;36m'
-COLOR_YELLOW='\033[1;33m'
-COLOR_RED='\033[0;31m'
-COLOR_RESET='\033[0m'
-info()    { echo -e "${COLOR_CYAN}[*]${COLOR_RESET} $1"; }
-success() { echo -e "${COLOR_GREEN}[+]${COLOR_RESET} $1"; }
-warn()    { echo -e "${COLOR_YELLOW}[!]${COLOR_RESET} $1"; }
-error()   { echo -e "${COLOR_RED}[x]${COLOR_RESET} $1"; }
+# --------------------------------------------------------------
+
+# ---- Output --------------------------------------------------
+RESET=$'\033[0m'; BOLD=$'\033[1m'; DIM=$'\033[2m'
+CYAN=$'\033[0;96m'; GREEN=$'\033[0;32m'; YELLOW=$'\033[1;33m'; RED=$'\033[0;31m'
+DARKCYAN=$'\033[38;5;32m'   # fixed color; some themes make cyan and bright cyan identical
+
+ok()   { echo "${GREEN}[+]${RESET} $*"; }
+info() { echo "${CYAN}[*]${RESET} $*"; }
+warn() { echo "${YELLOW}[!]${RESET} $*"; }
+err()  { echo "${RED}[x]${RESET} $*" >&2; }
+die()  { err "$*"; exit 1; }
+
+rule() { echo "${DARKCYAN}------------------------------------------------------------${RESET}"; }
+section() {
+  local BAR="============================================================"
+  echo
+  echo "${DARKCYAN}${BAR}${RESET}"
+  echo "${CYAN}$1${RESET}"
+  echo "${DARKCYAN}${BAR}${RESET}"
+}
+
+# Heading for a step or a block of output
+header() { echo; echo "${CYAN}$*${RESET}"; rule; }
+
+# ---- Helpers -------------------------------------------------
 get_cloudflared_version() {
     if [[ -x "$CLOUDFLARED_BIN" ]]; then
         "$CLOUDFLARED_BIN" --version 2>/dev/null | awk '{print $3}'
@@ -97,8 +132,12 @@ get_cloudflared_version() {
 }
 download_cloudflared_binary() {
     local tmp_bin="${CLOUDFLARED_BIN}.new"
-    sudo curl -L https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm64 \
-        -o "$tmp_bin"
+    if ! sudo curl -fL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm64 \
+        -o "$tmp_bin"; then
+        sudo rm -f "$tmp_bin"
+        err "Could not download cloudflared."
+        return 1
+    fi
     sudo chmod 755 "$tmp_bin"
     sudo mv -f "$tmp_bin" "$CLOUDFLARED_BIN"
 }
@@ -115,19 +154,28 @@ install_fastfetch_latest_rpm() {
     chmod 755 "$tmp"
     ff_json=$(curl -fsSL https://api.github.com/repos/fastfetch-cli/fastfetch/releases/latest 2>/dev/null || true)
     rpm_url=$(echo "$ff_json" | grep '"browser_download_url"' | grep -i 'aarch64' | grep -i '\.rpm"' \
-        | head -n1 | sed -E 's/.*"browser_download_url": *"([^"]+)".*/\1/')
+        | head -n1 | sed -E 's/.*"browser_download_url": *"([^"]+)".*/\1/' || true)
     if [[ -z "$rpm_url" ]]; then
-        error "Could not find an aarch64 .rpm asset for fastfetch."
+        err "Could not find an aarch64 .rpm asset for fastfetch."
         rm -rf "$tmp"
         return 1
     fi
     info "Downloading $(basename "$rpm_url")..."
-    curl -fsSL "$rpm_url" -o "$tmp/fastfetch.rpm"
-    sudo dnf install -y "$tmp/fastfetch.rpm"
+    if ! curl -fsSL "$rpm_url" -o "$tmp/fastfetch.rpm" || ! sudo dnf install -y "$tmp/fastfetch.rpm"; then
+        err "fastfetch download or install failed."
+        rm -rf "$tmp"
+        return 1
+    fi
     rm -rf "$tmp"
 }
+# Reads the text first: piping into grep -q can fail under pipefail
+is_ookla() {
+    local v
+    v=$("$1" --version 2>/dev/null) || true
+    grep -qi ookla <<< "$v"
+}
 get_speedtest_version() {
-    if [[ -x "$SPEEDTEST_BIN" ]] && "$SPEEDTEST_BIN" --version 2>/dev/null | grep -qi ookla; then
+    if [[ -x "$SPEEDTEST_BIN" ]] && is_ookla "$SPEEDTEST_BIN"; then
         "$SPEEDTEST_BIN" --version 2>/dev/null | head -n1 | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' | head -n1
     else
         echo "not installed"
@@ -136,13 +184,13 @@ get_speedtest_version() {
 speedtest_latest_tgz_url() {
     curl -fsSL https://www.speedtest.net/apps/cli 2>/dev/null \
         | grep -Eo 'https://install\.speedtest\.net/app/cli/ookla-speedtest-[0-9.]+-linux-aarch64\.tgz' \
-        | head -n1
+        | head -n1 || true
 }
 install_speedtest_binary() {
     local tgz_url tmp
     tgz_url=$(speedtest_latest_tgz_url)
     if [[ -z "$tgz_url" ]]; then
-        error "Could not find a static speedtest tarball URL for aarch64."
+        err "Could not find a static speedtest tarball URL for aarch64."
         return 1
     fi
     tmp=$(mktemp -d)
@@ -150,14 +198,16 @@ install_speedtest_binary() {
     if curl -fsSL "$tgz_url" -o "$tmp/speedtest.tgz" && tar -xzf "$tmp/speedtest.tgz" -C "$tmp" speedtest; then
         sudo install -m 0755 "$tmp/speedtest" "$SPEEDTEST_BIN"
     else
-        error "Static tarball download/extract failed."
+        err "Static tarball download/extract failed."
+        rm -rf "$tmp"
+        return 1
     fi
     rm -rf "$tmp"
 }
 remove_impostor_speedtest() {
     local found pkg
     found=$(command -v speedtest 2>/dev/null || true)
-    if [[ -n "$found" && "$found" != "$SPEEDTEST_BIN" ]] && ! "$found" --version 2>/dev/null | grep -qi ookla; then
+    if [[ -n "$found" && "$found" != "$SPEEDTEST_BIN" ]] && ! is_ookla "$found"; then
         warn "Found a non-Ookla 'speedtest' shadowing ours in PATH at $found -- removing it."
         if pkg=$(rpm -qf "$found" 2>/dev/null); then
             sudo dnf remove -y "$pkg" >/dev/null 2>&1 || sudo rm -f "$found"
@@ -165,30 +215,29 @@ remove_impostor_speedtest() {
             sudo rm -f "$found"
         fi
         if command -v speedtest >/dev/null 2>&1 && [[ "$(command -v speedtest)" == "$found" ]]; then
-            error "Failed to remove $found -- it's still shadowing $SPEEDTEST_BIN in PATH."
+            err "Failed to remove $found -- it's still shadowing $SPEEDTEST_BIN in PATH."
         else
-            success "Removed impostor speedtest at $found."
+            ok "Removed impostor speedtest at $found."
         fi
     fi
     if command -v pip3 >/dev/null 2>&1 && pip3 show speedtest-cli >/dev/null 2>&1; then
         warn "Found pip-installed speedtest-cli package -- uninstalling it."
         if sudo pip3 uninstall -y speedtest-cli >/dev/null 2>&1; then
-            success "Uninstalled speedtest-cli (pip)."
+            ok "Uninstalled speedtest-cli (pip)."
         else
-            error "Failed to uninstall speedtest-cli via pip3 -- remove manually with 'sudo pip3 uninstall -y speedtest-cli'."
+            err "Failed to uninstall speedtest-cli via pip3 -- remove manually with 'sudo pip3 uninstall -y speedtest-cli'."
         fi
     fi
 }
-############################################
-# VERSION / HELP MODE
-############################################
+
+# ---- Version / help ------------------------------------------
 if [[ "${1:-}" == "--version" ]]; then
-    echo "oracle-fileserver.sh v$VERSION"
+    echo "oracle-server.sh v$SCRIPT_VERSION"
     exit 0
 fi
 if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
     cat <<EOF
-Oracle Cloudflare Tunnel + File Server (v$VERSION)
+Oracle Cloudflare Tunnel + File Server (v$SCRIPT_VERSION)
 Usage: $0 [MODE]
 Modes:
   (none)       Install tunnel + file server + fastfetch + speedtest
@@ -202,93 +251,74 @@ Modes:
 EOF
     exit 0
 fi
-############################################
-# STATUS MODE
-############################################
+
+# ---- Status mode ---------------------------------------------
 if [[ "${1:-}" == "--status" ]]; then
-    echo "=========================================="
-    echo " Cloudflare Tunnel + File Server Status"
-    echo "=========================================="
-    echo
-    info "cloudflared version"
+    section "ORACLE SERVER STATUS V${SCRIPT_VERSION}"
+    header "Cloudflared version"
     CF_VERSION=$(get_cloudflared_version)
     if [[ "$CF_VERSION" == "not installed" ]]; then
-        error "cloudflared not installed"
+        err "cloudflared not installed"
     else
-        success "$CF_VERSION"
+        ok "$CF_VERSION"
     fi
-    echo
-    info "fastfetch version"
+    header "Fastfetch version"
     FF_VERSION=$(get_fastfetch_version)
     if [[ "$FF_VERSION" == "not installed" ]]; then
-        error "fastfetch not installed"
+        err "fastfetch not installed"
     else
-        success "$FF_VERSION"
+        ok "$FF_VERSION"
     fi
-    echo
-    info "speedtest version"
+    header "Speedtest version"
     ST_VERSION=$(get_speedtest_version)
     if [[ "$ST_VERSION" == "not installed" ]]; then
-        error "speedtest not installed"
+        err "speedtest not installed"
     else
-        success "$ST_VERSION"
+        ok "$ST_VERSION"
     fi
-    echo
-    info "config.yml"
+    header "config.yml"
     if [[ -f "$CONFIG_YAML" ]]; then
-        success "Found: $CONFIG_YAML"
+        ok "Found: $CONFIG_YAML"
         grep hostname "$CONFIG_YAML" || true
     else
-        error "Missing!"
+        err "Missing!"
     fi
-    echo
-    info "Cloudflared Service"
+    header "Cloudflared service"
     systemctl status cloudflared --no-pager || true
-    echo
-    info "Fileserver Service"
+    header "Fileserver service"
     systemctl status fileserver --no-pager || true
-    echo
-    info "File Directory"
+    header "File directory"
     if [[ -d "$FILE_DIR" ]]; then
-        success "Exists: $FILE_DIR"
+        ok "Exists: $FILE_DIR"
     else
-        error "Missing!"
+        err "Missing!"
     fi
     echo
-    echo "=========================================="
-    echo " STATUS COMPLETE"
-    echo "=========================================="
     exit 0
 fi
-############################################
-# LOGS MODE
-############################################
+
+# ---- Logs mode -----------------------------------------------
 if [[ "${1:-}" == "--logs" ]]; then
-    echo "===== cloudflared logs ====="
+    header "Cloudflared logs"
     journalctl -u cloudflared -n 50 --no-pager || true
-    echo
-    echo "===== fileserver logs ====="
+    header "Fileserver logs"
     journalctl -u fileserver -n 50 --no-pager || true
     exit 0
 fi
-############################################
-# RESTART MODE
-############################################
+
+# ---- Restart mode --------------------------------------------
 if [[ "${1:-}" == "--restart" ]]; then
     info "Restarting both services..."
     sudo systemctl restart cloudflared
     sudo systemctl restart fileserver
-    success "Done."
+    ok "Done."
     exit 0
 fi
-############################################
-# UPDATE MODE
-############################################
+
+# ---- Update mode ---------------------------------------------
 if [[ "${1:-}" == "--update" ]]; then
-    echo "=========================================="
-    echo " Updating cloudflared"
-    echo "=========================================="
-    echo
+    section "ORACLE SERVER UPDATE V${SCRIPT_VERSION}"
+    header "Updating cloudflared"
     OLD_CF=$(get_cloudflared_version)
     info "Currently installed: $OLD_CF"
     info "Checking latest release..."
@@ -298,29 +328,24 @@ if [[ "${1:-}" == "--update" ]]; then
     if [[ -z "$LATEST_CF" ]]; then
         warn "Could not determine latest version from GitHub; updating anyway."
     elif [[ "$OLD_CF" == "$LATEST_CF" ]]; then
-        success "cloudflared already on latest ($OLD_CF) -- nothing to do."
+        ok "cloudflared already on latest ($OLD_CF) -- nothing to do."
         CF_NEEDS_UPDATE=0
     else
         info "Latest available: $LATEST_CF"
     fi
     if [[ "$CF_NEEDS_UPDATE" -eq 1 ]]; then
-        info "Stopping cloudflared service..."
-        sudo systemctl stop cloudflared 2>/dev/null || true
+        # The tunnel keeps running until the new file is in place
         info "Downloading latest cloudflared ARM64..."
-        download_cloudflared_binary
+        download_cloudflared_binary || die "cloudflared was not updated. The tunnel is still running the old version."
         info "Restoring SELinux label..."
         sudo semanage fcontext -a -t bin_t "$CLOUDFLARED_BIN" 2>/dev/null || true
         sudo restorecon -v "$CLOUDFLARED_BIN"
         info "Restarting cloudflared..."
-        sudo systemctl start cloudflared
+        sudo systemctl restart cloudflared
         NEW_CF=$(get_cloudflared_version)
-        success "cloudflared updated: $OLD_CF -> $NEW_CF"
+        ok "cloudflared updated: $OLD_CF -> $NEW_CF"
     fi
-    echo
-    echo "=========================================="
-    echo " Updating fastfetch"
-    echo "=========================================="
-    echo
+    header "Updating fastfetch"
     if ! command -v fastfetch >/dev/null 2>&1; then
         warn "fastfetch not installed -- run without --update first to install it."
     else
@@ -331,21 +356,19 @@ if [[ "${1:-}" == "--update" ]]; then
         LATEST_FF_TAG=$(echo "$FF_JSON" | grep '"tag_name"' | head -n1 | sed -E 's/.*"tag_name": *"([^"]+)".*/\1/' || true)
         if [[ -z "$LATEST_FF_TAG" ]]; then
             warn "Could not determine latest fastfetch release; updating anyway."
-            install_fastfetch_latest_rpm
-            success "fastfetch updated ($(get_fastfetch_version))."
+            if install_fastfetch_latest_rpm; then
+                ok "fastfetch updated ($(get_fastfetch_version))."
+            fi
         elif [[ "$OLD_FF" == *"${LATEST_FF_TAG#v}"* ]]; then
-            success "fastfetch already on latest ($OLD_FF) -- nothing to do."
+            ok "fastfetch already on latest ($OLD_FF) -- nothing to do."
         else
             info "Latest available: $LATEST_FF_TAG"
-            install_fastfetch_latest_rpm
-            success "fastfetch updated: $OLD_FF -> $(get_fastfetch_version)"
+            if install_fastfetch_latest_rpm; then
+                ok "fastfetch updated: $OLD_FF -> $(get_fastfetch_version)"
+            fi
         fi
     fi
-    echo
-    echo "=========================================="
-    echo " Updating Ookla speedtest"
-    echo "=========================================="
-    echo
+    header "Updating Ookla speedtest"
     if [[ ! -x "$SPEEDTEST_BIN" ]]; then
         warn "speedtest not installed -- run without --update first to install it."
     else
@@ -354,33 +377,29 @@ if [[ "${1:-}" == "--update" ]]; then
         info "Currently installed: $OLD_ST"
         info "Checking latest release..."
         ST_URL=$(speedtest_latest_tgz_url)
-        LATEST_ST=$(echo "$ST_URL" | grep -Eo 'speedtest-[0-9.]+' | grep -Eo '[0-9.]+$')
+        LATEST_ST=$(echo "$ST_URL" | grep -Eo 'speedtest-[0-9.]+' | grep -Eo '[0-9.]+$' || true)
         if [[ -z "$LATEST_ST" ]]; then
             warn "Could not determine latest speedtest version; updating anyway."
-            install_speedtest_binary
-            success "speedtest updated ($(get_speedtest_version))."
+            if install_speedtest_binary; then
+                ok "speedtest updated ($(get_speedtest_version))."
+            fi
         elif [[ "$OLD_ST" == "$LATEST_ST" ]]; then
-            success "speedtest already on latest ($OLD_ST) -- nothing to do."
+            ok "speedtest already on latest ($OLD_ST) -- nothing to do."
         else
             info "Latest available: $LATEST_ST"
-            install_speedtest_binary
-            success "speedtest updated: $OLD_ST -> $(get_speedtest_version)"
+            if install_speedtest_binary; then
+                ok "speedtest updated: $OLD_ST -> $(get_speedtest_version)"
+            fi
         fi
     fi
     echo
-    echo "=========================================="
-    success "UPDATE PASS COMPLETE"
-    echo "=========================================="
+    ok "Update pass complete"
     exit 0
 fi
-############################################
-# UNINSTALL MODE
-############################################
+
+# ---- Uninstall mode ------------------------------------------
 if [[ "${1:-}" == "--uninstall" ]]; then
-    echo "=========================================="
-    echo " UNINSTALL Cloudflare Tunnel + File Server"
-    echo "=========================================="
-    echo
+    section "ORACLE SERVER UNINSTALL V${SCRIPT_VERSION}"
     info "[1/7] Stopping services..."
     sudo systemctl stop cloudflared fileserver 2>/dev/null || true
     sudo systemctl disable cloudflared fileserver 2>/dev/null || true
@@ -399,67 +418,65 @@ if [[ "${1:-}" == "--uninstall" ]]; then
     sudo restorecon -R -v /usr/local/sbin 2>/dev/null || true
     info "[7/7] File directory cleanup"
     if [[ -d "$FILE_DIR" ]]; then
-        read -p "Delete file directory ($FILE_DIR)? [y/N]: " ans
+        read -r -p "Delete file directory ($FILE_DIR)? [y/N]: " ans
         if [[ "$ans" == "y" || "$ans" == "Y" ]]; then
             rm -rf "$FILE_DIR"
-            success "Removed file directory."
+            ok "Removed file directory."
         else
             warn "Kept file directory."
         fi
     fi
     echo
-    echo "=========================================="
-    success "UNINSTALL COMPLETE"
-    echo "=========================================="
+    ok "Uninstall complete"
     exit 0
 fi
-############################################
-# INSTALL MODE (DEFAULT)
-############################################
-echo "=========================================="
-echo " Cloudflare Tunnel + File Server Installer"
-echo " Oracle Linux ARM64 -- v$VERSION"
-echo "=========================================="
-echo
+
+# ---- Install mode (default) ----------------------------------
+section "ORACLE SERVER INSTALLER V${SCRIPT_VERSION}"
 info "[1/11] Installing dependencies..."
 sudo dnf install -y policycoreutils-python-utils python3
 info "[2/11] Downloading cloudflared..."
 if [[ -x "$CLOUDFLARED_BIN" ]]; then
-    success "cloudflared already installed ($(get_cloudflared_version))."
+    ok "cloudflared already installed ($(get_cloudflared_version))."
 else
-    download_cloudflared_binary
+    download_cloudflared_binary || die "cloudflared install failed."
     if [[ -x "$CLOUDFLARED_BIN" ]]; then
-        success "cloudflared installed ($(get_cloudflared_version))."
+        ok "cloudflared installed ($(get_cloudflared_version))."
     else
-        error "cloudflared install failed."
+        err "cloudflared install failed."
     fi
 fi
 info "[SELinux] Labeling cloudflared..."
-sudo semanage fcontext -a -t bin_t "$CLOUDFLARED_BIN"
+sudo semanage fcontext -a -t bin_t "$CLOUDFLARED_BIN" 2>/dev/null || true     # fails if already there
 sudo restorecon -v "$CLOUDFLARED_BIN"
 info "[3/11] Logging into Cloudflare..."
 if [[ -f "${CONFIG_DIR}/cert.pem" ]]; then
-    success "Already authenticated (cert.pem found in ${CONFIG_DIR})."
+    ok "Already authenticated (cert.pem found in ${CONFIG_DIR})."
 else
     HOME=/home/opc "$CLOUDFLARED_BIN" tunnel login
 fi
 info "[4/11] Creating tunnel: $TUNNEL_NAME"
-EXISTING_TUNNEL_ID=$(HOME=/home/opc "$CLOUDFLARED_BIN" tunnel list 2>/dev/null \
-    | awk -v name="$TUNNEL_NAME" '$2==name {print $1; exit}')
+tunnel_id() {
+    HOME=/home/opc "$CLOUDFLARED_BIN" tunnel list 2>/dev/null \
+        | awk -v name="$TUNNEL_NAME" '$2==name && !n++ {print $1}'
+}
+EXISTING_TUNNEL_ID=$(tunnel_id || true)
 if [[ -n "$EXISTING_TUNNEL_ID" ]]; then
-    success "Tunnel '$TUNNEL_NAME' already exists (ID: $EXISTING_TUNNEL_ID) -- reusing it."
+    ok "Tunnel '$TUNNEL_NAME' already exists (ID: $EXISTING_TUNNEL_ID) -- reusing it."
     if [[ ! -f "${CONFIG_DIR}/${EXISTING_TUNNEL_ID}.json" ]]; then
-        error "Tunnel exists in Cloudflare but its credentials file is missing locally"
-        error "(expected ${CONFIG_DIR}/${EXISTING_TUNNEL_ID}.json)."
-        error "Delete it with '${CLOUDFLARED_BIN} tunnel delete ${TUNNEL_NAME}' and re-run to recreate cleanly."
+        err "Tunnel exists in Cloudflare but its credentials file is missing locally"
+        err "(expected ${CONFIG_DIR}/${EXISTING_TUNNEL_ID}.json)."
+        err "Delete it with '${CLOUDFLARED_BIN} tunnel delete ${TUNNEL_NAME}' and re-run to recreate cleanly."
         exit 1
     fi
 else
     HOME=/home/opc "$CLOUDFLARED_BIN" tunnel create "$TUNNEL_NAME"
+    EXISTING_TUNNEL_ID=$(tunnel_id || true)
 fi
-CRED_FILE=$(ls "$CONFIG_DIR"/*.json)
+CRED_FILE="${CONFIG_DIR}/${EXISTING_TUNNEL_ID}.json"
+[[ -n "$EXISTING_TUNNEL_ID" && -f "$CRED_FILE" ]] || die "Could not find the credentials file for tunnel '$TUNNEL_NAME' in $CONFIG_DIR."
 info "[5/11] Writing config.yml..."
-cat <<EOF > "$CONFIG_YAML"
+NEW_CONFIG=$(cat <<EOF
 tunnel: $TUNNEL_NAME
 credentials-file: $CRED_FILE
 ingress:
@@ -467,16 +484,24 @@ ingress:
     service: http://localhost:8080
   - service: http_status:404
 EOF
+)
+if [[ -f "$CONFIG_YAML" && "$(cat "$CONFIG_YAML")" != "$NEW_CONFIG" ]]; then
+    CONFIG_BACKUP="${CONFIG_YAML}.$(date +%Y%m%d-%H%M%S).bak"
+    cp "$CONFIG_YAML" "$CONFIG_BACKUP"
+    warn "config.yml was different and is being replaced. Any hostnames you added are in:"
+    warn "$CONFIG_BACKUP"
+fi
+echo "$NEW_CONFIG" > "$CONFIG_YAML"
 info "[6/11] Creating DNS route..."
 ROUTE_OUT=$(HOME=/home/opc "$CLOUDFLARED_BIN" tunnel route dns "$TUNNEL_NAME" "$DOMAIN" 2>&1) && ROUTE_RC=0 || ROUTE_RC=$?
 if [[ $ROUTE_RC -eq 0 ]]; then
     if echo "$ROUTE_OUT" | grep -q "already configured"; then
-        success "DNS route already configured for $DOMAIN."
+        ok "DNS route already configured for $DOMAIN."
     else
-        success "DNS route created for $DOMAIN."
+        ok "DNS route created for $DOMAIN."
     fi
 else
-    error "Failed to create DNS route for $DOMAIN:"
+    err "Failed to create DNS route for $DOMAIN:"
     echo "$ROUTE_OUT" | sed 's/^/    /'
     exit 1
 fi
@@ -613,43 +638,40 @@ WantedBy=multi-user.target
 EOF
 sudo systemctl daemon-reload
 sudo systemctl enable fileserver
-sudo systemctl start fileserver
+sudo systemctl restart fileserver
 info "[9/11] Starting Cloudflare Tunnel..."
-sudo systemctl start cloudflared
+sudo systemctl restart cloudflared
 info "[10/11] Installing fastfetch..."
 if command -v fastfetch >/dev/null 2>&1; then
-    success "fastfetch already installed ($(get_fastfetch_version))."
+    ok "fastfetch already installed ($(get_fastfetch_version))."
 else
-    install_fastfetch_latest_rpm
+    install_fastfetch_latest_rpm || true
     if command -v fastfetch >/dev/null 2>&1; then
-        success "fastfetch installed ($(get_fastfetch_version))."
+        ok "fastfetch installed ($(get_fastfetch_version))."
     else
-        error "fastfetch install failed."
+        err "fastfetch install failed."
     fi
 fi
 info "[11/11] Installing Ookla speedtest..."
 remove_impostor_speedtest
-if [[ -x "$SPEEDTEST_BIN" ]] && "$SPEEDTEST_BIN" --version 2>/dev/null | grep -qi ookla; then
-    success "Ookla speedtest already installed ($(get_speedtest_version))."
+if [[ -x "$SPEEDTEST_BIN" ]] && is_ookla "$SPEEDTEST_BIN"; then
+    ok "Ookla speedtest already installed ($(get_speedtest_version))."
 else
     if [[ -x "$SPEEDTEST_BIN" ]]; then
         warn "Found a non-Ookla binary at $SPEEDTEST_BIN -- removing it first."
         sudo rm -f "$SPEEDTEST_BIN"
     fi
-    install_speedtest_binary
+    install_speedtest_binary || true
     if [[ -x "$SPEEDTEST_BIN" ]]; then
-        success "Ookla Speedtest CLI installed ($(get_speedtest_version))."
+        ok "Ookla Speedtest CLI installed ($(get_speedtest_version))."
     else
-        error "Ookla speedtest install failed."
+        err "Ookla speedtest install failed."
     fi
 fi
 echo
-echo "=========================================="
-success "INSTALLATION COMPLETE"
-echo " Public URL:  https://$DOMAIN/"
-echo " File Dir:    $FILE_DIR"
-echo "=========================================="
+ok "Installation complete"
+echo "Public URL:  https://$DOMAIN/"
+echo "File Dir:    $FILE_DIR"
 systemctl status cloudflared --no-pager || true
 echo
 systemctl status fileserver --no-pager || true
-echo "=========================================="

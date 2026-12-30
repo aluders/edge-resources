@@ -1,19 +1,49 @@
 #!/bin/bash
-# ============================================================
-# protect-reporter.sh  —  UniFi Protect Monthly Access Reporter
-# ============================================================
-# USAGE:
-#   sudo ./protect-reporter.sh --install         Install & schedule (cron)
-#   ./protect-reporter.sh                        Run report for current month
-#   ./protect-reporter.sh --month 2025-03        Run report for specific month
-#   ./protect-reporter.sh --fetch-only           Generate PDF, skip email
-#   ./protect-reporter.sh --fetch-only --debug   Also dump raw JSON sample
-#   ./protect-reporter.sh --test-email           Send test email
-#   ./protect-reporter.sh --uninstall            Remove installation
-# ============================================================
+# ==============================================================
+# protect-reporter.sh - UniFi Protect monthly access report
+# Edge Integrated - Edge Tools
+#
+# Usage:
+#   sudo ./protect-reporter.sh --install
+#   ./protect-reporter.sh                 Current month so far
+#   ./protect-reporter.sh --month 2025-03
+#   ./protect-reporter.sh --fetch-only --debug
+#
+# Options (all optional):
+#   --install        Install and schedule (cron)
+#   --uninstall      Remove installation
+#   --month YYYY-MM  Report on a specific month
+#   --last-month     Report on the month that just ended
+#   --fetch-only     Generate PDF, skip email
+#   --debug          Also dump a raw JSON sample
+#   --test-email     Send a test email
+#   --help           Show help
+#
+# Notes:
+#   Reads the system log (who opened Protect, changed device
+#   settings or exported clips) from a UniFi Protect console,
+#   makes a PDF and emails it. The cron job runs on the 1st at
+#   08:00 and reports on the month before.
+#
+#   Settings are in ~/protect.config, which --install creates.
+#   Reports are kept in ~/protect-reporter/logs.
+#
+# Changelog:
+#   1.0 - First numbered version. House-style header, title and
+#         messages. The monthly job reports on the month that just
+#         ended (it covered only the first hours of the new
+#         month). --install registers the job on machines with no
+#         other cron jobs. An unknown option stops instead of
+#         emailing the report. Passwords with quotes work and
+#         never show in the process list. Warns when a month has
+#         more events than Protect returns. Run --install again to
+#         update the job
+# ==============================================================
 
 set -e
 
+# ---- CONFIG --------------------------------------------------
+SCRIPT_VERSION="1.0"
 SCRIPT_NAME="protect-reporter.sh"
 SCRIPT_PATH="$(realpath "$0")"
 INSTALL_DIR="$HOME/protect-reporter"
@@ -21,15 +51,32 @@ CONFIG_FILE="$HOME/protect.config"
 LOG_DIR="$INSTALL_DIR/logs"
 COOKIE_JAR="$INSTALL_DIR/.cookie.tmp"
 PY_SCRIPT="$INSTALL_DIR/generate_pdf.py"
+# --------------------------------------------------------------
 
-RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'
-CYAN='\033[0;36m'; BOLD='\033[1m'; RESET='\033[0m'
-info()    { echo -e "${CYAN}›${RESET} $*"; }
-success() { echo -e "${GREEN}✔${RESET} $*"; }
-warn()    { echo -e "${YELLOW}⚠${RESET}  $*"; }
-fatal()   { echo -e "${RED}✖ FATAL:${RESET} $*" >&2; exit 1; }
+# ---- Output --------------------------------------------------
+RESET=$'\033[0m'; BOLD=$'\033[1m'; DIM=$'\033[2m'
+CYAN=$'\033[0;96m'; GREEN=$'\033[0;32m'; YELLOW=$'\033[1;33m'; RED=$'\033[0;31m'
+DARKCYAN=$'\033[38;5;32m'   # fixed color; some themes make cyan and bright cyan identical
 
-# ── Argument parsing ─────────────────────────────────────────
+ok()   { echo "${GREEN}[+]${RESET} $*"; }
+info() { echo "${CYAN}[*]${RESET} $*"; }
+warn() { echo "${YELLOW}[!]${RESET} $*"; }
+err()  { echo "${RED}[x]${RESET} $*" >&2; }
+die()  { err "$*"; exit 1; }
+
+rule() { echo "${DARKCYAN}------------------------------------------------------------${RESET}"; }
+section() {
+  local BAR="============================================================"
+  echo
+  echo "${DARKCYAN}${BAR}${RESET}"
+  echo "${CYAN}$1${RESET}"
+  echo "${DARKCYAN}${BAR}${RESET}"
+}
+
+# Heading for a step or a block of output
+header() { echo; echo "${CYAN}$*${RESET}"; rule; }
+
+# ---- Argument parsing ----------------------------------------
 MODE="run"
 DEBUG=false
 TARGET_MONTH=""
@@ -41,37 +88,36 @@ while [[ $# -gt 0 ]]; do
         --test-email) MODE="test-email"; shift ;;
         --fetch-only) MODE="fetch-only"; shift ;;
         --debug)      DEBUG=true;        shift ;;
-        --month)      TARGET_MONTH="$2"; shift 2 ;;
+        --month)      [[ $# -ge 2 ]] || die "--month needs a value, e.g. 2025-03"
+                      TARGET_MONTH="$2"; shift 2 ;;
+        --last-month) TARGET_MONTH=$(date -d "$(date +%Y-%m-01) -1 day" +%Y-%m); shift ;;
         --help|-h)    MODE="help";       shift ;;
-        *)            shift ;;
+        *)            die "Unknown option: $1. Run $SCRIPT_NAME --help" ;;
     esac
 done
 
-# ── Help ─────────────────────────────────────────────────────
+# ---- Help ----------------------------------------------------
 if [[ "$MODE" == "help" ]]; then
-    echo ""
-    echo -e "${BOLD}protect-reporter.sh${RESET} — UniFi Protect Monthly Access Reporter"
-    echo ""
+    section "PROTECT REPORTER V${SCRIPT_VERSION}"
     echo "  --install            Install dependencies, config, and cron job"
     echo "  --uninstall          Remove cron job and installation files"
     echo "  --test-email         Send a test email using saved config"
     echo "  --fetch-only         Run report but skip sending email"
     echo "  --debug              Save first 5 raw API events for field inspection"
     echo "  --month YYYY-MM      Target a specific month (default: current month)"
+    echo "  --last-month         Target the month that just ended (used by the cron job)"
     echo "  (no flags)           Run report for current month and email it"
     echo ""
     exit 0
 fi
 
-# ════════════════════════════════════════════════════════════
-# INSTALL
-# ════════════════════════════════════════════════════════════
+# ---- Install -------------------------------------------------
 if [[ "$MODE" == "install" ]]; then
     if [[ "$EUID" -ne 0 ]]; then
-        fatal "Installation requires sudo. Run: sudo ./protect-reporter.sh --install"
+        die "Installation requires sudo. Run: sudo ./protect-reporter.sh --install"
     fi
     if [[ -z "$SUDO_USER" ]]; then
-        fatal "Cannot determine the real user. Run with sudo from your normal account."
+        die "Cannot determine the real user. Run with sudo from your normal account."
     fi
     REAL_USER="$SUDO_USER"
     REAL_HOME="/home/$REAL_USER"
@@ -80,28 +126,24 @@ if [[ "$MODE" == "install" ]]; then
     LOG_DIR="$INSTALL_DIR/logs"
     PY_SCRIPT="$INSTALL_DIR/generate_pdf.py"
 
-    echo ""
-    echo -e "${BOLD}═══════════════════════════════════════════════${RESET}"
-    echo -e "${BOLD}  Protect Reporter — Installation${RESET}"
-    echo -e "${BOLD}═══════════════════════════════════════════════${RESET}"
-    echo ""
+    section "PROTECT REPORTER INSTALLER V${SCRIPT_VERSION}"
 
     info "Installing system dependencies..."
     apt-get update -qq
     apt-get install -y curl jq cron python3 python3-reportlab > /dev/null
-    success "Dependencies installed."
+    ok "Dependencies installed."
 
     mkdir -p "$INSTALL_DIR" "$LOG_DIR"
     chown -R "$REAL_USER:$REAL_USER" "$INSTALL_DIR"
 
     if [[ -f "$CONFIG_FILE" ]]; then
-        warn "Config file already exists — preserving: $CONFIG_FILE"
+        warn "Config file already exists - preserving: $CONFIG_FILE"
     else
         info "Creating config file at $CONFIG_FILE..."
         cat > "$CONFIG_FILE" <<'CONF'
-# ============================================================
-# protect.config — Edit before first run
-# ============================================================
+# ==============================================================
+# protect.config - Edit before first run
+# ==============================================================
 
 PROTECT_IP="10.1.0.60"
 PROTECT_USER="local_admin"
@@ -126,52 +168,52 @@ PDF_SORT="asc"
 CONF
         chown "$REAL_USER:$REAL_USER" "$CONFIG_FILE"
         chmod 600 "$CONFIG_FILE"
-        success "Config created — edit it before first run: nano $CONFIG_FILE"
+        ok "Config created - edit it before first run: nano $CONFIG_FILE"
     fi
 
     INSTALLED_SCRIPT="$INSTALL_DIR/$SCRIPT_NAME"
-    cp "$SCRIPT_PATH" "$INSTALLED_SCRIPT"
+    if [[ "$SCRIPT_PATH" != "$(realpath -m "$INSTALLED_SCRIPT")" ]]; then
+        cp "$SCRIPT_PATH" "$INSTALLED_SCRIPT"
+    fi
     chown "$REAL_USER:$REAL_USER" "$INSTALLED_SCRIPT"
     chmod 750 "$INSTALLED_SCRIPT"
-    success "Script installed to $INSTALLED_SCRIPT"
+    ok "Script installed to $INSTALLED_SCRIPT"
 
-    info "Registering monthly cron job (1st of month, 08:00)..."
-    CRON_CMD="0 8 1 * * $INSTALLED_SCRIPT >> $INSTALL_DIR/last_run.log 2>&1"
-    (crontab -l -u "$REAL_USER" 2>/dev/null | grep -v "$SCRIPT_NAME"; echo "$CRON_CMD") \
+    info "Registering monthly cron job (1st of month, 08:00, for the month before)..."
+    CRON_CMD="0 8 1 * * $INSTALLED_SCRIPT --last-month >> $INSTALL_DIR/last_run.log 2>&1"
+    # || true: with no other jobs grep finds nothing, and set -e would stop here
+    ({ crontab -l -u "$REAL_USER" 2>/dev/null | grep -v "$SCRIPT_NAME" || true; }; echo "$CRON_CMD") \
         | crontab -u "$REAL_USER" -
-    success "Cron job registered."
+    crontab -l -u "$REAL_USER" 2>/dev/null | grep -F "$INSTALLED_SCRIPT" >/dev/null || die "The cron job could not be registered."
+    ok "Cron job registered."
 
     echo ""
-    echo -e "${GREEN}${BOLD}  Installation complete!${RESET}"
-    echo -e "  Edit config:    ${CYAN}nano $CONFIG_FILE${RESET}"
-    echo -e "  Test (no email):${CYAN} $INSTALLED_SCRIPT --fetch-only${RESET}"
-    echo -e "  Test email:     ${CYAN}$INSTALLED_SCRIPT --test-email${RESET}"
+    ok "Installation complete"
+    echo "Edit config:    ${CYAN}nano $CONFIG_FILE${RESET}"
+    echo "Test (no email):${CYAN} $INSTALLED_SCRIPT --fetch-only${RESET}"
+    echo "Test email:     ${CYAN}$INSTALLED_SCRIPT --test-email${RESET}"
     echo ""
     exit 0
 fi
 
-# ════════════════════════════════════════════════════════════
-# UNINSTALL
-# ════════════════════════════════════════════════════════════
+# ---- Uninstall -----------------------------------------------
 if [[ "$MODE" == "uninstall" ]]; then
     crontab -l 2>/dev/null | grep -v "$SCRIPT_NAME" | crontab - 2>/dev/null || true
-    success "Cron job removed."
-    [[ -d "$INSTALL_DIR" ]] && rm -rf "$INSTALL_DIR" && success "Removed $INSTALL_DIR"
-    warn "Config kept at $CONFIG_FILE — delete manually if no longer needed."
+    ok "Cron job removed."
+    [[ -d "$INSTALL_DIR" ]] && rm -rf "$INSTALL_DIR" && ok "Removed $INSTALL_DIR"
+    warn "Config kept at $CONFIG_FILE - delete manually if no longer needed."
     exit 0
 fi
 
-# ════════════════════════════════════════════════════════════
-# LOAD CONFIG (all remaining modes need it)
-# ════════════════════════════════════════════════════════════
-[[ ! -f "$CONFIG_FILE" ]] && fatal "Config not found: $CONFIG_FILE\nRun --install first."
+# ---- Load config ---------------------------------------------
+# All remaining modes need it
+[[ ! -f "$CONFIG_FILE" ]] && die "Config not found: $CONFIG_FILE. Run --install first."
 # shellcheck source=/dev/null
 source "$CONFIG_FILE"
-[[ -z "$PROTECT_IP" ]] && fatal "PROTECT_IP is not set in $CONFIG_FILE"
+[[ -z "$PROTECT_IP" ]] && die "PROTECT_IP is not set in $CONFIG_FILE"
 
-# ════════════════════════════════════════════════════════════
-# WRITE PDF GENERATOR (always fresh — never stale)
-# ════════════════════════════════════════════════════════════
+# ---- PDF generator -------------------------------------------
+# Always written fresh, never stale
 mkdir -p "$INSTALL_DIR" "$LOG_DIR"
 
 cat > "$PY_SCRIPT" << 'PYEOF'
@@ -191,7 +233,7 @@ json_file, pdf_file, month_label = sys.argv[1], sys.argv[2], sys.argv[3]
 DARK      = len(sys.argv) > 4 and sys.argv[4].strip().lower() == 'dark'
 SORT_DESC = len(sys.argv) > 5 and sys.argv[5].strip().lower() == 'desc'
 
-# ── Themes ────────────────────────────────────────────────────
+# ---- Themes --------------------------------------------------
 if DARK:
     T = {
         'page_bg':   colors.HexColor('#0d1117'),
@@ -225,7 +267,7 @@ else:
         'accent':    colors.HexColor('#1e293b'),
     }
 
-# ── Page background callback (dark mode only) ─────────────────
+# ---- Page background callback (dark mode only) ---------------
 def make_page_bg(color):
     def draw_bg(canvas, doc):
         canvas.saveState()
@@ -236,7 +278,7 @@ def make_page_bg(color):
 
 page_bg = make_page_bg(T['page_bg']) if DARK else None
 
-# ── Load data ─────────────────────────────────────────────────
+# ---- Load data -----------------------------------------------
 try:
     with open(json_file) as f:
         data = json.load(f)
@@ -248,7 +290,7 @@ if isinstance(data, list):
 else:
     logs = next((data[k] for k in ('items','data','events','results') if k in data), [])
 
-# ── Event helpers ─────────────────────────────────────────────
+# ---- Event helpers -------------------------------------------
 def get_ev_meta(item):
     desc = item.get('description') or {}
     return desc, (desc.get('eventMetadata', {}) if isinstance(desc, dict) else {})
@@ -302,7 +344,7 @@ def render_description(item):
     raw = re.sub(r'\{[^}]+\}', '', raw).strip()
     return re.sub(r'  +', ' ', raw)
 
-# ── Styles ────────────────────────────────────────────────────
+# ---- Styles --------------------------------------------------
 styles   = getSampleStyleSheet()
 cell     = ParagraphStyle('cell',  parent=styles['Normal'], fontSize=8,  leading=10,
                            fontName='Helvetica', textColor=T['cell_fg'])
@@ -315,7 +357,7 @@ sub_s    = ParagraphStyle('sub',   parent=styles['Normal'], fontSize=8,
 footer_s = ParagraphStyle('foot',  parent=styles['Normal'], fontSize=6.5,
                            textColor=T['footer_fg'])
 
-# ── Build document ────────────────────────────────────────────
+# ---- Build document ------------------------------------------
 doc = SimpleDocTemplate(pdf_file, pagesize=landscape(letter),
                         leftMargin=36, rightMargin=36, topMargin=36, bottomMargin=30)
 
@@ -377,12 +419,10 @@ print(f'PDF generated: {pdf_file}  ({len(filtered)} events)')
 PYEOF
 chmod 755 "$PY_SCRIPT"
 
-# ════════════════════════════════════════════════════════════
-# EMAIL HELPER
-# ════════════════════════════════════════════════════════════
+# ---- Email helper --------------------------------------------
 send_email() {
     local subject="$1" body="$2" attachment="${3:-}"
-    if [[ "$ENABLE_EMAIL" != "true" ]]; then info "Email disabled — skipping."; return 0; fi
+    if [[ "$ENABLE_EMAIL" != "true" ]]; then info "Email disabled - skipping."; return 0; fi
     if [[ "$SMTP_USER" == *"your_email"* ]]; then warn "Email not configured. Skipping."; return 0; fi
     info "Sending email: $subject"
     PY_SUBJECT="$EMAIL_SUBJECT_PREFIX $subject" \
@@ -414,21 +454,18 @@ except Exception as e:
 PYEOF
 }
 
-# ════════════════════════════════════════════════════════════
-# TEST EMAIL
-# ════════════════════════════════════════════════════════════
+# ---- Test email ----------------------------------------------
 if [[ "$MODE" == "test-email" ]]; then
     send_email "Test — $(date '+%Y-%m-%d %H:%M')" \
         "Test message from protect-reporter. If you received this, email is working." ""
     exit 0
 fi
 
-# ════════════════════════════════════════════════════════════
-# REPORT RUN
-# ════════════════════════════════════════════════════════════
+# ---- Report run ----------------------------------------------
+section "PROTECT REPORTER V${SCRIPT_VERSION}"
 [[ -z "$TARGET_MONTH" ]] && TARGET_MONTH=$(date +"%Y-%m")
 [[ ! "$TARGET_MONTH" =~ ^[0-9]{4}-[0-9]{2}$ ]] && \
-    fatal "Invalid month format '$TARGET_MONTH'. Use YYYY-MM (e.g. 2025-03)"
+    die "Invalid month format '$TARGET_MONTH'. Use YYYY-MM (e.g. 2025-03)"
 
 YEAR="${TARGET_MONTH%-*}"
 MONTH="${TARGET_MONTH#*-}"
@@ -445,51 +482,59 @@ MONTH_END_EPOCH=$(date -d "${NEXT_MONTH}-01 00:00:00" +%s)
 START_MS=$(( MONTH_START_EPOCH * 1000 ))
 END_MS=$(( MONTH_END_EPOCH   * 1000 - 1 ))
 
-info "Report period: ${YEAR}-${MONTH}-01 00:00:00 → $(date -d "@$(( MONTH_END_EPOCH - 1 ))" '+%Y-%m-%d %H:%M:%S')"
+info "Report period: ${YEAR}-${MONTH}-01 00:00:00 -> $(date -d "@$(( MONTH_END_EPOCH - 1 ))" '+%Y-%m-%d %H:%M:%S')"
 
 REPORT_JSON="$LOG_DIR/protect-audit-${TARGET_MONTH}.json"
 REPORT_PDF="$LOG_DIR/protect-audit-${TARGET_MONTH}.pdf"
 API_URL="https://${PROTECT_IP}/proxy/protect/api/events/system-logs"
-API_PARAMS="start=${START_MS}&end=${END_MS}&orderDirection=asc&limit=3500"
+API_LIMIT=3500
+API_PARAMS="start=${START_MS}&end=${END_MS}&orderDirection=asc&limit=${API_LIMIT}"
 
-# ── Auth ─────────────────────────────────────────────────────
+# ---- Auth ----------------------------------------------------
 info "Authenticating to UniFi Protect at ${PROTECT_IP}..."
-AUTH_RESPONSE=$(curl -sf -k \
-    -c "$COOKIE_JAR" -X POST \
-    -H "Content-Type: application/json" \
-    -d "{\"username\":\"${PROTECT_USER}\",\"password\":\"${PROTECT_PASS}\"}" \
-    "https://${PROTECT_IP}/api/auth/login" 2>&1) || {
+# jq builds the JSON, so quotes in the password are safe, and it is sent
+# through stdin so it never shows in the process list
+AUTH_RC=0
+AUTH_RESPONSE=$(PU="$PROTECT_USER" PP="$PROTECT_PASS" jq -nc '{username: env.PU, password: env.PP}' \
+    | curl -sf -k -c "$COOKIE_JAR" -X POST \
+        -H "Content-Type: application/json" -d @- \
+        "https://${PROTECT_IP}/api/auth/login" 2>&1) || AUTH_RC=$?
+[[ $AUTH_RC -eq 22 ]] && {
     rm -f "$COOKIE_JAR"
-    fatal "Could not reach ${PROTECT_IP}. Check IP and that Protect is running."
+    die "Login refused. Check PROTECT_USER / PROTECT_PASS in $CONFIG_FILE"
+}
+[[ $AUTH_RC -ne 0 ]] && {
+    rm -f "$COOKIE_JAR"
+    die "Could not reach ${PROTECT_IP}. Check IP and that Protect is running."
 }
 echo "$AUTH_RESPONSE" | grep -qi "error\|invalid\|unauthorized" && {
     rm -f "$COOKIE_JAR"
-    fatal "Authentication failed. Check PROTECT_USER / PROTECT_PASS in $CONFIG_FILE"
+    die "Authentication failed. Check PROTECT_USER / PROTECT_PASS in $CONFIG_FILE"
 }
-success "Authenticated."
+ok "Authenticated."
 
-# ── Fetch ─────────────────────────────────────────────────────
+# ---- Fetch ---------------------------------------------------
 info "Fetching access events for ${TARGET_MONTH}..."
-info "  URL: ${API_URL}?${API_PARAMS}"
+info "URL: ${API_URL}?${API_PARAMS}"
 HTTP_STATUS=$(curl -s -k -o "$REPORT_JSON" -w "%{http_code}" \
     -b "$COOKIE_JAR" -H "Content-Type: application/json" \
     "${API_URL}?${API_PARAMS}") || {
     rm -f "$COOKIE_JAR"
-    fatal "curl failed — check that ${PROTECT_IP} is reachable."
+    die "curl failed - check that ${PROTECT_IP} is reachable."
 }
 rm -f "$COOKIE_JAR"
-info "  HTTP status: ${HTTP_STATUS}"
+info "HTTP status: ${HTTP_STATUS}"
 [[ "$HTTP_STATUS" != "200" ]] && {
     echo "--- Response body ---"; cat "$REPORT_JSON" 2>/dev/null || echo "(empty)"; echo "---"
-    fatal "API request failed (HTTP ${HTTP_STATUS})."
+    die "API request failed (HTTP ${HTTP_STATUS})."
 }
-[[ ! -s "$REPORT_JSON" ]] && fatal "API returned empty response."
+[[ ! -s "$REPORT_JSON" ]] && die "API returned empty response."
 python3 -c "import json,sys; json.load(open('$REPORT_JSON'))" 2>/dev/null || {
     echo "--- Raw response (500 chars) ---"; head -c 500 "$REPORT_JSON"; echo ""; echo "---"
-    fatal "API response is not valid JSON."
+    die "API response is not valid JSON."
 }
 
-# ── Debug dump ────────────────────────────────────────────────
+# ---- Debug dump ----------------------------------------------
 if [[ "$DEBUG" == "true" ]]; then
     DEBUG_FILE="$LOG_DIR/debug-raw-${TARGET_MONTH}.json"
     python3 - "$REPORT_JSON" "$DEBUG_FILE" <<'PYEOF'
@@ -500,10 +545,10 @@ items = data if isinstance(data, list) else next(
 with open(sys.argv[2], 'w') as f:
     json.dump(items[:5], f, indent=2)
 PYEOF
-    info "Debug: first 5 raw events → $DEBUG_FILE"
+    info "Debug: first 5 raw events -> $DEBUG_FILE"
 fi
 
-# ── Count ─────────────────────────────────────────────────────
+# ---- Count ---------------------------------------------------
 EVENT_COUNT=$(python3 -c "
 import json
 d = json.load(open('$REPORT_JSON'))
@@ -511,21 +556,24 @@ items = d if isinstance(d, list) else next(
     (d[k] for k in ('items','data','events','results') if k in d), [])
 print(len(items))
 ")
-success "Fetched ${EVENT_COUNT} event(s) for ${TARGET_MONTH}."
+ok "Fetched ${EVENT_COUNT} event(s) for ${TARGET_MONTH}."
+if (( EVENT_COUNT >= API_LIMIT )); then
+    warn "That is the most Protect returns at once, so events late in the month may be missing."
+fi
 
-# ── PDF ───────────────────────────────────────────────────────
+# ---- PDF -----------------------------------------------------
 info "Generating PDF report..."
 python3 "$PY_SCRIPT" "$REPORT_JSON" "$REPORT_PDF" "$TARGET_MONTH" "${PDF_THEME:-light}" "${PDF_SORT:-asc}"
 rm -f "$REPORT_JSON"
-success "Report saved: $REPORT_PDF"
+ok "Report saved: $REPORT_PDF"
 
-[[ "$MODE" == "fetch-only" ]] && { info "Fetch-only mode — skipping email."; exit 0; }
+[[ "$MODE" == "fetch-only" ]] && { info "Fetch-only mode - skipping email."; exit 0; }
 
-# ── Email ─────────────────────────────────────────────────────
+# ---- Email ---------------------------------------------------
 PRETTY_MONTH=$(date -d "${YEAR}-${MONTH}-01" '+%B %Y' 2>/dev/null || echo "$TARGET_MONTH")
 send_email \
     "System Access Report — ${PRETTY_MONTH}" \
     "Please find attached the UniFi Protect system access report for ${PRETTY_MONTH}." \
     "$REPORT_PDF"
 
-success "Done."
+ok "Done."
