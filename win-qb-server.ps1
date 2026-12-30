@@ -3,7 +3,7 @@
 # Edge Integrated - Edge Tools
 #
 # Usage:
-#   irm https://scripts.vcc.net/Repair-QBFirewall.ps1 | iex
+#   irm qb-server.vcc.net | iex
 #
 # Notes:
 #   Requires Administrator privileges.
