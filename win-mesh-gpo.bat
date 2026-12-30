@@ -1,29 +1,36 @@
 @echo off
-REM =============================================================================
-REM Deploy-MeshCentralAgent.bat
-REM MeshCentral Agent — GPO Computer Startup wrapper
-REM =============================================================================
-REM Purpose
-REM   GPO hook only. Launches the PowerShell deploy script as SYSTEM.
+REM ==============================================================
+REM mesh-gpo.bat - Starts the MeshCentral agent deployment at boot
+REM Edge Integrated - Edge Tools
 REM
-REM Deployment chain
-REM   GPO Computer Startup
-REM     → this .bat
-REM     → powershell.exe -NoProfile -ExecutionPolicy Bypass -File <ps1>
-REM     → Deploy-MeshCentralAgent.ps1
-REM     → meshagent64-<Group>.exe -fullinstall
+REM Usage:
+REM   GPO Computer Startup script, no parameters
+REM   (saved on the share as Deploy-MeshCentralAgent.bat)
 REM
-REM   Do not pass -fullinstall here. The .ps1 bakes that in.
+REM Notes:
+REM   Only starts Deploy-MeshCentralAgent.ps1 as SYSTEM. That
+REM   script checks for the agent and installs it if it is missing.
+REM   Do not add -fullinstall here; the .ps1 does that.
 REM
-REM Implementation
-REM   1. Put this .bat, the .ps1, and the MeshAgent EXE on the same share
-REM      Domain Computers can READ and EXECUTE, e.g.
-REM        \\CONTOSO\NETLOGON\MeshCentral
-REM   2. Change the UNC below to match your share and .ps1 name.
-REM   3. GPO: Computer Configuration → Policies → Windows Settings
-REM      → Scripts → Startup → Add this .bat. No parameters.
-REM   4. Link the GPO to a computer OU. Filter on Domain Computers.
-REM   5. Reboot to test. gpupdate /force does not run startup scripts.
-REM =============================================================================
+REM   1. Put this .bat, the .ps1 and the MeshAgent EXE on a share
+REM      that Domain Computers can read and execute.
+REM   2. Set DEPLOY_SCRIPT below to the .ps1 on that share.
+REM   3. In the GPO: Computer Configuration, Policies, Windows
+REM      Settings, Scripts, Startup, then add this .bat.
+REM   4. Link the GPO to an OU of computers. Filter on Domain
+REM      Computers.
+REM   5. Reboot to test. gpupdate /force does not run startup
+REM      scripts.
+REM
+REM   The full guide is in the notes of the .ps1.
+REM
+REM Changelog:
+REM   1.0 - First numbered version. Standard header; the path to
+REM         the .ps1 is now a setting at the top
+REM ==============================================================
 
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "\\CONTOSO\NETLOGON\MeshCentral\Deploy-MeshCentralAgent.ps1"
+REM ---- CONFIG --------------------------------------------------
+set "DEPLOY_SCRIPT=\\CONTOSO\NETLOGON\MeshCentral\Deploy-MeshCentralAgent.ps1"
+REM --------------------------------------------------------------
+
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%DEPLOY_SCRIPT%"

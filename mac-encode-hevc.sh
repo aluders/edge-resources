@@ -12,7 +12,8 @@
 #   single file) and re-encodes them to H.265/HEVC using
 #   HandBrakeCLI. Output files are saved alongside the source as
 #   <name>-HEVC.<ext>. Already-converted files (*-HEVC.*) are
-#   never re-processed.
+#   never re-processed. Until an encode is complete it is called
+#   <name>-HEVC.<ext>.partial.
 #
 #   Needs: brew install handbrake fd
 #
@@ -26,6 +27,11 @@
 #     - Hardware encoding via Apple VideoToolbox (--hardware flag)
 #
 # Changelog:
+#   2.2 - A failed or cancelled encode no longer leaves a partial file
+#         that the next run skips as if it were finished. Encodes go
+#         to <name>-HEVC.<ext>.partial and are renamed when complete,
+#         so --force also keeps the old output if the new encode
+#         fails. Ctrl-C stops the whole run, not just one file
 #   2.1 - --hardware uses quality 65 when --q isn't given. It used the
 #         x265 default of 18, which is very low on Apple's scale
 #   2.0 - House style: standard header, DarkCyan bars with a Cyan
@@ -65,7 +71,7 @@ set -euo pipefail
 IFS=$'\n'
 
 # ---- CONFIG --------------------------------------------------
-SCRIPT_VERSION="2.1"
+SCRIPT_VERSION="2.2"
 ENCODER="x265"
 DEFAULT_SOFT_PRESET="medium"    # x265:    ultrafast superfast veryfast faster fast medium slow slower veryslow placebo
 DEFAULT_HARD_PRESET="speed"     # vt_h265: speed balanced quality
@@ -437,7 +443,8 @@ esac
 
 # ---- Container-specific args ---------------------------------
 # --optimize enables MP4 fast-start (web streaming). Invalid for MKV.
-CONTAINER_ARGS=()
+# --format is needed because HandBrake can't tell it from ".partial".
+CONTAINER_ARGS=(--format "av_${OUT_FMT}")
 [[ "$OUT_FMT" = "mp4" ]] && CONTAINER_ARGS+=(--optimize)
 
 # ---- Summary banner ------------------------------------------
@@ -451,6 +458,17 @@ echo
 
 # ---- Encode loop ---------------------------------------------
 SKIP=0; SUCCESS=0; FAIL=0
+PARTIAL=""
+
+# Bash runs this once HandBrake has stopped
+cancelled() {
+    trap - INT TERM
+    [[ -n "$PARTIAL" ]] && rm -f "$PARTIAL"
+    echo
+    err "Cancelled. The unfinished file was removed."
+    exit 130
+}
+trap cancelled INT TERM
 
 for input in "${FILES[@]}"; do
     base="${input%.*}"
@@ -471,10 +489,14 @@ for input in "${FILES[@]}"; do
         continue
     fi
 
+    # Encoded under a temporary name, so a file called -HEVC is always complete
+    PARTIAL="${output}.partial"
+    rm -f "$PARTIAL"
+
     if HandBrakeCLI \
         --preset "Production Standard" \
         -i "$input" \
-        -o "$output" \
+        -o "$PARTIAL" \
         -e "$ENCODER" \
         -q "$QUALITY" \
         --encoder-preset "$CURRENT_PRESET" \
@@ -482,18 +504,19 @@ for input in "${FILES[@]}"; do
         ${CONTAINER_ARGS[@]+"${CONTAINER_ARGS[@]}"} \
         --all-subtitles \
         --crop 0:0:0:0 \
-        --verbose=0; then
+        --verbose=0 && [[ -s "$PARTIAL" ]] && mv -f "$PARTIAL" "$output"; then
 
+        PARTIAL=""
         ok "Done"
         (( SUCCESS++ )) || true
 
-        if [[ "$DELETE_SOURCE" = true && ! -s "$output" ]]; then
-            warn "Source kept: the output file is missing or empty"
-        elif [[ "$DELETE_SOURCE" = true ]]; then
+        if [[ "$DELETE_SOURCE" = true ]]; then
             rm -f "$input"
             ok "Source deleted"
         fi
     else
+        rm -f "$PARTIAL"
+        PARTIAL=""
         err "Encode failed"
         (( FAIL++ )) || true
     fi
