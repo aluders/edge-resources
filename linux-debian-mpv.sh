@@ -42,14 +42,42 @@
 #   boot-to-video kiosk: mpv loops video fullscreen over HDMI from
 #   a systemd service. Videos come from a USB stick labelled
 #   VIDEO, with a video on the tablet (VIDEO_PATH) as the
-#   fallback. Built for a Chuwi Hi12 with user edgeadmin. Safe to
-#   re-run: components that already pass are left alone.
+#   fallback. Safe to re-run: components that already pass are
+#   left alone.
+#
+#   THE TABLET this was built for: Chuwi Hi12 (Intel Atom), Debian
+#   12 "bookworm" minimal, user edgeadmin. The CONFIG defaults are
+#   for its hardware; check these first on anything else:
+#
+#     - Display: HDMI-A-1 is the HDMI port, eDP-1 is the tablet's
+#       own screen. mpv drives one output, so the built-in screen
+#       just shows the console, dimmed to save power. --status
+#       lists the connectors.
+#     - Sound: HDMI is the card "Intel HDMI/DP LPE Audio" (ALSA
+#       name "Audio"), device 2, driver snd_hdmi_lpe_audio.
+#       `aplay -l` lists the cards.
+#     - Built-in speakers: card bytcht-es8316, driver
+#       snd_intel_sst_acpi. Its firmware is not installed, so it
+#       logs "failed to load intel/fw_sst_22a8.bin". Not used, so
+#       the driver is blocked.
+#     - Touchscreen: driver goodix_ts. Logs "Goodix-TS ... Error
+#       reading 1 bytes" at boot. Not used, so it is blocked.
+#     - Reboot: the kernel's default method here is acpi (falling
+#       back to kbd). It hung at "Rebooting." / "kvm: exiting
+#       hardware virtualization", and the hardware watchdog did
+#       not rescue it, so the tablet stayed dark until it was
+#       power-cycled. Hence efi.
+#     - Battery: 4.2 V cell on an AXP288 charger chip. There is no
+#       "stop at 80%" setting, but the chip accepts a lower charge
+#       voltage: 4100000, 4150000 or 4200000 (full). It resets at
+#       every boot, so the edge-battery service sets it each time.
 #
 #   NEW MACHINE:
 #
-#     - First run as root, from the kiosk user's home folder: su
-#       -c 'bash debian-mpv.sh'. It installs sudo and adds the
-#       user to the sudo group. Log out and back in.
+#     - First run as root, from the kiosk user's home folder:
+#       su -c 'bash debian-mpv.sh'
+#       It installs sudo and adds the user to the sudo group. Log
+#       out and back in.
 #     - Set up and test Wi-Fi, video, sound, the stick and a few
 #       reboots with the disk still writable.
 #     - Last step: --overlay-on, then sudo reboot.
@@ -105,10 +133,10 @@
 #       Wayland first and logs an error on every start.
 #     - PANEL_BRIGHTNESS is set 10 seconds after each start,
 #       because mpv taking the display resets it to full. To read
-#       the console: echo 500 | sudo tee
-#       /sys/class/backlight/*/brightness
-#     - AUDIO_DEVICE is the card wired to the Hi12's HDMI port.
-#       Test it with a long tone, since TVs swallow short clips:
+#       the console, turn it up until the next service start:
+#       echo 500 | sudo tee /sys/class/backlight/*/brightness
+#     - Test AUDIO_DEVICE with a long tone, since TVs swallow
+#       short clips:
 #       speaker-test -D plughw:CARD=Audio,DEV=2 -c 2 -t pink -l 3
 #
 #   DNS_SERVERS overrides DHCP's DNS only; address and gateway
@@ -120,10 +148,11 @@
 #   speaker drivers from loading, which only log errors. HDMI
 #   sound uses a different driver. Takes effect at the next boot.
 #
-#   REBOOT_METHOD: the Hi12's default (acpi) can hang at the end
-#   of a reboot and stay dark until power-cycled. efi is used
-#   instead; pci is next to try. To test one until the next boot:
-#   echo pci | sudo tee /sys/kernel/reboot/type, then sudo reboot.
+#   REBOOT_METHOD: efi, pci, acpi, kbd, bios or triple; "" leaves
+#   the kernel's default. If efi ever hangs, pci is next to try.
+#   To test one, run this, then sudo reboot, several times. It
+#   only lasts until that reboot:
+#   echo pci | sudo tee /sys/kernel/reboot/type
 #
 #   BATTERY_CHARGE_VOLTAGE: a cell held at 100% wears faster and
 #   can swell. 4.1 V holds it at very roughly 85-90%. The charge
@@ -138,6 +167,8 @@
 #   in to pick them up.
 #
 # Changelog:
+#   4.1 - Put the notes about the tablet's hardware back, in one
+#         section. No change to what the script does
 #   4.0 - House style: standard header, DarkCyan bars with a Cyan
 #         title. Files already on a tablet are unchanged. --only
 #         and --skip with no list stop with an error (--only ran
@@ -296,7 +327,7 @@
 set -uo pipefail
 
 # ---- CONFIG --------------------------------------------------
-SCRIPT_VERSION="4.0"
+SCRIPT_VERSION="4.1"
 
 KIOSK_USER="edgeadmin"
 VIDEO_PATH="/home/${KIOSK_USER}/videos/loop-video.mp4"
