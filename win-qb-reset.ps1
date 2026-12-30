@@ -1,72 +1,99 @@
-# Reset-QBEntitlement.ps1 — QuickBooks Entitlement Data Reset
-# Deploy: irm qb-reset.vcc.net | iex
+# ==============================================================
+# qb-reset.ps1 - QuickBooks entitlement data reset
+# Edge Integrated - Edge Tools
 #
-# NOTES
+# Usage:
+#   irm qb-reset.vcc.net | iex
 #
-# Deletes EntitlementDataStore.ecml, which forces QuickBooks to re-register
-# on next launch. Use this when QB prompts for activation unexpectedly, throws
-# entitlement errors, or gets stuck in a licensing loop after a repair/reinstall.
+# Notes:
+#   Deletes EntitlementDataStore.ecml, which forces QuickBooks to
+#   re-register on next launch. Use this when QB prompts for
+#   activation unexpectedly, throws entitlement errors, or gets
+#   stuck in a licensing loop after a repair/reinstall.
 #
-# The file is searched across V5, V6, and V8 of the Intuit Entitlement Client
-# folder. QB recreates it automatically on next launch.
+#   The file is searched across V5, V6, and V8 of the Intuit
+#   Entitlement Client folder. QB recreates it automatically on
+#   next launch.
 #
-# VERSION HISTORY
+#   Requires Administrator privileges.
 #
-#   v1.0  2026-06-15  Initial release.
+# Changelog:
+#   1.1 - House style: standard header, DarkCyan bars with a Cyan
+#         title, [+]/[*]/[!]/[x] messages. No change to what it
+#         does
+#   1.0 - Initial release
+# ==============================================================
 
-# 1. Check for Administrator privileges
-$currentPrincipal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
-$isAdmin = $currentPrincipal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-if (-not $isAdmin) {
-    Write-Host "ERROR: Administrator privileges required." -ForegroundColor Red
-    Write-Host "Please close this window, right-click PowerShell, select 'Run as Administrator', and run the command again." -ForegroundColor Yellow
+# Child scope: keeps functions out of the caller's session, and lets
+# 'return' end the script without closing the window.
+& {
+
+# ---- CONFIG --------------------------------------------------
+$ScriptVersion = '1.1'
+$BasePath      = 'C:\ProgramData\Intuit\Entitlement Client'
+$Folders       = @('V8', 'V6', 'V5')      # Checked in this order; the first match is used
+$FileName      = 'EntitlementDataStore.ecml'
+# --------------------------------------------------------------
+
+# ---- Output --------------------------------------------------
+function Write-Status {
+    param([string]$Type, [string]$Message)
+    switch ($Type) {
+        'ok'   { Write-Host "[+] $Message" -ForegroundColor Green }
+        'info' { Write-Host "[*] $Message" -ForegroundColor Cyan }
+        'warn' { Write-Host "[!] $Message" -ForegroundColor Yellow }
+        'fail' { Write-Host "[x] $Message" -ForegroundColor Red }
+    }
+}
+
+function Write-Section {
+    param([string]$Label)
+    $bar = '=' * 60
+    Write-Host ''
+    Write-Host $bar -ForegroundColor DarkCyan
+    Write-Host $Label.ToUpper() -ForegroundColor Cyan
+    Write-Host $bar -ForegroundColor DarkCyan
+}
+
+function Write-Detail {
+    param([string]$Message)
+    Write-Host "    $Message" -ForegroundColor Gray
+}
+
+function Test-IsAdmin {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    (New-Object Security.Principal.WindowsPrincipal $id).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+# ---- Main ----------------------------------------------------
+Write-Section "QuickBooks Entitlement Reset v$ScriptVersion"
+if (-not (Test-IsAdmin)) {
+    Write-Status 'fail' 'Administrator rights are needed. Launch PowerShell as Administrator and try again.'
     return
 }
-# Header
-Write-Host "============================================" -ForegroundColor Cyan
-Write-Host "   QuickBooks Entitlement Reset Script" -ForegroundColor Cyan
-Write-Host "============================================" -ForegroundColor Cyan
-Write-Host ""
-# 2. Locate EntitlementDataStore.ecml
-$basePath = "C:\ProgramData\Intuit\Entitlement Client"
-$versions = @("V8", "V6", "V5")
+
+Write-Status 'info' "Searching for $FileName..."
 $targetFile = $null
-Write-Host "Searching for EntitlementDataStore.ecml..." -NoNewline
-foreach ($ver in $versions) {
-    $candidate = Join-Path $basePath "$ver\EntitlementDataStore.ecml"
+foreach ($ver in $Folders) {
+    $candidate = Join-Path $BasePath "$ver\$FileName"
     if (Test-Path $candidate) {
         $targetFile = $candidate
         break
     }
 }
-if ($targetFile) {
-    Write-Host " [FOUND]" -ForegroundColor Green
-    Write-Host "  Path: $targetFile" -ForegroundColor DarkGray
-} else {
-    Write-Host " [NOT FOUND]" -ForegroundColor Yellow
-    Write-Host ""
-    Write-Host "EntitlementDataStore.ecml was not found in V5, V6, or V8." -ForegroundColor Yellow
-    Write-Host "QuickBooks may not be installed, or the file was already removed." -ForegroundColor Yellow
-    Write-Host ""
-    Write-Host "============================================" -ForegroundColor Cyan
-    Write-Host "   No action taken" -ForegroundColor Cyan
-    Write-Host "============================================" -ForegroundColor Cyan
+if (-not $targetFile) {
+    Write-Status 'warn' "$FileName was not found in V5, V6, or V8. No action taken."
+    Write-Detail 'QuickBooks may not be installed, or the file was already removed.'
     return
 }
-# 3. Delete the file
-Write-Host "Deleting EntitlementDataStore.ecml..." -NoNewline
+Write-Status 'ok' "Found $targetFile"
+
 try {
     Remove-Item -Path $targetFile -Force -ErrorAction Stop
-    Write-Host " [OK]" -ForegroundColor Green
-}
-catch {
-    Write-Host " [FAILED]" -ForegroundColor Red
-    Write-Host "Error: $($_.Exception.Message)" -ForegroundColor Red
+} catch {
+    Write-Status 'fail' "Could not delete it: $($_.Exception.Message)"
     return
 }
-# Footer
-Write-Host ""
-Write-Host "============================================" -ForegroundColor Cyan
-Write-Host "   Entitlement data cleared successfully" -ForegroundColor Cyan
-Write-Host "   Relaunch QuickBooks to re-register" -ForegroundColor Cyan
-Write-Host "============================================" -ForegroundColor Cyan
+Write-Status 'ok' 'Entitlement data cleared. Relaunch QuickBooks to re-register.'
+
+}

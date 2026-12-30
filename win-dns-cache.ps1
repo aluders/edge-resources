@@ -1,96 +1,128 @@
-# Clear-DnsCache.ps1
-# Usage: irm dns.vcc.net | iex
+# ==============================================================
+# dns-cache.ps1 - Windows, Chrome and Edge DNS cache cleaner
+# Edge Integrated - Edge Tools
 #
-# Clears the Windows system DNS cache and the internal DNS caches
-# for Chrome and Edge, across all browser profiles. Browsers are
-# closed automatically if running before cache files are removed.
+# Usage:
+#   irm dns.vcc.net | iex
 #
-# Requirements:
-#   - Run as Administrator (required for Clear-DnsClientCache)
+# Notes:
+#   Clears the Windows system DNS cache and the internal DNS
+#   caches for Chrome and Edge, across all browser profiles.
+#   Browsers are closed automatically if running before cache
+#   files are removed.
 #
-# Version History:
-#   1.0 - Initial release
-#         - Clear Windows DNS cache via Clear-DnsClientCache
-#         - Detect and close Chrome and Edge if running
-#         - Clear DNS Network cache for Default profile only
-#   1.1 - Added multi-profile support for Chrome and Edge
-#         - Introduced Clear-BrowserDnsCache helper function
-#         - Profiles matched by "Default" or "Profile N" naming
-#         - Per-profile success/failure reporting
+#   Run as Administrator (required for Clear-DnsClientCache).
+#
+# Changelog:
+#   1.2 - House style: standard header, DarkCyan bars with a Cyan
+#         title, [+]/[*]/[x] messages. No change to what it clears
+#   1.1 - Added multi-profile support for Chrome and Edge.
+#         Introduced Clear-BrowserDnsCache helper function.
+#         Profiles matched by "Default" or "Profile N" naming.
+#         Per-profile success/failure reporting
+#   1.0 - Initial release. Clear Windows DNS cache via
+#         Clear-DnsClientCache, detect and close Chrome and Edge
+#         if running, clear DNS Network cache for Default profile
+#         only
+# ==============================================================
 
-Write-Host "------------------------------------" -ForegroundColor Gray
-Write-Host "        DNS CACHE CLEANER           " -ForegroundColor Black -BackgroundColor Cyan
-Write-Host "------------------------------------" -ForegroundColor Gray
+# Child scope: keeps functions out of the caller's session, and lets
+# 'return' end the script without closing the window.
+& {
 
-# --- Clear Windows DNS Cache ---
-Write-Host " [~] Clearing Windows DNS cache..." -ForegroundColor Yellow
-try {
-    Clear-DnsClientCache
-    Write-Host " [+] Windows DNS cache cleared." -ForegroundColor Green
-} catch {
-    Write-Host " [!] Failed to clear Windows DNS cache." -ForegroundColor Red
-    Write-Host "     $_" -ForegroundColor Gray
+# ---- CONFIG --------------------------------------------------
+$ScriptVersion = '1.2'
+$Browsers = @(
+    @{ Name = 'Chrome'; Process = 'chrome'; Data = "$env:LOCALAPPDATA\Google\Chrome\User Data" }
+    @{ Name = 'Edge';   Process = 'msedge'; Data = "$env:LOCALAPPDATA\Microsoft\Edge\User Data" }
+)
+# --------------------------------------------------------------
+
+# ---- Output --------------------------------------------------
+function Write-Status {
+    param([string]$Type, [string]$Message)
+    switch ($Type) {
+        'ok'   { Write-Host "[+] $Message" -ForegroundColor Green }
+        'info' { Write-Host "[*] $Message" -ForegroundColor Cyan }
+        'warn' { Write-Host "[!] $Message" -ForegroundColor Yellow }
+        'fail' { Write-Host "[x] $Message" -ForegroundColor Red }
+    }
 }
 
-# --- Helper: Clear Network cache across all profiles in a browser user data folder ---
-function Clear-BrowserDnsCache($browserName, $userDataPath) {
-    if (-not (Test-Path $userDataPath)) {
-        Write-Host " [i] $browserName user data path not found, skipping." -ForegroundColor Gray
+function Write-Section {
+    param([string]$Label)
+    $bar = '=' * 60
+    Write-Host ''
+    Write-Host $bar -ForegroundColor DarkCyan
+    Write-Host $Label.ToUpper() -ForegroundColor Cyan
+    Write-Host $bar -ForegroundColor DarkCyan
+}
+
+function Write-Detail {
+    param([string]$Message)
+    Write-Host "    $Message" -ForegroundColor Gray
+}
+
+# ---- Browser cache -------------------------------------------
+# Clears the Network folder in every profile of one browser
+function Clear-BrowserDnsCache {
+    param([string]$BrowserName, [string]$UserDataPath)
+    if (-not (Test-Path $UserDataPath)) {
+        Write-Status 'info' "$BrowserName user data path not found, skipping."
         return
     }
 
     # Profile folders are named "Default" or "Profile 1", "Profile 2", etc.
-    $profiles = Get-ChildItem -Path $userDataPath -Directory | Where-Object {
-        $_.Name -eq "Default" -or $_.Name -match "^Profile \d+$"
+    $profiles = Get-ChildItem -Path $UserDataPath -Directory | Where-Object {
+        $_.Name -eq 'Default' -or $_.Name -match '^Profile \d+$'
     }
-
     if (-not $profiles) {
-        Write-Host " [i] No $browserName profiles found, skipping." -ForegroundColor Gray
+        Write-Status 'info' "No $BrowserName profiles found, skipping."
         return
     }
 
-    foreach ($profile in $profiles) {
-        $networkPath = Join-Path $profile.FullName "Network"
+    foreach ($p in $profiles) {
+        $networkPath = Join-Path $p.FullName 'Network'
         if (Test-Path $networkPath) {
             try {
                 Remove-Item "$networkPath\*" -Recurse -Force -ErrorAction Stop
-                Write-Host " [+] $browserName ($($profile.Name)): DNS cache cleared." -ForegroundColor Green
+                Write-Status 'ok' "$BrowserName ($($p.Name)): DNS cache cleared."
             } catch {
-                Write-Host " [!] $browserName ($($profile.Name)): Failed to clear DNS cache." -ForegroundColor Red
-                Write-Host "     $_" -ForegroundColor Gray
+                Write-Status 'fail' "$BrowserName ($($p.Name)): Failed to clear DNS cache."
+                Write-Detail "$_"
             }
         } else {
-            Write-Host " [i] $browserName ($($profile.Name)): No Network cache folder found, skipping." -ForegroundColor Gray
+            Write-Status 'info' "$BrowserName ($($p.Name)): No Network cache folder found, skipping."
         }
     }
 }
 
-# --- Close Chrome and clear all profiles ---
-Write-Host "------------------------------------" -ForegroundColor Gray
-$chrome = Get-Process chrome -ErrorAction SilentlyContinue
-if ($chrome) {
-    Write-Host " [~] Closing Chrome..." -ForegroundColor Yellow
-    Stop-Process -Name chrome -Force
-    Start-Sleep -Seconds 1
-    Write-Host " [+] Chrome closed." -ForegroundColor Green
-} else {
-    Write-Host " [i] Chrome is not running." -ForegroundColor Gray
-}
-Clear-BrowserDnsCache "Chrome" "$env:LOCALAPPDATA\Google\Chrome\User Data"
+# ---- Main ----------------------------------------------------
+Write-Section "DNS Cache Cleaner v$ScriptVersion"
 
-# --- Close Edge and clear all profiles ---
-Write-Host "------------------------------------" -ForegroundColor Gray
-$edge = Get-Process msedge -ErrorAction SilentlyContinue
-if ($edge) {
-    Write-Host " [~] Closing Edge..." -ForegroundColor Yellow
-    Stop-Process -Name msedge -Force
-    Start-Sleep -Seconds 1
-    Write-Host " [+] Edge closed." -ForegroundColor Green
-} else {
-    Write-Host " [i] Edge is not running." -ForegroundColor Gray
+Write-Status 'info' 'Clearing Windows DNS cache...'
+try {
+    Clear-DnsClientCache
+    Write-Status 'ok' 'Windows DNS cache cleared.'
+} catch {
+    Write-Status 'fail' 'Failed to clear Windows DNS cache.'
+    Write-Detail "$_"
 }
-Clear-BrowserDnsCache "Edge" "$env:LOCALAPPDATA\Microsoft\Edge\User Data"
 
-Write-Host "------------------------------------" -ForegroundColor Gray
-Write-Host " Done!" -ForegroundColor Cyan
-Write-Host "------------------------------------" -ForegroundColor Gray
+foreach ($b in $Browsers) {
+    Write-Host ''
+    if (Get-Process $b.Process -ErrorAction SilentlyContinue) {
+        Write-Status 'info' "Closing $($b.Name)..."
+        Stop-Process -Name $b.Process -Force
+        Start-Sleep -Seconds 1
+        Write-Status 'ok' "$($b.Name) closed."
+    } else {
+        Write-Status 'info' "$($b.Name) is not running."
+    }
+    Clear-BrowserDnsCache $b.Name $b.Data
+}
+
+Write-Host ''
+Write-Status 'ok' 'Done.'
+
+}

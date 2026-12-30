@@ -46,7 +46,7 @@
 #   Vendor cache lives at %LOCALAPPDATA%\EdgeTools\netscan\oui\ -
 #   delete it to force a fresh lookup. Only successful API results
 #   are cached, so transient failures are retried automatically on
-#   the next run.
+#   the next run. Only the 3-byte OUI prefix is sent.
 #
 #   Device identity (mDNS/SSDP/HTTP title) is cached by MAC
 #   address at %LOCALAPPDATA%\EdgeTools\netscan\devices\ and
@@ -57,6 +57,8 @@
 #   on first run, then instant from cache on every subsequent run.
 #
 # Changelog:
+#   2.2 - Only the first half of each MAC (the manufacturer prefix) is
+#         sent to macvendors.com, same as the Mac version
 #   2.1 - House style: standard header, DarkCyan bars with a Cyan
 #         title, [+]/[!]/[x] messages, settings in one CONFIG
 #         block. Errors and -Help no longer close the PowerShell
@@ -103,7 +105,7 @@ $RunFromFile = [bool]$MyInvocation.MyCommand.Path
 $Outcome     = @{ Ok = $true }
 
 # ---- CONFIG --------------------------------------------------
-$ScriptVersion  = '2.1'
+$ScriptVersion  = '2.2'
 $ScanPorts      = @(21, 22, 80, 443, 8080, 8443)
 $DefaultTimeout = 1000        # Ping timeout per host (ms)
 $ApiDelayMs     = 1500        # Wait between uncached vendor API calls
@@ -235,10 +237,12 @@ function Get-Vendor ([string]$MAC) {
         $cached = (Get-Content $cf -Raw).Trim()
         if ($cached -ne "") { return $cached }
     }
+    # Only the prefix is sent; the device-specific half stays here.
+    $ouiQuery = $oui -replace '(..)(..)(..)', '$1:$2:$3'
     # 2. macvendors.com API - sole source of truth.
     #    Only write to cache on a real result so transient failures get retried next run.
     try {
-        $r = Invoke-RestMethod -Uri "https://api.macvendors.com/$MAC" -TimeoutSec 5 -ErrorAction Stop -Verbose:$false -InformationAction Ignore 4>$null 6>$null
+        $r = Invoke-RestMethod -Uri "https://api.macvendors.com/$ouiQuery" -TimeoutSec 5 -ErrorAction Stop -Verbose:$false -InformationAction Ignore 4>$null 6>$null
         if ($r -and $r -notmatch "Not Found|errors|Too Many") {
             $v = $r.Substring(0,[Math]::Min(30,$r.Length)).Trim()
             Set-Content $cf $v -Encoding UTF8
