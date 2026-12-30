@@ -1,86 +1,130 @@
 #!/usr/bin/env bash
+# ==============================================================
+# chrome-search.sh - Chrome default search engine repair (macOS)
+# Edge Integrated - Edge Tools
 #
-# Chrome Default Search Engine Repair Tool    v4.9
-# ================================================================
-# Sets Google as the default search engine and removes the others by
-# driving Chrome's Settings UI via macOS Accessibility (AXUIElement) -
-# not file edits, since Chrome signs prefs with an HMAC and reverts
-# untrusted changes.
+# Usage:
+#   curl -fsSL https://chrome.vcc.net | bash
+#   curl -fsSL https://chrome.vcc.net | bash -s -- --dump-ui-tree
 #
-# VERSION HISTORY
-# ----------------
-# 4.9 - Renumbered 3.10-3.18 to 4.0-4.8 (two-digit minor versions: .9 -> X+1.0, not .10)
-# 4.8 - Tightened VERSION HISTORY back down to one-liners
-# 4.7 - Cache path now on its own line in compile/cache-hit messages
-# 4.6 - Widened startup wait ceilings (5s/8s -> 20s) for cold Chrome launches
-# 4.5 - Accessibility check now prompts natively instead of just failing
-# 4.4 - Renamed cache identifier com.vcc.* -> com.edge.* (domain, not a business name)
-# 4.3 - Dropped count from dump mode's "More actions" button message too
-# 4.2 - v4.1's raw count was ALSO wrong (opposite direction) - dropped the number entirely
-# 4.1 - Fixed: removal loop wrongly protected ALL Google-named entries, not just (Default); wait-for-confirmation instead of blind sleeps
-# 4.0 - USAGE domain updated to chrome.vcc.net; dropped "- macOS port" from title
-# 3.9 - Multi-profile support, ported from the Windows v2.4 approach
-# 3.8 - Fixed inactive-shortcut count overcounting (later found to be wrong - see 4.2)
-# 3.7 - Cut VERSION HISTORY/NOTES/HOW WE GOT HERE down to bare facts
-# 3.6 - Dropped "via direct AXPress activation" from inactive-shortcut messages
-# 3.5 - Removed per-step timing breakdown from inactive-shortcut messages
-# 3.4 - Removed pre-3.0 changelog entries (see HOW WE GOT HERE)
-# 3.3 - Tightened NOTES/HOW WE GOT HERE
-# 3.2 - Added swiftc prerequisite check; fixed stale System Events wording
-# 3.1 - Fixed swiftc compile error (AXValue downcast)
-# 3.0 - Rewrote automation core in Swift/AXUIElement - see HOW WE GOT HERE
-# 1.0-2.5 - JXA/System Events era - see HOW WE GOT HERE
+# Options (all optional):
+#   --dump-ui-tree  Print the settings page's accessibility tree
+#                   instead of clicking anything (use first on any
+#                   new machine)
+#   -h, --help      Show help
 #
-# NOTES
-# -----
-# - Requires swiftc (Xcode Command Line Tools: `xcode-select --install`)
-# - Multi-profile picker needs python3 (also comes with Xcode CLT) and an
-#   interactive terminal (reads from /dev/tty) - degrades gracefully to
-#   Chrome's own OS-level profile picker if either is missing.
-# - Requires 3 permission grants: Accessibility (this script's app),
-#   Automation (Chrome), Accessibility (compiled helper - separate grant,
-#   cached at ~/Library/Caches/com.edge.chrome-search-repair)
-# - Needs an active GUI login session - not SSH, root, or launchd
-# - Doesn't touch Preferences/Web Data - HMAC-signed, same as Windows
-# - No persistent lock - Chrome Enterprise Core is the only real fix
-# - Recurring hijacks point to an extension or LaunchAgent, not a
-#   one-time corruption - check chrome://extensions and LaunchAgents
+# Notes:
+#   Sets Google as the default search engine and removes the
+#   others by driving Chrome's Settings UI via macOS Accessibility
+#   (AXUIElement). It doesn't edit Preferences or Web Data, since
+#   Chrome signs prefs with an HMAC and reverts untrusted changes.
+#   Windows version: win-chrome-search.ps1.
 #
-# USAGE
-# -----
-# Normal run:
-#     curl -fsSL https://chrome.vcc.net | bash
+#     - Requires swiftc (Xcode Command Line Tools: `xcode-select
+#       --install`)
+#     - Multi-profile picker needs python3 (also comes with Xcode
+#       CLT) and an interactive terminal (reads from /dev/tty).
+#       Without them, Chrome's own profile picker shows instead
+#     - Requires 3 permission grants: Accessibility (this script's
+#       app), Automation (Chrome), Accessibility (compiled helper:
+#       separate grant, cached at
+#       ~/Library/Caches/com.edge.chrome-search-repair)
+#     - Needs an active GUI login session, not SSH, root, or
+#       launchd
+#     - No persistent lock: Chrome Enterprise Core is the only
+#       real fix
+#     - Recurring hijacks point to an extension or LaunchAgent,
+#       not a one-time corruption: check chrome://extensions and
+#       LaunchAgents
 #
-# Dump instead of clicking (use first on any new machine):
-#     curl -fsSL https://chrome.vcc.net | bash -s -- --dump-ui-tree
+#   How we got here:
 #
-# HOW WE GOT HERE
-# -----------------
-# 1. JXA driving System Events - worked, but no batched property access;
-#    every read is a separate AppleEvent round-trip. Replaced with a
-#    compiled Swift binary calling AXUIElement directly (v3.0).
-# 2. Resizing the window to reveal off-screen shortcuts - page layout
-#    doesn't respond to window size. Replaced with AXPress activation,
-#    which needs no on-screen coordinates (v2.1).
+#     - JXA driving System Events worked, but had no batched
+#       property access; every read is a separate AppleEvent
+#       round-trip. Replaced with a compiled Swift binary calling
+#       AXUIElement directly (3.0)
+#     - Resizing the window to reveal off-screen shortcuts: page
+#       layout doesn't respond to window size. Replaced with
+#       AXPress activation, which needs no on-screen coordinates
+#       (2.1)
+#     - Also wrong, ported from Windows: .role() returns humanized
+#       strings (actually raw AX constants); search engines use a
+#       Table control (actually a flat, heading-scoped list).
+#       Fixed in 1.5
 #
-# Also wrong, ported from Windows: .role() returns humanized strings
-# (actually raw AX constants); search engines use a Table control
-# (actually a flat, heading-scoped list). Fixed in v1.5.
-#
+# Changelog:
+#   5.0 - House style: standard header, DarkCyan bars with a Cyan
+#         title, colored helper output. No longer quits without a
+#         message on a Mac with only one Chrome profile. The Swift
+#         helper is unchanged, so no new Accessibility grant is
+#         needed
+#   4.9 - Renumbered 3.10-3.18 to 4.0-4.8 (two-digit minor
+#         versions: .9 -> X+1.0, not .10)
+#   4.8 - Tightened VERSION HISTORY back down to one-liners
+#   4.7 - Cache path now on its own line in compile/cache-hit
+#         messages
+#   4.6 - Widened startup wait ceilings (5s/8s -> 20s) for cold
+#         Chrome launches
+#   4.5 - Accessibility check now prompts natively instead of just
+#         failing
+#   4.4 - Renamed cache identifier com.vcc.* -> com.edge.*
+#         (domain, not a business name)
+#   4.3 - Dropped count from dump mode's "More actions" button
+#         message too
+#   4.2 - v4.1's raw count was ALSO wrong (opposite direction) -
+#         dropped the number entirely
+#   4.1 - Fixed: removal loop wrongly protected ALL Google-named
+#         entries, not just (Default); wait-for-confirmation
+#         instead of blind sleeps
+#   4.0 - USAGE domain updated to chrome.vcc.net; dropped "- macOS
+#         port" from title
+#   3.9 - Multi-profile support, ported from the Windows v2.4
+#         approach
+#   3.8 - Fixed inactive-shortcut count overcounting (later found
+#         to be wrong - see 4.2)
+#   3.7 - Cut VERSION HISTORY/NOTES/HOW WE GOT HERE down to bare
+#         facts
+#   3.6 - Dropped "via direct AXPress activation" from
+#         inactive-shortcut messages
+#   3.5 - Removed per-step timing breakdown from inactive-shortcut
+#         messages
+#   3.4 - Removed pre-3.0 changelog entries (see HOW WE GOT HERE)
+#   3.3 - Tightened NOTES/HOW WE GOT HERE
+#   3.2 - Added swiftc prerequisite check; fixed stale System
+#         Events wording
+#   3.1 - Fixed swiftc compile error (AXValue downcast)
+#   3.0 - Rewrote automation core in Swift/AXUIElement - see HOW
+#         WE GOT HERE
+#   1.0-2.5 - JXA/System Events era - see HOW WE GOT HERE
+# ==============================================================
+
 set -euo pipefail
 
-SCRIPT_VERSION="4.9"
+# ---- CONFIG --------------------------------------------------
+SCRIPT_VERSION="5.0"
+# --------------------------------------------------------------
 
-# ---------------------------------------------------------------------------
-# Output helpers - same [+]/[*]/[!]/[x] convention as the rest of the script
-# library, just ANSI escapes instead of Write-Host -ForegroundColor.
-# ---------------------------------------------------------------------------
-ok()   { printf '\033[32m[+] %s\033[0m\n' "$1"; }
-info() { printf '\033[36m[*] %s\033[0m\n' "$1"; }
-warn() { printf '\033[33m[!] %s\033[0m\n' "$1"; }
-err()  { printf '\033[31m[x] %s\033[0m\n' "$1"; }
-sep()  { printf -- '------------------------------------------------------------\n'; }
+# ---- Output --------------------------------------------------
+RESET=$'\033[0m'; BOLD=$'\033[1m'; DIM=$'\033[2m'
+CYAN=$'\033[0;96m'; GREEN=$'\033[0;32m'; YELLOW=$'\033[1;33m'; RED=$'\033[0;31m'
+DARKCYAN=$'\033[38;5;32m'   # fixed color; some themes make cyan and bright cyan identical
 
+ok()   { echo "${GREEN}[+]${RESET} $*"; }
+info() { echo "${CYAN}[*]${RESET} $*"; }
+warn() { echo "${YELLOW}[!]${RESET} $*"; }
+err()  { echo "${RED}[x]${RESET} $*" >&2; }
+die()  { err "$*"; exit 1; }
+
+rule() { echo "${DARKCYAN}------------------------------------------------------------${RESET}"; }
+section() {
+  local BAR="============================================================"
+  echo
+  echo "${DARKCYAN}${BAR}${RESET}"
+  echo "${CYAN}$1${RESET}"
+  echo "${DARKCYAN}${BAR}${RESET}"
+}
+
+# ---- Options -------------------------------------------------
 DUMP_MODE=false
 for arg in "$@"; do
   case "$arg" in
@@ -92,14 +136,14 @@ for arg in "$@"; do
 Chrome Default Search Engine Repair Tool (macOS)
 
 Usage:
-  repair-chrome-search-macos.sh                 Run the real repair
-  repair-chrome-search-macos.sh --dump-ui-tree  Print the settings page's
-                                                 accessibility tree instead
-                                                 of clicking anything - use
-                                                 this first to calibrate
-                                                 element matching before
-                                                 trusting a real run.
-  repair-chrome-search-macos.sh --help          Show this help
+  chrome-search.sh                 Run the real repair
+  chrome-search.sh --dump-ui-tree  Print the settings page's
+                                   accessibility tree instead
+                                   of clicking anything - use
+                                   this first to calibrate
+                                   element matching before
+                                   trusting a real run.
+  chrome-search.sh --help          Show this help
 
 Requires: swiftc (Xcode Command Line Tools - `xcode-select --install` if
 missing), Accessibility + Automation permission (for Chrome) granted to
@@ -115,16 +159,13 @@ HELP
   esac
 done
 
-sep
-printf '\033[37mChrome Default Search Repair (macOS)  v%s\033[0m\n' "$SCRIPT_VERSION"
-sep
+section "CHROME SEARCH REPAIR V${SCRIPT_VERSION}"
 
-# ---------------------------------------------------------------------------
-# 1. Environment sanity checks. No elevation concept to check here the way
-#    the Windows version checks Administrator - the macOS equivalents are
-#    "not root" and "actually in a GUI session with someone logged in",
-#    since Accessibility automation has nothing to click into otherwise.
-# ---------------------------------------------------------------------------
+# ---- Environment checks --------------------------------------
+# Environment sanity checks. No elevation concept to check here the way
+# the Windows version checks Administrator - the macOS equivalents are
+# "not root" and "actually in a GUI session with someone logged in",
+# since Accessibility automation has nothing to click into otherwise.
 if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
   warn "Running as root - Accessibility automation targets the logged-in user's"
   warn "GUI session, not root's. Re-run this as your normal user account."
@@ -165,21 +206,20 @@ if ! command -v swiftc >/dev/null 2>&1; then
   exit 1
 fi
 
-sep
+rule
 
-# ---------------------------------------------------------------------------
-# 2. Permission preflight. Neither Accessibility nor Automation permission
-#    can be granted from inside a script - both need an explicit human click
-#    at least once. This just detects the failure early with a clear message
-#    instead of letting it fail deep inside the real click-driving logic.
-#    Uses System Events as a side-effect-free generic smoke test (querying
-#    it doesn't launch anything, unlike `tell application "Google Chrome"`
-#    would) - this isn't a guarantee that Chrome-specific Automation
-#    permission is ALSO granted (macOS grants that per target app, not
-#    globally), just that the general osascript/Automation pipeline works
-#    at all. A Chrome-specific denial would still surface clearly at the
-#    navigation step below if this preflight passes but that doesn't.
-# ---------------------------------------------------------------------------
+# ---- Permission check ----------------------------------------
+# Permission preflight. Neither Accessibility nor Automation permission
+# can be granted from inside a script - both need an explicit human click
+# at least once. This just detects the failure early with a clear message
+# instead of letting it fail deep inside the real click-driving logic.
+# Uses System Events as a side-effect-free generic smoke test (querying
+# it doesn't launch anything, unlike `tell application "Google Chrome"`
+# would) - this isn't a guarantee that Chrome-specific Automation
+# permission is ALSO granted (macOS grants that per target app, not
+# globally), just that the general osascript/Automation pipeline works
+# at all. A Chrome-specific denial would still surface clearly at the
+# navigation step below if this preflight passes but that doesn't.
 info "Checking Accessibility / Automation permissions..."
 PERM_CHECK=$(osascript -e 'tell application "System Events" to get name of first process' 2>&1 1>/dev/null || true)
 
@@ -199,27 +239,26 @@ if echo "$PERM_CHECK" | grep -qi "not authorized to send Apple events\|-1743"; t
 fi
 
 ok "Accessibility / Automation access looks OK so far"
-sep
+rule
 
-# ---------------------------------------------------------------------------
-# 2b. CONFIRMED via testing: Chrome defaults to a "basic" accessibility
-#     mode on macOS that only exposes native browser chrome (toolbar,
-#     tabs) to automation - not actual page content - unless launched
-#     with --force-renderer-accessibility. That's a launch-time flag; it
-#     can't be applied to a process after the fact via activate() or any
-#     other means, which is exactly what bit the first real (non-dump)
-#     run: Chrome wasn't running yet, so the script launched it plain,
-#     and the settings page came up with no visible content at all. This
-#     handles both cases so a manual pre-relaunch is never required
-#     again: if Chrome isn't running, launch it with the flag directly;
-#     if it IS running, check its actual command line for the flag (via
-#     ps) and, if missing, quit and relaunch it with the flag. That's
-#     genuinely disruptive if you have unsaved tab state without session
-#     restore on - but this script already closes Chrome at the end for
-#     verification, so an occasional relaunch at the start is consistent
-#     with how it already treats Chrome as disposable for the duration
-#     of a run.
-# ---------------------------------------------------------------------------
+# ---- Accessibility flag --------------------------------------
+# CONFIRMED via testing: Chrome defaults to a "basic" accessibility
+# mode on macOS that only exposes native browser chrome (toolbar,
+# tabs) to automation - not actual page content - unless launched
+# with --force-renderer-accessibility. That's a launch-time flag; it
+# can't be applied to a process after the fact via activate() or any
+# other means, which is exactly what bit the first real (non-dump)
+# run: Chrome wasn't running yet, so the script launched it plain,
+# and the settings page came up with no visible content at all. This
+# handles both cases so a manual pre-relaunch is never required
+# again: if Chrome isn't running, launch it with the flag directly;
+# if it IS running, check its actual command line for the flag (via
+# ps) and, if missing, quit and relaunch it with the flag. That's
+# genuinely disruptive if you have unsaved tab state without session
+# restore on - but this script already closes Chrome at the end for
+# verification, so an occasional relaunch at the start is consistent
+# with how it already treats Chrome as disposable for the duration
+# of a run.
 chrome_running_pid() {
   pgrep -x "Google Chrome" 2>/dev/null | head -n1
 }
@@ -244,35 +283,34 @@ quit_chrome_and_wait() {
   fi
 }
 
-# ---------------------------------------------------------------------------
-# 2c. Multi-profile handling, ported from the Windows v2.4 approach: a bare
-#     launch with multiple Chrome profiles configured shows the profile
-#     picker instead of an actual browser window - nothing for the rest of
-#     this script to find. Reads the real profile list from Chrome's own
-#     Local State file and lets the person pick, then launches directly
-#     into that profile via --profile-directory instead of guessing.
+# ---- Chrome profiles -----------------------------------------
+# Multi-profile handling, ported from the Windows v2.4 approach: a bare
+# launch with multiple Chrome profiles configured shows the profile
+# picker instead of an actual browser window - nothing for the rest of
+# this script to find. Reads the real profile list from Chrome's own
+# Local State file and lets the person pick, then launches directly
+# into that profile via --profile-directory instead of guessing.
 #
-#     Uses python3 (guaranteed present once Xcode Command Line Tools are
-#     installed, which is already a hard requirement here for swiftc) for
-#     the JSON parsing rather than a hand-rolled JXA/ObjC file-reading
-#     snippet - python3's json module is well-understood and low-risk,
-#     unlike guessing at ObjC bridge method signatures I can't test.
-#     Degrades gracefully if python3 or the Local State file aren't found:
-#     no picker shown, Chrome's own OS-level picker takes over instead,
-#     same fallback the Windows version uses.
+# Uses python3 (guaranteed present once Xcode Command Line Tools are
+# installed, which is already a hard requirement here for swiftc) for
+# the JSON parsing rather than a hand-rolled JXA/ObjC file-reading
+# snippet - python3's json module is well-understood and low-risk,
+# unlike guessing at ObjC bridge method signatures I can't test.
+# Degrades gracefully if python3 or the Local State file aren't found:
+# no picker shown, Chrome's own OS-level picker takes over instead,
+# same fallback the Windows version uses.
 #
-#     IMPORTANT DIFFERENCE FROM THE WINDOWS VERSION: PowerShell's
-#     Read-Host reads from the real console no matter how the script
-#     arrived, but under `curl -fsSL ... | bash` (this project's
-#     equivalent of `irm | iex`), bash's own stdin IS the pipe from curl,
-#     not the keyboard - a plain `read` here would silently get nothing
-#     instead of prompting. Fixed by reading explicitly from /dev/tty,
-#     with the same graceful fallback if no tty is available at all.
-# ---------------------------------------------------------------------------
+# IMPORTANT DIFFERENCE FROM THE WINDOWS VERSION: PowerShell's
+# Read-Host reads from the real console no matter how the script
+# arrived, but under `curl -fsSL ... | bash` (this project's
+# equivalent of `irm | iex`), bash's own stdin IS the pipe from curl,
+# not the keyboard - a plain `read` here would silently get nothing
+# instead of prompting. Fixed by reading explicitly from /dev/tty,
+# with the same graceful fallback if no tty is available at all.
 get_chrome_profiles() {
   local local_state="$HOME/Library/Application Support/Google/Chrome/Local State"
-  [[ -f "$local_state" ]] || return
-  command -v python3 >/dev/null 2>&1 || return
+  [[ -f "$local_state" ]] || return 0
+  command -v python3 >/dev/null 2>&1 || return 0
   python3 - "$local_state" <<'PYEOF' 2>/dev/null
 import json, sys
 try:
@@ -292,11 +330,11 @@ pick_chrome_profile() {
   PROFILE_ARG=""
   local profile_list
   profile_list="$(get_chrome_profiles)"
-  [[ -n "$profile_list" ]] || return
+  [[ -n "$profile_list" ]] || return 0
 
   local profile_count
   profile_count="$(echo "$profile_list" | grep -c '.')"
-  [[ "$profile_count" -gt 1 ]] || return
+  [[ "$profile_count" -gt 1 ]] || return 0
 
   warn "Multiple Chrome profiles found on this machine:"
   local profile_dirs=()
@@ -305,14 +343,14 @@ pick_chrome_profile() {
   while IFS='|' read -r p_dir p_name p_user; do
     label="$p_name"
     [[ -n "$p_user" ]] && label="$label ($p_user)"
-    echo "  [$i] $label"
+    echo "$i) $label"
     profile_dirs+=("$p_dir")
     i=$((i + 1))
   done <<< "$profile_list"
 
   if [[ -r /dev/tty ]]; then
     local choice
-    read -r -p "Which profile should this fix? (1-${#profile_dirs[@]}): " choice < /dev/tty
+    read -r -p "Which profile should this fix? (1-${#profile_dirs[@]}): " choice < /dev/tty || choice=""
     if [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= ${#profile_dirs[@]} )); then
       PROFILE_ARG="${profile_dirs[$((choice - 1))]}"
     else
@@ -356,17 +394,16 @@ if [[ -z "$(chrome_running_pid)" ]]; then
   sleep 2
   ok "Chrome launched with the accessibility flag"
 fi
-sep
+rule
 
-# ---------------------------------------------------------------------------
-# 3. Navigate to the settings page via plain AppleScript (not JXA - this
-#    one operation doesn't need JXA's loop/condition style, and plain
-#    AppleScript's `tell application "Google Chrome" to set URL of...` is
-#    simpler). Includes the same window-creation retry the JXA version
-#    needed: a just-launched Chrome process being "running" doesn't
-#    guarantee it has a window yet, which reliably triggered on cold
-#    launches throughout testing.
-# ---------------------------------------------------------------------------
+# ---- Open the settings page ----------------------------------
+# Navigate to the settings page via plain AppleScript (not JXA - this
+# one operation doesn't need JXA's loop/condition style, and plain
+# AppleScript's `tell application "Google Chrome" to set URL of...` is
+# simpler). Includes the same window-creation retry the JXA version
+# needed: a just-launched Chrome process being "running" doesn't
+# guarantee it has a window yet, which reliably triggered on cold
+# launches throughout testing.
 osascript -e '
 tell application "Google Chrome"
     activate
@@ -389,36 +426,35 @@ end tell
 }
 sleep 1
 ok "On (or navigating to) the settings page"
-sep
+rule
 
-# ---------------------------------------------------------------------------
-# 4. Everything from here on runs through a compiled Swift binary talking
-#    to the Accessibility API directly (AXUIElementCreateApplication),
-#    instead of JXA going through System Events for every single call.
-#    CONFIRMED to be the actual bottleneck across many rounds of tuning:
-#    scoping and caching the JXA tree walks helped, but every .role()/
-#    .title() was still a separate AppleEvent round-trip through a whole
-#    extra process (System Events) standing between JXA and Chrome - the
-#    same fundamental gap between this and the Windows version's native
-#    UI Automation API. A native Swift binary talks to Chrome's own
-#    accessibility tree with one hop, not several, which is the only way
-#    to actually close that gap rather than keep tuning parameters on top
-#    of it.
+# ---- Build the helper ----------------------------------------
+# Everything from here on runs through a compiled Swift binary talking
+# to the Accessibility API directly (AXUIElementCreateApplication),
+# instead of JXA going through System Events for every single call.
+# CONFIRMED to be the actual bottleneck across many rounds of tuning:
+# scoping and caching the JXA tree walks helped, but every .role()/
+# .title() was still a separate AppleEvent round-trip through a whole
+# extra process (System Events) standing between JXA and Chrome - the
+# same fundamental gap between this and the Windows version's native
+# UI Automation API. A native Swift binary talks to Chrome's own
+# accessibility tree with one hop, not several, which is the only way
+# to actually close that gap rather than keep tuning parameters on top
+# of it.
 #
-#    NOT independently verified: there's no Swift toolchain available to
-#    compile-test this before shipping, so this first run doubles as the
-#    compile check - same as the very first JXA version's real mistakes
-#    only surfacing on a real run. If swiftc reports errors, that's the
-#    first thing to look at.
+# NOT independently verified: there's no Swift toolchain available to
+# compile-test this before shipping, so this first run doubles as the
+# compile check - same as the very first JXA version's real mistakes
+# only surfacing on a real run. If swiftc reports errors, that's the
+# first thing to look at.
 #
-#    Compiled once and cached in ~/Library/Caches (not /tmp) specifically
-#    so the Accessibility permission grant - which is per-executable, not
-#    per-user - persists across runs instead of needing to be re-granted
-#    every time to a new temp-path binary. Only recompiles when the
-#    embedded source actually changes (hash-compared against the cached
-#    source), so normal runs skip straight to a fast, already-built
-#    binary.
-# ---------------------------------------------------------------------------
+# Compiled once and cached in ~/Library/Caches (not /tmp) specifically
+# so the Accessibility permission grant - which is per-executable, not
+# per-user - persists across runs instead of needing to be re-granted
+# every time to a new temp-path binary. Only recompiles when the
+# embedded source actually changes (hash-compared against the cached
+# source), so normal runs skip straight to a fast, already-built
+# binary.
 HELPER_DIR="$HOME/Library/Caches/com.edge.chrome-search-repair"
 mkdir -p "$HELPER_DIR"
 HELPER_SRC="$HELPER_DIR/chrome-search-repair-helper.swift"
@@ -437,7 +473,7 @@ if [[ -d "$OLD_HELPER_DIR" ]]; then
   rm -rf "$OLD_HELPER_DIR"
 fi
 
-NEW_SRC_TMP="$(mktemp /tmp/chrome-search-repair-helper.XXXXXX.swift)"
+NEW_SRC_TMP="$(mktemp /tmp/chrome-search-repair-helper.XXXXXX)"
 trap 'rm -f "$NEW_SRC_TMP"' EXIT
 
 cat > "$NEW_SRC_TMP" <<'SWIFT_EOF'
@@ -1065,9 +1101,26 @@ else
   ok "Using cached helper binary (source unchanged):
       $HELPER_BIN"
 fi
-sep
+rule
 
-if "$HELPER_BIN" $($DUMP_MODE && echo "--dump-ui-tree"); then
+# The helper prints plain [+]/[*]/[!]/[x] lines. They are colored here,
+# because any change to its source means a rebuild and a new
+# Accessibility grant on every Mac.
+color_lines() {
+  local line
+  while IFS= read -r line; do
+    case "$line" in
+      "[+] "*) ok   "${line#????}" ;;
+      "[*] "*) info "${line#????}" ;;
+      "[!] "*) warn "${line#????}" ;;
+      "[x] "*) err  "${line#????}" ;;
+      ------------------------------------------------------------) rule ;;
+      *) printf '%s\n' "$line" ;;
+    esac
+  done
+}
+
+if "$HELPER_BIN" $($DUMP_MODE && echo "--dump-ui-tree") | color_lines; then
   HELPER_OK=true
 else
   HELPER_OK=false
@@ -1084,13 +1137,11 @@ if $DUMP_MODE; then
   exit 0
 fi
 
+rule
 
-sep
-
-# ---------------------------------------------------------------------------
-# 4. Close Chrome so the result is easy to verify - only reached after a
-#    successful real run, same as the Windows version's ending.
-# ---------------------------------------------------------------------------
+# ---- Close Chrome --------------------------------------------
+# Close Chrome so the result is easy to verify - only reached after a
+# successful real run, same as the Windows version's ending.
 info "Closing Chrome so you can relaunch and confirm..."
 osascript -e 'tell application "Google Chrome" to quit' >/dev/null 2>&1 || true
 
@@ -1105,4 +1156,4 @@ if pgrep -x "Google Chrome" >/dev/null 2>&1; then
 fi
 
 ok "Chrome closed - relaunch it to confirm"
-sep
+rule

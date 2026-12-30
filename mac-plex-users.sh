@@ -1,107 +1,114 @@
 #!/bin/bash
-# =============================================================================
-# Tautulli / Plex Activity & User Audit Tool
-# =============================================================================
-# Version:      1.3
-# Description:  Command-line tool to query a Tautulli instance for current
-#               Plex activity (streams, bandwidth, transcode details) or a
-#               list of shared users. Creates a hidden virtual environment
-#               (~/.plex_audit_venv) and installs requests on first run.
-#
-# Prerequisites:
-#   - Tautulli running and reachable on your network
-#   - API key from Tautulli → Settings → Web Interface → API
-#
-# Configuration (edit these values at the top of the script):
-#   TAUTULLI_IP    IP address of your Tautulli instance
-#   TAUTULLI_PORT  Port (default: 8181)
-#   API_KEY        Your Tautulli API key
+# ==============================================================
+# plex-users.sh - Plex activity and user list from Tautulli (macOS)
+# Edge Integrated - Edge Tools
 #
 # Usage:
-#   tautulli.sh            Show current Plex activity (default)
-#   tautulli.sh --users    List all shared users with email and ID
-#   tautulli.sh --upgrade  Upgrade pip inside the virtual environment
-#   tautulli.sh --help     Show this help message
-#   tautulli.sh -h         Same as --help
-#
-# Examples:
-#   tautulli.sh
-#   tautulli.sh --users
-#   tautulli.sh --upgrade
-#   tautulli.sh --help
+#   ./plex-users.sh             Show current Plex activity
+#   ./plex-users.sh --users     List all shared users with email and ID
+#   ./plex-users.sh --upgrade   Upgrade pip and requests
+#   ./plex-users.sh --help      Show help
 #
 # Notes:
-#   - Requires Python 3
-#   - Auto-creates ~/.plex_audit_venv and installs/updates requests
-#   - Performs a quick network reachability check before querying
-#   - Colorized output for activity, state, and quality details
-# =============================================================================
+#   Asks a Tautulli server for current Plex activity (streams,
+#   bandwidth, transcode details) or a list of shared users.
+#
+#   Set TAUTULLI_IP and API_KEY in the CONFIG block first. The key
+#   is in Tautulli under Settings > Web Interface > API.
+#
+#   Needs Python 3. The first run creates a hidden virtual
+#   environment (~/.plex_audit_venv) and installs requests in it.
+#   Pings the server before asking it anything.
+#
+# Changelog:
+#   1.4 - House style: standard header, DarkCyan bars with a Cyan
+#         title, fewer symbols. No change to what it shows
+#   1.3 - Version before the changelog was added
+# ==============================================================
 
-# --- Configuration ---
-# Tautulli API Key Location: Settings > Web Interface > API
+# ---- CONFIG --------------------------------------------------
+SCRIPT_VERSION="1.4"
 TAUTULLI_IP="192.168.1.XXX"
 TAUTULLI_PORT="8181"
-API_KEY="YOUR_API_KEY_HERE"
+API_KEY="YOUR_API_KEY_HERE"      # Tautulli > Settings > Web Interface > API
 VENV_DIR="$HOME/.plex_audit_venv"
+# --------------------------------------------------------------
 
-# --- Help ---
+# ---- Output --------------------------------------------------
+RESET=$'\033[0m'; BOLD=$'\033[1m'; DIM=$'\033[2m'
+CYAN=$'\033[0;96m'; GREEN=$'\033[0;32m'; YELLOW=$'\033[1;33m'; RED=$'\033[0;31m'
+DARKCYAN=$'\033[38;5;32m'   # fixed color; some themes make cyan and bright cyan identical
+
+ok()   { echo "${GREEN}[+]${RESET} $*"; }
+info() { echo "${CYAN}[*]${RESET} $*"; }
+warn() { echo "${YELLOW}[!]${RESET} $*"; }
+err()  { echo "${RED}[x]${RESET} $*" >&2; }
+die()  { err "$*"; exit 1; }
+
+rule() { echo "${DARKCYAN}------------------------------------------------------------${RESET}"; }
+section() {
+  local BAR="============================================================"
+  echo
+  echo "${DARKCYAN}${BAR}${RESET}"
+  echo "${CYAN}$1${RESET}"
+  echo "${DARKCYAN}${BAR}${RESET}"
+}
+
+# ---- Help ----------------------------------------------------
 if [[ "$1" == "--help" || "$1" == "-h" ]]; then
-    echo -e "
-\033[1;33mUsage:\033[0m
-  tautulli.sh            Show current Plex activity (default)
-  tautulli.sh --users    List all shared users with email and ID
-  tautulli.sh --upgrade  Upgrade pip inside the virtual environment
-  tautulli.sh --help     Show this help message
+    section "PLEX USERS V${SCRIPT_VERSION}"
+    cat <<EOF
+${BOLD}Usage:${RESET}
+  $(basename "$0")             Show current Plex activity (default)
+  $(basename "$0") --users     List all shared users with email and ID
+  $(basename "$0") --upgrade   Upgrade pip and requests in the virtual environment
+  $(basename "$0") --help      Show this help message
 
-\033[1;33mConfiguration:\033[0m
-  Edit the top of this script to set:
-    TAUTULLI_IP    IP address of your Tautulli instance
+${BOLD}Configuration:${RESET}
+  Edit the CONFIG block of this script to set:
+    TAUTULLI_IP    IP address of your Tautulli server
     TAUTULLI_PORT  Port (default: 8181)
-    API_KEY        Found in Tautulli → Settings → Web Interface → API
+    API_KEY        Found in Tautulli > Settings > Web Interface > API
 
-\033[1;33mExamples:\033[0m
-  tautulli.sh
-  tautulli.sh --users
-"
+EOF
     exit 0
 fi
 
-# --- Upgrade ---
+# ---- Upgrade -------------------------------------------------
 if [[ "$1" == "--upgrade" ]]; then
     if [ ! -d "$VENV_DIR" ]; then
-        echo "Creating virtual environment..."
+        info "Creating virtual environment..."
         python3 -m venv "$VENV_DIR"
     fi
     source "$VENV_DIR/bin/activate"
-    echo "Upgrading pip..."
+    info "Upgrading pip..."
     python3 -m pip install --upgrade pip
-    echo "Upgrading requests..."
+    info "Upgrading requests..."
     python3 -m pip install --upgrade requests
     deactivate
     exit 0
 fi
 
-# --- Network Check ---
+# ---- Network check -------------------------------------------
 if ! ping -c 1 -t 1 "$TAUTULLI_IP" &> /dev/null; then
-    echo -e "\033[0;35mError: Tautulli at $TAUTULLI_IP is unreachable.\033[0m"
-    exit 1
+    die "Tautulli at $TAUTULLI_IP is unreachable."
 fi
 
-# --- Setup ---
+# ---- Setup ---------------------------------------------------
 if [ ! -d "$VENV_DIR" ]; then
-    echo "Creating virtual environment..."
+    info "Creating virtual environment..."
     python3 -m venv "$VENV_DIR"
 fi
 source "$VENV_DIR/bin/activate"
 python3 -m pip install -q requests
 
-# --- Python Logic ---
+# ---- Main ----------------------------------------------------
 python3 - "$1" <<EOF
 import requests
 import sys
 
 # Color Codes
-CYAN    = '\033[0;36m'
+CYAN    = '\033[0;96m'
 GREEN   = '\033[0;32m'
 YELLOW  = '\033[1;33m'
 PURPLE  = '\033[0;35m'
@@ -110,6 +117,14 @@ RED     = '\033[0;31m'
 BOLD    = '\033[1m'
 DIM     = '\033[2m'
 END     = '\033[0m'
+DARKCYAN = '\033[38;5;32m'   # fixed color; some themes make cyan and bright cyan identical
+
+def rule():
+    print(f"{DARKCYAN}{'-' * 60}{END}")
+
+def section(title):
+    bar = f"{DARKCYAN}{'=' * 60}{END}"
+    print(f"\n{bar}\n{CYAN}{title} V${SCRIPT_VERSION}{END}\n{bar}")
 
 mode = sys.argv[1] if len(sys.argv) > 1 else "activity"
 base_url = f"http://${TAUTULLI_IP}:${TAUTULLI_PORT}/api/v2"
@@ -123,7 +138,7 @@ def get_data(cmd, extra_params=None):
         response.raise_for_status()
         return response.json()
     except Exception as e:
-        print(f"\n{PURPLE}Connection failed: {e}{END}")
+        print(f"{RED}[x]{END} Connection failed: {e}", file=sys.stderr)
         sys.exit(1)
 
 def format_res(res, frame_rate, full_res):
@@ -164,28 +179,25 @@ def state_badge(state):
     elif state == 'paused':
         return f"{YELLOW}⏸ Paused{END}"
     elif state == 'buffering':
-        return f"{RED}⏳ Buffering{END}"
+        return f"{RED}Buffering{END}"
     else:
         return f"{DIM}{state.title()}{END}"
 
-# ─────────────────────────────────────────────
 # --users mode
-# ─────────────────────────────────────────────
 if mode == "--users":
     data = get_data('get_users')
     users = data['response']['data']
     filtered = [u for u in users if str(u.get('user_id')) not in ['0', '1']]
-    print(f"\n{BOLD}{CYAN}{'PLEX USERNAME':<25} | {'EMAIL ADDRESS':<35} | {'ID'}{END}")
-    print("-" * 75)
+    section("PLEX USERS")
+    print(f"{BOLD}{'PLEX USERNAME':<25} | {'EMAIL ADDRESS':<35} | {'ID'}{END}")
+    print(f"{DARKCYAN}{'-' * 75}{END}")
     for u in sorted(filtered, key=lambda x: (x.get('username') or "").lower()):
         uname = (u.get('username') or "N/A").lower()
         email = (u.get('email') or "No Email").lower()
         print(f"{GREEN}{uname:<25}{END} | {email:<35} | {BLUE}{u.get('user_id')}{END}")
     print(f"\n{BOLD}Total Shared Users: {len(filtered)}{END}\n")
 
-# ─────────────────────────────────────────────
 # activity mode (default)
-# ─────────────────────────────────────────────
 else:
     data = get_data('get_activity')
     resp_data = data['response']['data']
@@ -198,26 +210,26 @@ else:
     wan_bw        = resp_data.get('wan_bandwidth', 0)
     lan_bw        = resp_data.get('lan_bandwidth', 0)
 
-    # ── Header summary ──────────────────────────────────────────────────────
-    print(f"\n{BOLD}{YELLOW}━━━  PLEX ACTIVITY  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━{END}")
-    print(f"  Streams:    {BOLD}{stream_count}{END}  "
-          f"({GREEN}▶ {direct_cnt} Direct Play{END}  "
-          f"{CYAN}⇄ {direct_str} Direct Stream{END}  "
-          f"{PURPLE}⚙ {transcode_cnt} Transcode{END})")
+    # Header summary
+    section("PLEX ACTIVITY")
+    print(f"Streams:    {BOLD}{stream_count}{END}  "
+          f"({GREEN}{direct_cnt} Direct Play{END}  "
+          f"{CYAN}{direct_str} Direct Stream{END}  "
+          f"{PURPLE}{transcode_cnt} Transcode{END})")
     if total_bw:
         total_mbps = float(total_bw or 0) / 1000
         wan_mbps   = float(wan_bw   or 0) / 1000
         lan_mbps   = float(lan_bw   or 0) / 1000
-        print(f"  Bandwidth:  {BOLD}{total_mbps:.1f} Mbps{END}  "
+        print(f"Bandwidth:  {BOLD}{total_mbps:.1f} Mbps{END}  "
               f"{DIM}(WAN {wan_mbps:.1f} Mbps  /  LAN {lan_mbps:.1f} Mbps){END}")
-    print(f"{YELLOW}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━{END}")
+    rule()
 
     for s in sessions:
         email      = s.get('email', 'unknown').lower()
         username   = s.get('username', 'unknown').lower()
         user_label = email if email != 'unknown' else username
 
-        # ── Title / media type ───────────────────────────────────────────
+        # Title / media type
         media_type = s.get('media_type', '')
         if media_type == 'movie':
             title     = s.get('full_title', 'Unknown')
@@ -230,19 +242,19 @@ else:
             season    = s.get('parent_media_index', '')
             episode   = s.get('media_index', '')
             se_str    = f"S{int(season):02}E{int(episode):02}" if season and episode else ""
-            title_str = f"{show} – {se_str} – {ep_title}" if se_str else f"{show} – {ep_title}"
+            title_str = f"{show} - {se_str} - {ep_title}" if se_str else f"{show} - {ep_title}"
             type_tag  = f"{DIM}[Episode]{END}"
         elif media_type == 'track':
             artist    = s.get('grandparent_title', '')
             album     = s.get('parent_title', '')
             track     = s.get('title', '')
-            title_str = f"{artist} – {album} – {track}"
+            title_str = f"{artist} - {album} - {track}"
             type_tag  = f"{DIM}[Music]{END}"
         else:
             title_str = s.get('full_title', 'Unknown')
             type_tag  = f"{DIM}[{media_type.title()}]{END}"
 
-        # ── Playback state & progress ────────────────────────────────────
+        # Playback state & progress
         state        = s.get('state', 'unknown')
         pct          = s.get('progress_percent', '0') or '0'
         view_offset  = s.get('view_offset', 0)
@@ -251,24 +263,24 @@ else:
         total_dur    = format_duration(duration)
         bar          = progress_bar(pct)
 
-        # ── Transcode decisions ──────────────────────────────────────────
+        # Transcode decisions
         v_dec    = s.get('video_decision', 'direct play').title()
         a_dec    = s.get('audio_decision', 'direct play').title()
         sub_dec  = s.get('subtitle_decision', '')
         q_col    = PURPLE if 'Transcode' in v_dec else (CYAN if 'Stream' in v_dec else GREEN)
 
-        # ── HW transcode flags ───────────────────────────────────────────
+        # HW transcode flags
         is_hw_dec = s.get('transcode_hw_decoding') == 1
         is_hw_enc = s.get('transcode_hw_encoding') == 1
         s_hw = " (HW)" if is_hw_dec else ""
         d_hw = " (HW)" if is_hw_enc else ""
 
-        # ── Quality profile ──────────────────────────────────────────────
+        # Quality profile
         quality_profile = s.get('quality_profile', '')
         synced_version  = s.get('synced_version', 0)
         optimized       = s.get('optimized_version', 0)
 
-        # ── Source video ─────────────────────────────────────────────────
+        # Source video
         s_cod   = (s.get('video_codec') or '???').upper()
         s_res   = format_res(s.get('video_resolution'), s.get('video_frame_rate'), s.get('video_full_resolution'))
         s_depth = s.get('video_bit_depth', '')
@@ -277,32 +289,32 @@ else:
         s_hdr_str = f" {s_hdr.upper()}" if s_hdr and s_hdr.lower() not in ['', 'sdr', 'bt709', 'bt.709'] else ""
         s_vid_str = f"{s_cod}{s_hw} {s_res}{s_depth_str}{s_hdr_str}"
 
-        # ── Destination video ────────────────────────────────────────────
+        # Destination video
         if 'Transcode' in v_dec:
             d_cod     = (s.get('stream_video_codec') or s.get('transcode_video_codec') or s.get('video_codec') or '???').upper()
             d_res_raw = s.get('stream_video_resolution') or s.get('transcode_video_resolution') or s.get('video_resolution')
             d_res     = format_res(d_res_raw, s.get('video_frame_rate'), s.get('transcode_full_resolution'))
-            v_detail  = f"{s_vid_str} → {d_cod}{d_hw} {d_res}"
+            v_detail  = f"{s_vid_str} -> {d_cod}{d_hw} {d_res}"
         else:
             v_detail = s_vid_str
 
-        # ── Container ────────────────────────────────────────────────────
+        # Container
         s_con = (s.get('container') or '???').upper()
         d_con = (s.get('stream_container') or s.get('transcode_container') or s_con).upper()
-        con_line = f"({s_con} → {d_con})" if s_con != d_con else f"({s_con})"
+        con_line = f"({s_con} -> {d_con})" if s_con != d_con else f"({s_con})"
 
-        # ── Audio ────────────────────────────────────────────────────────
+        # Audio
         s_aud_c  = s.get('audio_codec', '???').upper()
         s_aud_ch = s.get('audio_channels', '?')
         s_aud    = f"{s_aud_c} {s_aud_ch}ch"
         if 'Transcode' in a_dec:
             d_aud_c  = (s.get('transcode_audio_codec') or s.get('stream_audio_codec') or s.get('audio_codec') or '???').upper()
             d_aud_ch = s.get('transcode_audio_channels') or s.get('stream_audio_channels') or s_aud_ch
-            a_detail = f"{a_dec} ({s_aud} → {d_aud_c} {d_aud_ch}ch)"
+            a_detail = f"{a_dec} ({s_aud} -> {d_aud_c} {d_aud_ch}ch)"
         else:
             a_detail = f"{a_dec} ({s_aud})"
 
-        # ── Subtitles ────────────────────────────────────────────────────
+        # Subtitles
         sub_codec  = s.get('subtitle_codec', '')
         sub_lang   = s.get('subtitle_language', '')
         sub_forced = s.get('subtitle_forced', 0)
@@ -317,37 +329,37 @@ else:
                 sub_parts.append(f"{RED}Burned{END}")
             if sub_dec:
                 sub_parts.append(f"[{sub_dec.title()}]")
-            sub_line = "  Subtitles: " + ' '.join(sub_parts)
+            sub_line = f"{BOLD}Subtitles:{END} " + ' '.join(sub_parts)
         else:
             sub_line = None
 
-        # ── Network ──────────────────────────────────────────────────────
+        # Network
         ip       = s.get('ip_address', '0.0.0.0')
         location = s.get('location', '')   # 'lan' or 'wan'
         bw       = float(s.get('bandwidth', 0) or 0) / 1000
         loc_tag  = f"{DIM}[{location.upper()}]{END}" if location else ""
 
-        # ── Player ───────────────────────────────────────────────────────
+        # Player
         platform  = s.get('platform', 'Unknown')
         player    = s.get('player', 'Plex')
         device    = s.get('device', '')
         player_str = f"{platform} ({player})"
         if device and device.lower() not in player.lower() and device.lower() not in platform.lower():
-            player_str += f" – {device}"
+            player_str += f" - {device}"
 
-        # ── Secure / relay ───────────────────────────────────────────────
+        # Secure / relay
         secure     = s.get('secure', 0)
         relay      = s.get('relay', 0)
         conn_parts = []
         if secure:
-            conn_parts.append(f"{GREEN}🔒 Secure{END}")
+            conn_parts.append(f"{GREEN}Secure{END}")
         if relay:
-            conn_parts.append(f"{YELLOW}⇄ Relay{END}")
+            conn_parts.append(f"{YELLOW}Relay{END}")
         conn_str = '  '.join(conn_parts)
 
-        # ─── Output block ────────────────────────────────────────────────
+        # Output block
         print(f"\n{BOLD}{CYAN}[ {user_label} ]{END}  {state_badge(state)}")
-        print(f"  {BOLD}Watching:{END}  {YELLOW}{title_str}{END}  {type_tag}")
+        print(f"{BOLD}Watching:{END}  {YELLOW}{title_str}{END}  {type_tag}")
         if quality_profile:
             q_flags = []
             if synced_version:
@@ -355,17 +367,17 @@ else:
             if optimized:
                 q_flags.append(f"{BLUE}Optimized{END}")
             q_extra = '  ' + '  '.join(q_flags) if q_flags else ''
-            print(f"  {BOLD}Quality:{END}   {quality_profile}{q_extra}")
-        print(f"  {BOLD}Player:{END}    {player_str}")
+            print(f"{BOLD}Quality:{END}   {quality_profile}{q_extra}")
+        print(f"{BOLD}Player:{END}    {player_str}")
         if conn_str:
-            print(f"  {BOLD}Session:{END}   {conn_str}")
-        print(f"  {BOLD}Video:{END}     {q_col}{v_dec}{END} ({v_detail})  {DIM}{con_line}{END}")
-        print(f"  {BOLD}Audio:{END}     {a_detail}")
+            print(f"{BOLD}Session:{END}   {conn_str}")
+        print(f"{BOLD}Video:{END}     {q_col}{v_dec}{END} ({v_detail})  {DIM}{con_line}{END}")
+        print(f"{BOLD}Audio:{END}     {a_detail}")
         if sub_line:
             print(sub_line)
-        print(f"  {BOLD}Network:{END}   {BLUE}{ip}{END}  {loc_tag}  @ {BOLD}{bw:.1f} Mbps{END}")
-        print(f"  {BOLD}Progress:{END}  {GREEN}{pct}%{END}  {bar}  {elapsed} / {total_dur}")
-        print(f"{CYAN}{'─' * 60}{END}")
+        print(f"{BOLD}Network:{END}   {BLUE}{ip}{END}  {loc_tag}  @ {BOLD}{bw:.1f} Mbps{END}")
+        print(f"{BOLD}Progress:{END}  {GREEN}{pct}%{END}  {bar}  {elapsed} / {total_dur}")
+        rule()
 
     if not sessions:
         print(f"\n  {DIM}No active streams.{END}\n")

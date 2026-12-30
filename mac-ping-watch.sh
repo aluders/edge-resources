@@ -1,109 +1,108 @@
 #!/bin/bash
-# =============================================================================
-# pingwatch.sh — Subnet IP Monitor with Per-Host Ping Tracking
-# =============================================================================
-# Version:      1.1.0
-# Date:         2026-09-01
-# Description:  Interactive tool to monitor selected hosts on a subnet via
-#               continuous ping sweeps. Tracks up/down state changes, shows
-#               a live status board, and alerts on transitions. Supports
-#               configurable sweep interval.
-#
-# Requirements:
-#   - Bash
-#   - Standard ping utility
+# ==============================================================
+# ping-watch.sh - Subnet IP monitor with per-host ping tracking (macOS)
+# Edge Integrated - Edge Tools
 #
 # Usage:
-#   pingwatch.sh                     Interactive subnet monitor (default)
-#   pingwatch.sh --interval <sec>    Set ping sweep interval (default: 3s)
-#   pingwatch.sh --help              Show this help message
-#   pingwatch.sh -h                  Same as --help
+#   ./ping-watch.sh
+#   ./ping-watch.sh --interval 5
 #
-# How it works:
-#   1. Enter a subnet (e.g. 10.1.0.0/24 or 192.168.1.0/23)
-#   2. Enter IP addresses to monitor one at a time using the last octet(s)
-#        For /24: just enter the last octet      → e.g. 50 for 10.1.0.50
-#        For /23: enter the last two octets      → e.g. 1.50 for 10.1.1.50
-#   3. Type "done" when finished adding hosts
-#   4. Monitor runs continuously, alerting when hosts go up or down
-#
-# Options:
-#   --interval <sec>   Seconds between full ping sweeps (default: 3)
-#
-# Examples:
-#   pingwatch.sh
-#   pingwatch.sh --interval 5
-#   pingwatch.sh --help
+# Options (all optional):
+#   --interval <sec>  Seconds between full ping sweeps (default 3)
+#   -h, --help        Show help
 #
 # Notes:
-#   - Press Ctrl+C for a clean summary exit
-#   - Tracks "since" timestamps for both up and down states
-#   - Supports common prefix lengths (/16, /23, /24, etc.)
-# =============================================================================
+#   Pings the hosts you pick over and over, shows whether each one
+#   is up or down and since when, and prints a line whenever one
+#   changes.
+#
+#   How it works:
+#
+#     1. Enter a subnet (e.g. 10.1.0.0/24 or 192.168.1.0/23)
+#     2. Enter IP addresses to monitor one at a time:
+#          /24: just the last octet, e.g. 50 for 10.1.0.50
+#          /23: the last two octets, e.g. 1.50 for 10.1.1.50
+#     3. Type "done" when finished adding hosts
+#     4. The monitor runs until Ctrl+C, then prints a summary
+#
+#   Supports common prefix lengths (/16, /23, /24, etc.).
+#
+# Changelog:
+#   1.2 - House style: standard header, DarkCyan bars with a Cyan
+#         title. --interval with no number no longer hangs. Ctrl+D
+#         at a prompt quits. Fixed the /23 example in the help
+#   1.1 - Version before the changelog was added
+# ==============================================================
 
-# Defaults
-PING_INTERVAL=3   # seconds between full sweep
+# ---- CONFIG --------------------------------------------------
+SCRIPT_VERSION="1.2"
+PING_INTERVAL=3   # seconds between full sweeps
 PING_TIMEOUT=1    # ping wait timeout per host
 PING_COUNT=1      # pings per check
+# --------------------------------------------------------------
 
-# Color Codes
-CYAN='\033[0;36m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-PURPLE='\033[0;35m'
-BLUE='\033[0;34m'
-RED='\033[0;31m'
-BOLD='\033[1m'
-DIM='\033[2m'
-END='\033[0m'
+# ---- Output --------------------------------------------------
+RESET=$'\033[0m'; BOLD=$'\033[1m'; DIM=$'\033[2m'
+CYAN=$'\033[0;96m'; GREEN=$'\033[0;32m'; YELLOW=$'\033[1;33m'; RED=$'\033[0;31m'
+DARKCYAN=$'\033[38;5;32m'   # fixed color; some themes make cyan and bright cyan identical
 
-# --- Help ---
-if [[ "$1" == "--help" || "$1" == "-h" ]]; then
-    echo -e "
-${BOLD}${YELLOW}Usage:${END}
-  pingwatch.sh                     Interactive subnet monitor (default)
-  pingwatch.sh --interval <sec>    Set ping sweep interval (default: ${PING_INTERVAL}s)
-  pingwatch.sh --help              Show this help message
+ok()   { echo "${GREEN}[+]${RESET} $*"; }
+info() { echo "${CYAN}[*]${RESET} $*"; }
+warn() { echo "${YELLOW}[!]${RESET} $*"; }
+err()  { echo "${RED}[x]${RESET} $*" >&2; }
+die()  { err "$*"; exit 1; }
 
-${BOLD}${YELLOW}How it works:${END}
+rule() { echo "${DARKCYAN}------------------------------------------------------------${RESET}"; }
+section() {
+  local BAR="============================================================"
+  echo
+  echo "${DARKCYAN}${BAR}${RESET}"
+  echo "${CYAN}$1${RESET}"
+  echo "${DARKCYAN}${BAR}${RESET}"
+}
+
+# ---- Options -------------------------------------------------
+usage() {
+    section "PING WATCH V${SCRIPT_VERSION}"
+    cat <<EOF
+${BOLD}Usage:${RESET}
+  $(basename "$0")                    Interactive subnet monitor
+  $(basename "$0") --interval <sec>   Set ping sweep interval (default: ${PING_INTERVAL}s)
+  $(basename "$0") --help             Show this help message
+
+${BOLD}How it works:${RESET}
   1. Enter a subnet (e.g. 10.1.0.0/24 or 192.168.1.0/23)
   2. Enter IP addresses to monitor one at a time using the last octet(s)
-     For /24: just enter the last octet      → e.g. 50 for 10.1.0.50
-     For /23: enter the last two octets      → e.g. 1.50 for 10.1.0.50 / 0.50 for 10.1.0.50
-  3. Type ${BOLD}done${END} when finished adding hosts
+     For /24: just enter the last octet   e.g. 50 for 10.1.0.50
+     For /23: enter the last two octets   e.g. 1.50 for 10.1.1.50
+  3. Type ${BOLD}done${RESET} when finished adding hosts
   4. Monitor runs continuously, alerting you when hosts go up or down
-
-${BOLD}${YELLOW}Options:${END}
-  --interval <sec>   Seconds between full ping sweeps (default: ${PING_INTERVAL})
-
-${BOLD}${YELLOW}Examples:${END}
-  pingwatch.sh
-  pingwatch.sh --interval 5
-"
+EOF
+    echo
     exit 0
-fi
+}
 
-# --- Parse optional flags ---
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        -h|--help) usage ;;
         --interval)
+            [[ "${2:-}" =~ ^[0-9]+([.][0-9]+)?$ ]] || die "--interval needs a number of seconds."
             PING_INTERVAL="$2"
             shift 2
             ;;
         *)
-            echo -e "${RED}Unknown option: $1${END}"
-            echo -e "Run ${BOLD}pingwatch.sh --help${END} for usage."
-            exit 1
+            die "Unknown option: $1. Run '$(basename "$0") --help' for usage."
             ;;
     esac
 done
 
-# --- Utility: extract prefix length from CIDR ---
+# ---- Helpers -------------------------------------------------
+# Utility: extract prefix length from CIDR
 prefix_len() {
     echo "${1##*/}"
 }
 
-# --- Utility: extract base network from CIDR (e.g. 10.1.0) ---
+# Utility: extract base network from CIDR (e.g. 10.1.0)
 base_from_cidr() {
     local cidr="$1"
     local prefix
@@ -119,7 +118,7 @@ base_from_cidr() {
     fi
 }
 
-# --- Utility: how many octets the user needs to supply ---
+# Utility: how many octets the user needs to supply
 octets_needed() {
     local prefix="$1"
     if [[ $prefix -ge 24 ]]; then
@@ -131,7 +130,7 @@ octets_needed() {
     fi
 }
 
-# --- Validate CIDR notation ---
+# Validate CIDR notation
 validate_cidr() {
     local cidr="$1"
     if [[ ! "$cidr" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}/([0-9]|[1-2][0-9]|3[0-2])$ ]]; then
@@ -145,7 +144,7 @@ validate_cidr() {
     return 0
 }
 
-# --- Validate a partial octet input (e.g. "50" or "1.50") ---
+# Validate a partial octet input (e.g. "50" or "1.50")
 validate_partial() {
     local partial="$1"
     local needed="$2"
@@ -157,21 +156,17 @@ validate_partial() {
     return 0
 }
 
-# ─────────────────────────────────────────────────────────────────────────────
-# STEP 1: Subnet input
-# ─────────────────────────────────────────────────────────────────────────────
-echo -e ""
-echo -e "${BOLD}${YELLOW}━━━  PINGWATCH — SUBNET IP MONITOR  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${END}"
-echo -e ""
+# ---- Subnet input --------------------------------------------
+section "PING WATCH V${SCRIPT_VERSION}"
 
 SUBNET=""
 while true; do
-    echo -ne "  ${BOLD}Subnet to monitor${END} ${DIM}(e.g. 10.1.0.0/24)${END}: "
-    read -r SUBNET
+    echo -n "${BOLD}Subnet to monitor${RESET} ${DIM}(e.g. 10.1.0.0/24)${RESET}: "
+    read -r SUBNET || exit 1
     if validate_cidr "$SUBNET"; then
         break
     else
-        echo -e "  ${RED}Invalid CIDR. Use format: 192.168.1.0/24${END}"
+        err "Invalid CIDR. Use format: 192.168.1.0/24"
     fi
 done
 
@@ -180,40 +175,39 @@ BASE=$(base_from_cidr "$SUBNET")
 NEEDED=$(octets_needed "$PREFIX")
 
 if [[ $NEEDED -eq 1 ]]; then
-    PROMPT_HINT="last octet, e.g. ${DIM}50${END} for ${BASE}.50"
+    PROMPT_HINT="last octet, e.g. 50 for ${BASE}.50"
 elif [[ $NEEDED -eq 2 ]]; then
-    PROMPT_HINT="last 2 octets, e.g. ${DIM}0.50${END} for ${BASE}.0.50"
+    PROMPT_HINT="last 2 octets, e.g. 0.50 for ${BASE}.0.50"
 else
-    PROMPT_HINT="last 3 octets, e.g. ${DIM}0.0.50${END} for ${BASE}.0.0.50"
+    PROMPT_HINT="last 3 octets, e.g. 0.0.50 for ${BASE}.0.0.50"
 fi
 
-# ─────────────────────────────────────────────────────────────────────────────
-# STEP 2: Collect IPs
-# ─────────────────────────────────────────────────────────────────────────────
-echo -e ""
-echo -e "  ${CYAN}Subnet:${END} ${BOLD}${SUBNET}${END}   ${DIM}(Base: ${BASE}.x)${END}"
-echo -e "  Enter IPs using the ${BOLD}${PROMPT_HINT}"
-echo -e "  Type ${BOLD}done${END} when finished.\n"
+# ---- Collect IPs ---------------------------------------------
+echo
+echo "${CYAN}Subnet:${RESET} ${BOLD}${SUBNET}${RESET}   ${DIM}(Base: ${BASE}.x)${RESET}"
+echo "Enter IPs using the ${PROMPT_HINT}"
+echo "Type ${BOLD}done${RESET} when finished."
+echo
 
 declare -a HOSTS=()
 declare -a LABELS=()
 
 while true; do
-    echo -ne "  ${BOLD}+${END} IP ${DIM}[or 'done']${END}: "
-    read -r INPUT
+    echo -n "${BOLD}+${RESET} IP ${DIM}[or 'done']${RESET}: "
+    read -r INPUT || exit 1
     INPUT="${INPUT// /}"
     INPUT_LOWER=$(echo "$INPUT" | tr '[:upper:]' '[:lower:]')
 
     if [[ "$INPUT_LOWER" == "done" || "$INPUT_LOWER" == "d" ]]; then
         if [[ ${#HOSTS[@]} -eq 0 ]]; then
-            echo -e "  ${YELLOW}No IPs added yet. Add at least one host.${END}"
+            warn "No IPs added yet. Add at least one host."
             continue
         fi
         break
     fi
 
     if ! validate_partial "$INPUT" "$NEEDED"; then
-        echo -e "  ${RED}Invalid input. Enter ${NEEDED} octet(s), e.g. 50 or 1.50${END}"
+        err "Invalid input. Enter ${NEEDED} octet(s), e.g. 50 or 1.50"
         continue
     fi
 
@@ -227,26 +221,23 @@ while true; do
         fi
     done
     if [[ $DUPE -eq 1 ]]; then
-        echo -e "  ${YELLOW}${FULL_IP} already added.${END}"
+        warn "${FULL_IP} already added."
         continue
     fi
 
     HOSTS+=("$FULL_IP")
     LABELS+=("$INPUT")
-    echo -e "  ${GREEN}✓${END}  Added ${BOLD}${FULL_IP}${END}"
+    ok "Added ${BOLD}${FULL_IP}${RESET}"
 done
 
 HOST_COUNT=${#HOSTS[@]}
 
-# ─────────────────────────────────────────────────────────────────────────────
-# STEP 3: Start monitoring
-# ─────────────────────────────────────────────────────────────────────────────
-echo -e ""
-echo -e "${YELLOW}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${END}"
-echo -e "  ${BOLD}Monitoring ${HOST_COUNT} host(s) on ${SUBNET}${END}  ${DIM}(sweep every ${PING_INTERVAL}s)${END}"
-echo -e "  ${DIM}Press Ctrl+C to stop.${END}"
-echo -e "${YELLOW}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${END}"
-echo -e ""
+# ---- Start monitoring ----------------------------------------
+echo
+echo "${BOLD}Monitoring ${HOST_COUNT} host(s) on ${SUBNET}${RESET}  ${DIM}(sweep every ${PING_INTERVAL}s)${RESET}"
+echo "${DIM}Press Ctrl+C to stop.${RESET}"
+rule
+echo
 
 # State tracking: 0=unknown, 1=up, 2=down
 declare -a STATE=()
@@ -260,7 +251,7 @@ done
 
 # Initial status board
 print_status_board() {
-    echo -e "  ${BOLD}${DIM}Status as of $(date '+%H:%M:%S')${END}"
+    echo "${BOLD}${DIM}Status as of $(date '+%H:%M:%S')${RESET}"
     for (( i=0; i<HOST_COUNT; i++ )); do
         local ip="${HOSTS[$i]}"
         local label="${LABELS[$i]}"
@@ -268,44 +259,42 @@ print_status_board() {
         local badge
         if [[ $st -eq 1 ]]; then
             local since="${UP_SINCE[$i]}"
-            badge="${GREEN}●  UP${END}    ${DIM}since ${since}${END}"
+            badge="${GREEN}●  UP${RESET}    ${DIM}since ${since}${RESET}"
         elif [[ $st -eq 2 ]]; then
             local since="${DOWN_SINCE[$i]}"
-            badge="${RED}●  DOWN${END}  ${DIM}since ${since}${END}"
+            badge="${RED}●  DOWN${RESET}  ${DIM}since ${since}${RESET}"
         else
-            badge="${DIM}●  Checking...${END}"
+            badge="${DIM}●  Checking...${RESET}"
         fi
-        printf "  ${BOLD}%-18s${END}  %b\n" "$ip" "$badge"
+        printf "${BOLD}%-18s${RESET}  %s\n" "$ip" "$badge"
     done
-    echo -e "${CYAN}  $(printf '─%.0s' {1..55})${END}"
+    rule
 }
 
 # Trap Ctrl+C for clean exit
 trap_handler() {
-    echo -e "\n\n${YELLOW}━━━  PINGWATCH STOPPED  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${END}"
-    echo -e "  Monitored ${BOLD}${HOST_COUNT} host(s)${END} on ${BOLD}${SUBNET}${END}"
-    echo -e ""
+    echo
+    section "PING WATCH STOPPED"
+    echo "Monitored ${BOLD}${HOST_COUNT} host(s)${RESET} on ${BOLD}${SUBNET}${RESET}"
+    echo
     for (( i=0; i<HOST_COUNT; i++ )); do
         local ip="${HOSTS[$i]}"
         local st="${STATE[$i]}"
         if [[ $st -eq 1 ]]; then
-            echo -e "  ${GREEN}●${END}  ${BOLD}${ip}${END}  ${GREEN}UP${END}   ${DIM}last seen up: ${UP_SINCE[$i]}${END}"
+            echo "${GREEN}●${RESET}  ${BOLD}${ip}${RESET}  ${GREEN}UP${RESET}   ${DIM}last seen up: ${UP_SINCE[$i]}${RESET}"
         elif [[ $st -eq 2 ]]; then
-            echo -e "  ${RED}●${END}  ${BOLD}${ip}${END}  ${RED}DOWN${END} ${DIM}went down: ${DOWN_SINCE[$i]}${END}"
+            echo "${RED}●${RESET}  ${BOLD}${ip}${RESET}  ${RED}DOWN${RESET} ${DIM}went down: ${DOWN_SINCE[$i]}${RESET}"
         else
-            echo -e "  ${DIM}●  ${ip}  Unknown${END}"
+            echo "${DIM}●  ${ip}  Unknown${RESET}"
         fi
     done
-    echo -e ""
-    echo -e "${YELLOW}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${END}"
-    echo -e ""
+    rule
+    echo
     exit 0
 }
 trap trap_handler INT TERM
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Monitor loop
-# ─────────────────────────────────────────────────────────────────────────────
+# ---- Monitor loop --------------------------------------------
 # Do an initial sweep silently to populate state, then print board
 FIRST_SWEEP=1
 
@@ -322,9 +311,9 @@ while true; do
                 STATE[$i]=1
                 UP_SINCE[$i]="$NOW"
                 if [[ $PREV -eq 2 ]]; then
-                    CHANGES+=("${GREEN}▲  RESTORED${END}  ${BOLD}${ip}${END}  ${DIM}(back up at ${NOW})${END}")
+                    CHANGES+=("${GREEN}▲  RESTORED${RESET}  ${BOLD}${ip}${RESET}  ${DIM}(back up at ${NOW})${RESET}")
                 elif [[ $FIRST_SWEEP -eq 0 ]]; then
-                    CHANGES+=("${GREEN}●  UP${END}       ${BOLD}${ip}${END}  ${DIM}(confirmed up at ${NOW})${END}")
+                    CHANGES+=("${GREEN}●  UP${RESET}       ${BOLD}${ip}${RESET}  ${DIM}(confirmed up at ${NOW})${RESET}")
                 fi
             fi
         else
@@ -333,7 +322,7 @@ while true; do
                 STATE[$i]=2
                 DOWN_SINCE[$i]="$NOW"
                 if [[ $FIRST_SWEEP -eq 0 || $PREV -eq 1 ]]; then
-                    CHANGES+=("${RED}▼  DOWN${END}     ${BOLD}${ip}${END}  ${DIM}(went down at ${NOW})${END}")
+                    CHANGES+=("${RED}▼  DOWN${RESET}     ${BOLD}${ip}${RESET}  ${DIM}(went down at ${NOW})${RESET}")
                 fi
             fi
         fi
@@ -348,9 +337,9 @@ while true; do
     # Print any state changes
     if [[ ${#CHANGES[@]} -gt 0 ]]; then
         for msg in "${CHANGES[@]}"; do
-            echo -e "  [$(date '+%H:%M:%S')]  ${msg}"
+            echo "[$(date '+%H:%M:%S')]  ${msg}"
         done
-        echo -e "${CYAN}  $(printf '─%.0s' {1..55})${END}"
+        rule
     fi
 
     sleep "$PING_INTERVAL"
