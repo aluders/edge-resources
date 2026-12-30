@@ -26,9 +26,9 @@
 #   then pushes status, msg, and the RTT to a single Uptime Kuma
 #   Push monitor.
 #
-#   Missed pushes mark the monitor down. A failed ping is also
-#   pushed as status=down so a path failure is visible before the
-#   heartbeat expires.
+#   Only a successful ping is pushed. A failed ping pushes nothing,
+#   so Kuma marks the monitor down when the heartbeat window passes
+#   and sends the recovery on the next push.
 #
 #   Recommended Kuma Push monitor for a 1-minute job: Heartbeat
 #   Interval 90 seconds, Retries 1. A heartbeat equal to the job
@@ -42,6 +42,9 @@
 #   host and HTTPS to the Kuma server.
 #
 # Changelog:
+#   1.4 - A failed ping is no longer pushed as status=down, matching
+#         the other push scripts. Kuma skips the recovery alert after
+#         an explicit down. Re-run --install to update the probe
 #   1.3 - House style: standard header, DarkCyan bars with a Cyan
 #         title, [+]/[*]/[!]/[x] messages. The wizard no longer
 #         ends the script when you type an answer. Uninstall
@@ -57,7 +60,7 @@
 set -euo pipefail
 
 # ---- CONFIG --------------------------------------------------
-SCRIPT_VERSION="1.3"
+SCRIPT_VERSION="1.4"
 PROBE_BIN="/usr/local/bin/kuma-push.sh"
 CRON_TAG="# kuma-push"
 SERVICE_NAME="kuma-push"
@@ -194,7 +197,8 @@ write_probe() {
     # Quoted heredoc: the probe reads config at runtime, not install time.
     cat > "$PROBE_BIN" <<'EOF'
 #!/bin/bash
-# Installed by kuma-push.sh. One ICMP echo, then push status/msg/ping.
+# Installed by kuma-push.sh. One ICMP echo. Push only when it succeeds.
+# A missed push is the down signal, so Kuma also sends the recovery.
 set -u
 CONFIG_FILE="/etc/kuma-push/kuma-push.conf"
 LAST_FILE="/var/lib/kuma-push/last.tsv"
@@ -224,17 +228,16 @@ target="${target%%:*}"
 base="${PUSH_URL%%\?*}"
 
 raw=$(ping -n -c 1 -W "$PING_WAIT" "$target" 2>/dev/null | sed -n 's/.*time=\([0-9.][0-9.]*\).*/\1/p' | head -n 1)
-if [[ -n "$raw" ]]; then
-    state=up
-    msg=OK
-    ms=$(awk -v t="$raw" 'BEGIN { printf "%d", t + 0.5 }')
-else
-    state=down
-    msg=FAIL
-    ms=0
+mkdir -p "$(dirname "$LAST_FILE")" 2>/dev/null || true
+if [[ -z "$raw" ]]; then
+    printf '%s\t%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" ping-failed FAIL 0 > "$LAST_FILE"
+    log_line "ping-failed $target, push skipped"
+    exit 0
 fi
 
-mkdir -p "$(dirname "$LAST_FILE")" 2>/dev/null || true
+state=up
+msg=OK
+ms=$(awk -v t="$raw" 'BEGIN { printf "%d", t + 0.5 }')
 if curl -fsS -o /dev/null --max-time "$PUSH_MAX" -G "$base" \
     --data-urlencode "status=$state" \
     --data-urlencode "msg=$msg" \
@@ -466,6 +469,11 @@ cmd_test() {
     header "Sending a test push"
     [[ -x "$PROBE_BIN" ]] || die "Probe missing. Run: sudo $0 --install"
     if "$PROBE_BIN"; then
+        if grep -q "ping-failed" "$LAST_FILE" 2>/dev/null; then
+            warn "The ping failed, so nothing was pushed. Kuma goes down when the heartbeat window passes."
+            print_last
+            return
+        fi
         ok "Push delivered - check Uptime Kuma for status and ping"
     else
         die "Push failed - see $LOG_FILE and check URL, token, ICMP, and outbound HTTPS"
@@ -511,8 +519,8 @@ cmd_uninstall() {
 
 cmd_help() {
     section "KUMA PUSH V${SCRIPT_VERSION}"
-    echo "Pings ${DEFAULT_CHECK} once and pushes status, msg, and the ICMP RTT"
-    echo "to one Uptime Kuma Push monitor."
+    echo "Pings ${DEFAULT_CHECK} once. A successful ping is pushed as up with its RTT"
+    echo "to one Uptime Kuma Push monitor. A failed ping pushes nothing."
     echo
     echo "${BOLD}Usage:${RESET}"
     echo "  sudo $0                       First-time install"
