@@ -35,13 +35,17 @@
 #
 #   Remove:
 #
-#     - Finds all tokens whose name matches (e.g. test-com) and
-#       confirms first
-#     - Deletes the matching token(s); policies are removed
-#       automatically
+#     - Finds tokens with the matching name (e.g. test-com) whose
+#       policies cover this exact domain, and confirms first
+#     - Deletes those token(s); policies are removed automatically
 #     - Deletes the A and AAAA records for the name
 #
 # Changelog:
+#   1.5 - Remove checks each token's policies and leaves tokens for
+#         other domains alone (test.a.com and test.b.com share a
+#         token name). A new token is deleted if its policies fail
+#         or the script is stopped, so an unrestricted one isn't
+#         left behind. Remove says so if something failed
 #   1.4 - House style: standard header, DarkCyan bars with a Cyan
 #         title, [+]/[*]/[!]/[x] messages, 1) style menu. An
 #         option with no value no longer hangs
@@ -56,7 +60,7 @@
 # ==============================================================
 
 # ---- CONFIG --------------------------------------------------
-SCRIPT_VERSION="1.4"
+SCRIPT_VERSION="1.5"
 # --------------------------------------------------------------
 
 # ---- Output --------------------------------------------------
@@ -226,22 +230,46 @@ if [[ "$REMOVE_MODE" == true ]]; then
   ALL_TOKENS=$(curl -s -X GET https://desec.io/api/v1/auth/tokens/ \
     -H "Authorization: Token $AUTH_TOKEN")
 
-  MATCHING_TOKENS=$(echo "$ALL_TOKENS" | jq -r --arg name "$TOKEN_NAME" \
-    '[.[] | select(.name == $name)]')
-
-  MATCH_COUNT=$(echo "$MATCHING_TOKENS" | jq 'length')
-
-  if [[ "$MATCH_COUNT" -eq 0 ]]; then
-    err "No token found with name '$TOKEN_NAME'."
+  if ! NAMED_IDS=$(echo "$ALL_TOKENS" | jq -r --arg name "$TOKEN_NAME" \
+    '.[] | select(.name == $name) | .id' 2>/dev/null); then
+    err "Could not list tokens. An API token needs the \"manage tokens\" permission."
+    echo "    $ALL_TOKENS"
     exit 1
   fi
 
-  info "Found $MATCH_COUNT token(s) matching '$TOKEN_NAME':"
-  echo "$MATCHING_TOKENS" | jq -r '.[] | "  ID: \(.id)  Name: \(.name)"'
+  # test.a.com and test.b.com are both "test-com", so check what each
+  # token is actually for before offering to delete it
+  FOUND_IDS=()
+  for TID in $NAMED_IDS; do
+    POLICIES=$(curl -s -X GET "https://desec.io/api/v1/auth/tokens/$TID/policies/rrsets/" \
+      -H "Authorization: Token $AUTH_TOKEN")
+
+    if ! MINE=$(echo "$POLICIES" | jq -r --arg d "$DOMAIN" --arg s "$SUBNAME" \
+      'if type == "array" then [.[] | select(.domain == $d and .subname == $s)] | length else error("not a list") end' 2>/dev/null) \
+      || [[ -z "$MINE" ]]; then
+      err "Could not read the policies on token $TID. Nothing was removed."
+      echo "    $POLICIES"
+      exit 1
+    fi
+
+    if [[ "$MINE" -gt 0 ]]; then
+      FOUND_IDS+=("$TID")
+    else
+      info "Leaving token $TID: same name, not for $FULLDOMAIN"
+    fi
+  done
+
+  if [[ ${#FOUND_IDS[@]} -eq 0 ]]; then
+    err "No '$TOKEN_NAME' token found for $FULLDOMAIN. Nothing was removed."
+    exit 1
+  fi
+
+  info "Found ${#FOUND_IDS[@]} token(s) for $FULLDOMAIN:"
+  for TID in "${FOUND_IDS[@]}"; do echo "    ID: $TID  Name: $TOKEN_NAME"; done
   echo ""
 
   # Confirm before deleting
-  read -r -p "Delete all matching token(s) and remove A/AAAA RRsets for $FULLDOMAIN? [y/N] " CONFIRM
+  read -r -p "Delete these and the A/AAAA RRsets for $FULLDOMAIN? [y/N]: " CONFIRM
   if [[ ! "$CONFIRM" =~ ^[Yy]$ ]]; then
     info "Aborted."
     exit 0
@@ -249,7 +277,8 @@ if [[ "$REMOVE_MODE" == true ]]; then
   echo ""
 
   # Delete each matching token
-  echo "$MATCHING_TOKENS" | jq -r '.[].id' | while read -r TID; do
+  FAILED=false
+  for TID in "${FOUND_IDS[@]}"; do
     info "Deleting token ID: $TID..."
 
     DEL_TOKEN_RESPONSE=$(curl -s -w "\n%{http_code}" \
@@ -262,6 +291,7 @@ if [[ "$REMOVE_MODE" == true ]]; then
       ok "Token $TID deleted."
     else
       DEL_TOKEN_BODY=$(echo "$DEL_TOKEN_RESPONSE" | sed '$d')
+      FAILED=true
       err "Failed to delete token $TID"
       echo "    HTTP $DEL_TOKEN_CODE"
       echo "    $DEL_TOKEN_BODY"
@@ -284,6 +314,7 @@ if [[ "$REMOVE_MODE" == true ]]; then
     warn "A RRset not found; skipping."
   else
     DEL_A_BODY=$(echo "$DEL_A_RESPONSE" | sed '$d')
+    FAILED=true
     err "Failed to delete A RRset"
     echo "    HTTP $DEL_A_CODE"
     echo "    $DEL_A_BODY"
@@ -304,12 +335,17 @@ if [[ "$REMOVE_MODE" == true ]]; then
     warn "AAAA RRset not found; skipping."
   else
     DEL_AAAA_BODY=$(echo "$DEL_AAAA_RESPONSE" | sed '$d')
+    FAILED=true
     err "Failed to delete AAAA RRset"
     echo "    HTTP $DEL_AAAA_CODE"
     echo "    $DEL_AAAA_BODY"
   fi
 
   echo ""
+  if [[ "$FAILED" == true ]]; then
+    warn "Finished with errors, see above."
+    exit 1
+  fi
   ok "Removal complete for $FULLDOMAIN"
   exit 0
 fi
@@ -370,12 +406,28 @@ if [[ -z "$TOKEN_ID" || "$TOKEN_ID" == "null" ]]; then
   exit 1
 fi
 
-ok "Restricted token created. ID: $TOKEN_ID"
+ok "Token created. ID: $TOKEN_ID"
+
+# Until its policies are in place the token can write to every domain,
+# so delete it if the script stops before then
+delete_unfinished_token() {
+  local code
+  code=$(curl -s -o /dev/null -w "%{http_code}" \
+    -X DELETE "https://desec.io/api/v1/auth/tokens/$TOKEN_ID/" \
+    -H "Authorization: Token $AUTH_TOKEN")
+  if [[ "$code" == "204" ]]; then
+    info "Deleted the unfinished token."
+  else
+    err "Delete token $TOKEN_ID at desec.io yourself, it may not be restricted."
+  fi
+}
+trap delete_unfinished_token EXIT
+trap 'exit 130' INT TERM
 
 # ---- Default policy ------------------------------------------
 info "Creating default policy..."
 
-DEFAULT_POLICY_PAYLOAD=$(jq -c -n '{domain:null, subname:null, type:null}')
+DEFAULT_POLICY_PAYLOAD=$(jq -c -n '{domain:null, subname:null, type:null, perm_write:false}')
 
 DEFAULT_RESPONSE=$(curl -s -w "\n%{http_code}" \
   -X POST "https://desec.io/api/v1/auth/tokens/$TOKEN_ID/policies/rrsets/" \
@@ -446,6 +498,7 @@ if [[ "$AAAA_CODE" != "201" ]]; then
 fi
 
 ok "AAAA record policy created."
+trap - EXIT INT TERM
 
 # ---- Finish --------------------------------------------------
 SUMMARY=$(cat <<EOF
