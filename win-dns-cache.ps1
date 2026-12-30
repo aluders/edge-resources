@@ -11,6 +11,9 @@
 #   Browsers are closed automatically if running before cache
 #   files are removed.
 #
+#   Clearing each profile's Network folder also removes cookies, so
+#   users are signed out of websites.
+#
 #   Run as Administrator (required for Clear-DnsClientCache).
 #
 # Changelog:
