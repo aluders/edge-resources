@@ -1,398 +1,305 @@
 #!/bin/bash
+# ==============================================================
+# pi-atem-agent.sh - ATEM recording, download and email automation
+# Edge Integrated - Edge Tools
+#
+# Usage:
+#   ./pi-atem-agent.sh                 Install or update
+#   ~/atem-agent.sh --status
+#   ~/atem-agent.sh --on-demand
+#   ~/atem-agent.sh --renotify 2026-1019
+#
+# Options (all optional):
+#   --install             Same as no option: dependencies, JS
+#                         files, config, service. Keeps your
+#                         atem.config
+#   --update              Update apt packages, cloudflared and npm
+#                         packages
+#   --status              Service status, recent logs and config
+#                         summary
+#   --run                 Normal pipeline, with day and time
+#                         guards. Called by monitor.js when
+#                         recording stops
+#   --on-demand           Pipeline now, without the guards
+#   --renotify [DATE]     Skip the download: new tunnel and email
+#                         for files already in ~/atem (today, or
+#                         YYYY-MMDD)
+#   --test-email          Send a test email
+#   --test-record         Tell the ATEM to start recording
+#   --test-stream         Tell the ATEM to start streaming
+#   --alert SUBJECT BODY  Internal: monitor.js uses it to email
+#                         alerts
+#   -h, --help            Full guide, with every setting in
+#                         atem.config
+#
+# Notes:
+#   Runs an ATEM video switcher from a Raspberry Pi. A systemd
+#   service (atem-monitor) keeps monitor.js running, which starts
+#   recording and streaming on schedule and runs this script when
+#   recording stops:
+#
+#     - Download the latest MP4s from the ATEM by FTP, only on
+#       DOWNLOAD_DAY and after DOWNLOAD_AFTER_HOUR, so test
+#       recordings are ignored.
+#     - Extract the audio as M4A (stream copy, no re-encoding).
+#     - Start a Cloudflare quick tunnel to the folder and email
+#       the links.
+#     - Remove the oldest recordings when the disk is over 90%
+#       full.
+#
+#   If the ATEM is offline at a start time, an alert is emailed
+#   and the start is retried for 15 minutes.
+#
+#   Run it as your normal user, with or without sudo, not as root.
+#   Safe to re-run: settings missing from atem.config are added
+#   with their defaults. DOWNLOAD_DAY and DOWNLOAD_AFTER_HOUR are
+#   required.
+#
+#   FILES:
+#
+#     - ~/atem.config: all settings, including the SMTP password
+#     - ~/atem-agent.sh: the installed copy of this script
+#     - ~/atem-monitor-js/: monitor.js, trigger.js and the tunnel
+#       and file server logs
+#     - ~/atem/: downloaded recordings
+#     - /etc/sudoers.d/atem-cloudflared: lets the service update
+#       cloudflared
+#     - /etc/systemd/journald.conf.d/50-persistent.conf: keeps
+#       logs across reboots (reboot once after the first install)
+#
+#   Aliases: atemstatus, atemlog, atemrestart and drivestatus.
+#
+#   TROUBLESHOOTING:
+#
+#     - "Auto-Record FAILED" email: the ATEM was offline or
+#       refused. Check power and network. After 15 minutes use
+#       --test-record or --test-stream.
+#     - No link in the email: Cloudflare did not answer after 5
+#       tries. Use --renotify later.
+#     - cloudflared update "no permission to install": re-run
+#       --install.
+#     - Download skipped: check DOWNLOAD_DAY and
+#       DOWNLOAD_AFTER_HOUR, or use --on-demand.
+#     - No files found: check ATEM_SOURCE_DIR with lftp
+#       ftp://anonymous:@ATEM_IP
+#     - No email: run --test-email. Gmail needs an app password.
+#
+#   Versions before 7.3 were whole numbers (v72 is 7.2 here).
+#
+# Changelog:
+#   7.3 - House style: standard header, DarkCyan bars with a Cyan
+#         title. Emails keep their icons; the journal gets plain
+#         tags. A download that drops partway is no longer taken
+#         for a finished one. Installing with sudo no longer
+#         leaves ~/atem owned by root, which stopped downloads. A
+#         failed email is reported. Several people can download at
+#         once, and the old file server is really stopped. A
+#         missing fastfetch or speedtest package no longer stops
+#         the install. --update skips packages that aren't
+#         installed
+#   7.2 - cloudflared update audit: Fixed false "updated" message.
+#         The service had no permission for the final "sudo mv",
+#         and the failure was ignored. The sudoers rule now
+#         matches the exact commands used, and --install replaces
+#         an outdated rule instead of skipping it. "updated" is
+#         only reported after re-reading the installed version.
+#         Failures now give the reason, and the leftover download
+#         is deleted. wget: 3 tries, 60s stall limit (was wget's
+#         default 20 tries / 15 min). No limit on total download
+#         time. Tunnel/HTTP logs moved from /tmp to
+#         ~/atem-monitor-js. A manual "sudo --renotify" left
+#         root-owned logs in /tmp that the service could not
+#         delete, which ended the next run before the tunnel and
+#         email. --update: npm runs as the normal user (no
+#         root-owned files), and the service restarts if packages
+#         changed, unless download links are active.
+#   7.1 - monitor.js: scheduled record/stream now checks the ATEM
+#         connection first. If the ATEM is offline or rejects the
+#         command, logs one line instead of a stack trace, emails
+#         an alert, and retries every 10s for 15 minutes
+#         (RETRY_MINUTES in monitor.js). A second email goes out
+#         if a retry works. A late retry never stops a recording
+#         that is already running, even with
+#         FORCE_NEW_RECORDING="true". Added --alert (internal,
+#         used by monitor.js to send those emails). Service:
+#         SuccessExitStatus=143 so a normal stop/reboot (SIGTERM)
+#         is no longer logged as "Failed with result 'exit-code'".
+#   7.0 - --help: replaced box-drawing title with the plain =====
+#         banner used by --status and install output (box broke
+#         alignment as version grew).
+#   6.9 - drivestatus: blank line moved to after the health % line
+#         (smartctl already leaves a blank line before it).
+#   6.8 - Removed --redeploy. Full install (no flag) is fast
+#         enough when packages are already up to date, and
+#         --redeploy was skipping alias setup anyway.
+#   6.7 - drivestatus: strip leading zero from health % using $4+0
+#         arithmetic coercion in awk (e.g. 099 -> 99). Added blank
+#         line before output.
+#   6.6 - drivestatus: back to alias, written via heredoc with
+#         '\'' quoting so the awk single-quoted regex survives
+#         correctly into .bashrc.
+#   6.5 - drivestatus: combine into single smartctl -i -H -A call
+#         so attributes are present for awk to parse. Two separate
+#         calls caused the -A attributes to be suppressed. Health
+#         % now appended after the info/health block.
+#   6.4 - drivestatus function removal now uses BEGIN/END marker
+#         comments so re-deploy reliably removes the previous
+#         version regardless of whitespace or formatting
+#         differences. Python used for multi-line block removal.
+#   6.3 - drivestatus rewritten as a shell function in .bashrc
+#         instead of an alias to avoid quoting conflicts between
+#         the alias single-quotes and awk's single-quoted regex.
+#         Health % output unchanged.
+#   6.2 - drivestatus alias now includes SSD health %
+#         (Wear_Leveling_Count / Media_Wearout_Indicator /
+#         Percent_Lifetime_Remain / SSD_Life_Left). Added
+#         _cleanup_old_recordings(): after each successful copy,
+#         checks disk usage on the atem partition; if >90%,
+#         removes oldest date-grouped recording sets (all files
+#         matching YYYY-MMDD-*) one batch at a time until usage is
+#         <=90% or only the current run's files remain. Logs each
+#         deletion and warns if disk is still full after
+#         exhausting old recordings.
+#   6.1 - _tunnel_and_notify: rm -f log files at start of function
+#         to prevent "Permission denied" errors when a prior run
+#         was killed mid-way (e.g. SSH broken pipe) leaving
+#         root-owned /tmp log files behind. Also use $HTTPD_LOG
+#         variable consistently instead of hardcoded path.
+#   6.0 - _cf_download_binary: show wget progress bar when running
+#         interactively (stdout is a terminal), silent when
+#         running from service. Tunnel retry message now says "no
+#         URL returned within 30s" to distinguish a timeout from a
+#         cloudflared crash.
+#   5.9 - Fixed tunnel URL parsing: clear CF log before each
+#         attempt (prevents stale URL bleed-through on retry),
+#         broaden subdomain regex to allow dots (Cloudflare now
+#         uses multi-part subdomains), explicitly exclude
+#         api.trycloudflare.com which is the API endpoint not a
+#         tunnel URL.
+#   5.8 - Removed version number from systemd service description
+#         to avoid stale version showing in systemctl status after
+#         updates.
+#   5.7 - Simplified _cf_download_binary() to use wget only
+#         (dropped curl fallback). wget is installed by default on
+#         all Debian systems; curl is not guaranteed.
+#   5.6 - Added _cf_download_binary() helper for safe atomic
+#         cloudflared replacement. Downloads to temp file,
+#         verifies with --version, then sudo mv into place.
+#         Existing binary is never touched until new one passes
+#         verification. Wired into all three download sites:
+#         cmd_install, cmd_update, and _cf_download() inside
+#         _tunnel_and_notify().
+#   5.5 - Renamed --update to --redeploy (re- prefix matches
+#         --renotify convention). Added --update: checks and
+#         updates apt packages (nodejs, npm, lftp, swaks, ffmpeg,
+#         fastfetch, smartmontools, speedtest), cloudflared
+#         binary, and npm packages in atem-monitor-js.
+#   5.4 - Unified installer and control script into a single
+#         atem-agent.sh. cmd_* function pattern with case
+#         dispatcher (emailprint.sh style). Added --update flag:
+#         re-deploys JS + service without apt installs. Added
+#         --status flag: shows service status, recent logs, config
+#         summary. --install (or no flag) runs full install. --run
+#         is the normal pipeline (replaces running the script with
+#         no flag from the old control script). monitor.js now
+#         calls atem-agent.sh --run on recording stop.
+#   5.3 - Removed warning icon from "Links are active" line.
+#         Reverted 5.2 To: header change - Gmail BCC warning is
+#         expected.
+#   5.2 - Added explicit To: header to swaks call (reverted in
+#         5.3).
+#   5.1 - Ookla packagecloud repo removed on re-run (returns 402).
+#         Speedtest now installed via Ookla's direct install
+#         script.
+#   5.0 - add_config_if_missing() - missing config keys are
+#         appended with defaults on re-run. No manual editing
+#         needed for new keys.
+#   4.9 - FORCE_NEW_RECORDING: stops active recording at
+#         RECORD_START_TIME and starts fresh. Keeps sunday school
+#         and sermon separate.
+#   4.8 - Email says "Audio extracted" instead of "Audio saved".
+#         Renamed drivecheck alias to drivestatus.
+#   4.7 - INSTALLER_VERSION constant drives all version strings.
+#   4.6 - Renamed atemcheck alias to atemstatus.
+#   4.5 - Version number in systemd service description.
+#   4.4 - Trailing periods removed from all email log lines.
+#   4.3 - Tunnel URL removed from "Tunnel active" line
+#         (redundant).
+#   4.2 - Removed ff (fastfetch) alias.
+#   4.1 - Renamed checkdrive to drivecheck (reverted: now
+#         drivestatus).
+#   4.0 - Added fastfetch, smartmontools, Ookla speedtest. Added
+#         drivecheck and ff aliases.
+#   3.9 - Renamed aliases to verb-noun: atemcheck, atemlog,
+#         atemrestart. Old names cleaned up on re-run.
+#   3.8 - Managed aliases added to ~/.bashrc.
+#   3.7 - Split log() (journal only) and email_log() (journal +
+#         buffer).
+#   3.6 - Tunnel retries up to 5 times at 30s intervals.
+#         Cloudflared version logging consolidated to one clean
+#         line.
+#   3.5 - /etc/sudoers.d/atem-cloudflared for passwordless binary
+#         updates.
+#   3.4 - Cloudflared binary integrity check. Corrupt binaries
+#         auto-replaced.
+#   3.3 - --renotify flag: skip download, use existing files,
+#         resend email.
+#   3.2 - EMAIL_LINK_AUDIO and EMAIL_LINK_VIDEO config keys.
+#   3.1 - Python HTTP server forces Content-Disposition:
+#         attachment.
+#   3.0 - cloudflared auto-update at tunnel startup.
+#   2.9 - cloudflared installed from GitHub releases (not apt).
+#         Auto-detects arm64/armhf/amd64.
+#   2.8 - DOWNLOAD_DAY accepts comma-separated values.
+#   2.7 - DOWNLOAD_DAY config key. DOWNLOAD_AFTER_HOUR fallback
+#         removed.
+#   2.6 - DOWNLOAD_AFTER_HOUR config key (replaces hardcoded 11
+#         AM).
+#   2.5 - Cloudflare tunnel. Direct M4A and folder links in email.
+#   2.4 - M4A stream copy replaces MP3 re-encoding. Persistent
+#         journal setup.
+#   2.3 - --help flag. ENABLE_AUDIO_EXTRACT config key. ffmpeg
+#         dependency.
+#   2.2 - Initial clean config release. Central atem.config
+#         introduced.
+# ==============================================================
+
 set -e
 
-INSTALLER_VERSION="72"
+# ---- CONFIG --------------------------------------------------
+SCRIPT_VERSION="7.3"
 
-# ==========================================
-# ATEM AGENT (v72)
-# ==========================================
-#
-# WHAT THIS SCRIPT DOES
-# ------------------------------------------
-# This script sets up and controls a fully automated ATEM video switcher
-# monitoring and media pipeline on a Raspberry Pi. Run it once to install;
-# run it again with flags to control, test, or update the system.
-#
-# Once installed, a systemd service keeps monitor.js running and calls
-# this script (with --run) whenever the ATEM stops recording. The full
-# pipeline then runs:
-#
-#   1. AUTO-RECORD   — Triggers ATEM recording to start at a configured
-#                      time on configured day(s).
-#
-#   2. AUTO-STREAM   — Triggers ATEM streaming to start at a configured
-#                      time on configured day(s).
-#
-#                      If the ATEM is offline at either start time, an alert
-#                      is emailed and the start is retried for 15 minutes.
-#
-#   3. DOWNLOAD      — Downloads the latest MP4 files from the ATEM's
-#                      built-in FTP server when recording stops. Protected
-#                      by day-of-week and time-of-day guards to prevent
-#                      accidental downloads from test recordings.
-#
-#   4. AUDIO EXTRACT — Extracts the AAC audio track from downloaded MP4
-#                      files as M4A using ffmpeg stream copy (no
-#                      re-encoding — fast and lossless).
-#
-#   5. TUNNEL        — Starts a Cloudflare quick tunnel serving the atem/
-#                      folder for remote file access without port forwarding.
-#                      Self-updates cloudflared before starting. Retries up
-#                      to 5 times if Cloudflare's API is briefly unavailable.
-#
-#   6. EMAIL         — Sends a notification email via SMTP (swaks) when
-#                      the pipeline completes, with download links for
-#                      audio and/or video files and a folder browse link.
-#
-# SAFE TO RE-RUN
-# ------------------------------------------
-# Running --install (or no flag, which is equivalent) over an existing
-# install updates scripts and the service without touching your atem.config
-# credentials or settings. Any config keys added in newer versions are
-# automatically appended with their defaults if missing.
-#
-# DOWNLOAD_DAY and DOWNLOAD_AFTER_HOUR are required and will error
-# loudly if absent (they have no safe default).
-#
-# INSTALLED FILES
-# ------------------------------------------
-#   ~/atem.config              Central config file (credentials,
-#                              schedule, feature toggles)
-#   ~/atem-agent.sh            This script (download, extract, tunnel,
-#                              email pipeline + installer)
-#   ~/atem-monitor-js/         Node.js project directory
-#     monitor.js               Watchdog — connects to ATEM, detects
-#                              recording state changes, runs scheduler
-#                              for auto-record/stream
-#     trigger.js               One-shot script to send record or stream
-#                              commands to the ATEM
-#     atem-cloudflared.log     Tunnel log from the latest run
-#     atem-httpd.log           File server log from the latest run
-#   ~/atem/                    Download destination for MP4 and M4A files
-#   /etc/systemd/system/
-#     atem-monitor.service     systemd service keeping monitor.js running
-#   /etc/sudoers.d/
-#     atem-cloudflared         Passwordless sudo for cloudflared updates
-#   /etc/systemd/journald.conf.d/
-#     50-persistent.conf       Persistent journal logging
-#
-# SHELL ALIASES (added to ~/.bashrc)
-# ------------------------------------------
-#   atemstatus   sudo systemctl status atem-monitor --no-pager -l
-#   atemlog      journalctl -u atem-monitor --no-pager
-#   atemrestart  sudo systemctl restart atem-monitor
-#   drivestatus  smartctl -i -H -A combined, with SSD health % appended
-#
-# SYSTEM TOOLS INSTALLED
-# ------------------------------------------
-#   nodejs, npm      Required for monitor.js and trigger.js
-#   lftp             FTP client for downloading from ATEM
-#   swaks            SMTP client for sending notification emails
-#   ffmpeg           Audio extraction (M4A stream copy)
-#   cloudflared      Cloudflare tunnel binary (direct from GitHub releases)
-#   fastfetch        System info display
-#   smartmontools    Drive health monitoring (smartctl)
-#   speedtest        Ookla CLI speedtest
-#
-# USAGE
-# ------------------------------------------
-#   atem-agent.sh [FLAG]
-#
-#   (no flag) or --install
-#              Full install: dependencies, JS files, config, service.
-#              Safe to re-run — preserves existing config.
-#
-#   --update   Check and update installed components: apt packages
-#              (nodejs, npm, lftp, swaks, ffmpeg, fastfetch,
-#              smartmontools, speedtest), cloudflared binary, and
-#              npm packages in atem-monitor-js.
-#
-#   --status   Show service status, recent logs, and a config summary.
-#
-#   --run      Normal pipeline: download, extract, tunnel, email.
-#              Day/time guards apply. Called by monitor.js on recording stop.
-#
-#   --on-demand
-#              Bypass day/time guards. Run full pipeline immediately.
-#
-#   --renotify [DATE]
-#              Skip download/extraction. Find existing files in ~/atem/
-#              matching today's date (or optional DATE: YYYY-MMDD),
-#              start a fresh tunnel, resend email.
-#
-#   --test-email
-#              Send a test email using current SMTP settings.
-#
-#   --test-record
-#              Connect to ATEM and trigger START RECORDING.
-#
-#   --test-stream
-#              Connect to ATEM and trigger START STREAMING.
-#
-#   --alert SUBJECT BODY
-#              Internal. Used by monitor.js to email an alert when a
-#              scheduled record/stream fails or starts late.
-#
-#   --help, -h Full usage guide.
-#
-# CONFIG FILE REFERENCE (~/atem.config)
-# ------------------------------------------
-#   CONNECTION:
-#     ATEM_IP              IP address of the ATEM switcher
-#     ATEM_SOURCE_DIR      FTP directory on the ATEM to download from
-#
-#   SCHEDULE:
-#     ENABLE_AUTO_RECORD   true/false — auto-start ATEM recording
-#     RECORD_START_TIME    HH:MM (24h) — when to start recording
-#     FORCE_NEW_RECORDING  true/false — if recording is already active
-#                          at RECORD_START_TIME, stop it, wait 10s,
-#                          then start a fresh one
-#     ENABLE_AUTO_STREAM   true/false — auto-start ATEM streaming
-#     STREAM_START_TIME    HH:MM (24h) — when to start streaming
-#
-#   DOWNLOAD:
-#     ENABLE_DOWNLOAD      true/false — enable FTP download
-#     DOWNLOAD_DAY         Day(s) to allow downloads. 1=Mon...7=Sun
-#                          Comma-separated for multiple: "3,7"
-#     DOWNLOAD_AFTER_HOUR  Only download if recording stops at or after
-#                          this hour (24h). Required — no default.
-#
-#   AUDIO:
-#     ENABLE_AUDIO_EXTRACT true/false — extract M4A from MP4s
-#
-#   TUNNEL:
-#     ENABLE_TUNNEL        true/false — start Cloudflare tunnel
-#     EMAIL_LINK_AUDIO     true/false — include M4A links in email
-#     EMAIL_LINK_VIDEO     true/false — include MP4 links in email
-#
-#   EMAIL:
-#     ENABLE_EMAIL         true/false — send notification emails
-#     SMTP_SERVER          SMTP server hostname
-#     SMTP_PORT            SMTP port (typically 587)
-#     SMTP_USER            SMTP auth username
-#     SMTP_PASS            SMTP auth password (use app password)
-#     EMAIL_FROM           Sender address
-#     EMAIL_FROM_NAME      Sender display name (optional)
-#     EMAIL_TO             Recipient(s), comma-separated
-#     EMAIL_SUBJECT_PREFIX Prefix added to all email subjects
-#
-# LOGGING
-# ------------------------------------------
-# The service logs to the systemd journal. Two logging functions:
-#   log()        Writes to journal only (internal plumbing detail)
-#   email_log()  Writes to journal AND the email body buffer
-#
-# TROUBLESHOOTING
-# ------------------------------------------
-# "Auto-Record FAILED" / "Auto-Stream FAILED" email:
-#   → ATEM was offline or rejected the command at the scheduled time.
-#     Check ATEM power/network: ping <ATEM_IP>. If it comes back within
-#     15 minutes it starts by itself; after that use --test-record or
-#     --test-stream, or start it on the ATEM.
-#
-# Tunnel URL not detected in email:
-#   → Retries up to 5 times at 30s intervals.
-#     If all fail, use --renotify once Cloudflare recovers.
-#
-# cloudflared update fails from service:
-#   → The email/log line gives the reason. "no permission to install" means
-#     /etc/sudoers.d/atem-cloudflared is missing or outdated: re-run --install.
-#
-# Download skipped (not right day / before hour):
-#   → Check DOWNLOAD_DAY and DOWNLOAD_AFTER_HOUR in atem.config.
-#     Use --on-demand to bypass guards for testing.
-#
-# No files found on ATEM FTP:
-#   → Verify ATEM_SOURCE_DIR. Test: lftp ftp://anonymous:@<ATEM_IP>
-#
-# Email not sending:
-#   → Run --test-email to isolate SMTP. Use app password for Gmail.
-#
-# Journal logs not persisting:
-#   → Check /etc/systemd/journald.conf.d/50-persistent.conf
-#     Reboot required after first install for this to take effect.
-#
-# CHANGELOG
-# ------------------------------------------
-# v72 - cloudflared update audit:
-#       - Fixed false "updated" message. The service had no permission for the
-#         final "sudo mv", and the failure was ignored. The sudoers rule now
-#         matches the exact commands used, and --install replaces an outdated
-#         rule instead of skipping it.
-#       - "updated" is only reported after re-reading the installed version.
-#         Failures now give the reason, and the leftover download is deleted.
-#       - wget: 3 tries, 60s stall limit (was wget's default 20 tries / 15 min).
-#         No limit on total download time.
-#       Tunnel/HTTP logs moved from /tmp to ~/atem-monitor-js. A manual
-#       "sudo --renotify" left root-owned logs in /tmp that the service could
-#       not delete, which ended the next run before the tunnel and email.
-#       --update: npm runs as the normal user (no root-owned files), and the
-#       service restarts if packages changed, unless download links are active.
-#
-# v71 - monitor.js: scheduled record/stream now checks the ATEM connection first.
-#       If the ATEM is offline or rejects the command, logs one line instead of
-#       a stack trace, emails an alert, and retries every 10s for 15 minutes
-#       (RETRY_MINUTES in monitor.js). A second email goes out if a retry works.
-#       A late retry never stops a recording that is already running, even with
-#       FORCE_NEW_RECORDING="true".
-#       Added --alert (internal, used by monitor.js to send those emails).
-#       Service: SuccessExitStatus=143 so a normal stop/reboot (SIGTERM) is no
-#       longer logged as "Failed with result 'exit-code'".
-#
-# v70 - --help: replaced box-drawing title with the plain ===== banner used
-#       by --status and install output (box broke alignment as version grew).
-#
-# v69 - drivestatus: blank line moved to after the health % line (smartctl
-#       already leaves a blank line before it).
-#
-# v68 - Removed --redeploy. Full install (no flag) is fast enough when packages
-#       are already up to date, and --redeploy was skipping alias setup anyway.
-#
-# v67 - drivestatus: strip leading zero from health % using $4+0 arithmetic
-#       coercion in awk (e.g. 099 -> 99). Added blank line before output.
-#
-# v66 - drivestatus: back to alias, written via heredoc with '\'' quoting so the
-#       awk single-quoted regex survives correctly into .bashrc.
-#
-# v65 - drivestatus: combine into single smartctl -i -H -A call so attributes
-#       are present for awk to parse. Two separate calls caused the -A attributes
-#       to be suppressed. Health % now appended after the info/health block.
-#
-# v64 - drivestatus function removal now uses BEGIN/END marker comments so
-#       re-deploy reliably removes the previous version regardless of whitespace
-#       or formatting differences. Python used for multi-line block removal.
-#
-# v63 - drivestatus rewritten as a shell function in .bashrc instead of an alias
-#       to avoid quoting conflicts between the alias single-quotes and awk's
-#       single-quoted regex. Health % output unchanged.
-#
-# v62 - drivestatus alias now includes SSD health % (Wear_Leveling_Count /
-#       Media_Wearout_Indicator / Percent_Lifetime_Remain / SSD_Life_Left).
-#       Added _cleanup_old_recordings(): after each successful copy, checks disk
-#       usage on the atem partition; if >90%, removes oldest date-grouped
-#       recording sets (all files matching YYYY-MMDD-*) one batch at a time
-#       until usage is ≤90% or only the current run's files remain. Logs each
-#       deletion and warns if disk is still full after exhausting old recordings.
-#
-# v61 - _tunnel_and_notify: rm -f log files at start of function to prevent
-#       "Permission denied" errors when a prior run was killed mid-way (e.g.
-#       SSH broken pipe) leaving root-owned /tmp log files behind.
-#       Also use $HTTPD_LOG variable consistently instead of hardcoded path.
-#
-# v60 - _cf_download_binary: show wget progress bar when running interactively
-#       (stdout is a terminal), silent when running from service.
-#       Tunnel retry message now says "no URL returned within 30s" to distinguish
-#       a timeout from a cloudflared crash.
-#
-# v59 - Fixed tunnel URL parsing: clear CF log before each attempt (prevents stale
-#       URL bleed-through on retry), broaden subdomain regex to allow dots
-#       (Cloudflare now uses multi-part subdomains), explicitly exclude
-#       api.trycloudflare.com which is the API endpoint not a tunnel URL.
-#
-# v58 - Removed version number from systemd service description to avoid stale
-#       version showing in systemctl status after updates.
-#
-# v57 - Simplified _cf_download_binary() to use wget only (dropped curl fallback).
-#       wget is installed by default on all Debian systems; curl is not guaranteed.
-#
-# v56 - Added _cf_download_binary() helper for safe atomic cloudflared replacement.
-#       Downloads to temp file, verifies with --version, then sudo mv into place.
-#       Existing binary is never touched until new one passes verification.
-#       Wired into all three download sites: cmd_install, cmd_update, and
-#       _cf_download() inside _tunnel_and_notify().
-#
-# v55 - Renamed --update to --redeploy (re- prefix matches --renotify convention).
-#       Added --update: checks and updates apt packages (nodejs, npm, lftp, swaks,
-#       ffmpeg, fastfetch, smartmontools, speedtest), cloudflared binary, and
-#       npm packages in atem-monitor-js.
-#
-# v54 - Unified installer and control script into a single atem-agent.sh.
-#       cmd_* function pattern with case dispatcher (emailprint.sh style).
-#       Added --update flag: re-deploys JS + service without apt installs.
-#       Added --status flag: shows service status, recent logs, config summary.
-#       --install (or no flag) runs full install. --run is the normal pipeline
-#       (replaces running the script with no flag from the old control script).
-#       monitor.js now calls atem-agent.sh --run on recording stop.
-#
-# v53 - Removed warning icon from "Links are active" line.
-#       Reverted v52 To: header change — Gmail BCC warning is expected.
-#
-# v52 - Added explicit To: header to swaks call (reverted in v53).
-#
-# v51 - Ookla packagecloud repo removed on re-run (returns 402).
-#       Speedtest now installed via Ookla's direct install script.
-#
-# v50 - add_config_if_missing() — missing config keys are appended with
-#       defaults on re-run. No manual editing needed for new keys.
-#
-# v49 - FORCE_NEW_RECORDING: stops active recording at RECORD_START_TIME
-#       and starts fresh. Keeps sunday school and sermon separate.
-#
-# v48 - Email says "Audio extracted" instead of "Audio saved".
-#       Renamed drivecheck alias to drivestatus.
-#
-# v47 - INSTALLER_VERSION constant drives all version strings.
-#
-# v46 - Renamed atemcheck alias to atemstatus.
-#
-# v45 - Version number in systemd service description.
-#
-# v44 - Trailing periods removed from all email log lines.
-#
-# v43 - Tunnel URL removed from "Tunnel active" line (redundant).
-#
-# v42 - Removed ff (fastfetch) alias.
-#
-# v41 - Renamed checkdrive to drivecheck (reverted: now drivestatus).
-#
-# v40 - Added fastfetch, smartmontools, Ookla speedtest.
-#       Added drivecheck and ff aliases.
-#
-# v39 - Renamed aliases to verb-noun: atemcheck, atemlog, atemrestart.
-#       Old names cleaned up on re-run.
-#
-# v38 - Managed aliases added to ~/.bashrc.
-#
-# v37 - Split log() (journal only) and email_log() (journal + buffer).
-#
-# v36 - Tunnel retries up to 5 times at 30s intervals.
-#       Cloudflared version logging consolidated to one clean line.
-#
-# v35 - /etc/sudoers.d/atem-cloudflared for passwordless binary updates.
-#
-# v34 - Cloudflared binary integrity check. Corrupt binaries auto-replaced.
-#
-# v33 - --renotify flag: skip download, use existing files, resend email.
-#
-# v32 - EMAIL_LINK_AUDIO and EMAIL_LINK_VIDEO config keys.
-#
-# v31 - Python HTTP server forces Content-Disposition: attachment.
-#
-# v30 - cloudflared auto-update at tunnel startup.
-#
-# v29 - cloudflared installed from GitHub releases (not apt).
-#       Auto-detects arm64/armhf/amd64.
-#
-# v28 - DOWNLOAD_DAY accepts comma-separated values.
-#
-# v27 - DOWNLOAD_DAY config key. DOWNLOAD_AFTER_HOUR fallback removed.
-#
-# v26 - DOWNLOAD_AFTER_HOUR config key (replaces hardcoded 11 AM).
-#
-# v25 - Cloudflare tunnel. Direct M4A and folder links in email.
-#
-# v24 - M4A stream copy replaces MP3 re-encoding. Persistent journal setup.
-#
-# v23 - --help flag. ENABLE_AUDIO_EXTRACT config key. ffmpeg dependency.
-#
-# v22 - Initial clean config release. Central atem.config introduced.
-#
-# ==========================================
+# Default ATEM connection values (used only when creating a fresh config)
+DEFAULT_ATEM_IP="10.1.0.40"
+DEFAULT_ATEM_SOURCE_DIR="CPC"
+# --------------------------------------------------------------
 
-# ==========================================
-# SHARED STATE
-# ==========================================
+# ---- Output --------------------------------------------------
+RESET=$'\033[0m'; BOLD=$'\033[1m'; DIM=$'\033[2m'
+CYAN=$'\033[0;96m'; GREEN=$'\033[0;32m'; YELLOW=$'\033[1;33m'; RED=$'\033[0;31m'
+DARKCYAN=$'\033[38;5;32m'   # fixed color; some themes make cyan and bright cyan identical
+# No colors in the journal; journalctl cannot show them
+[[ -t 1 ]] || { RESET=''; BOLD=''; DIM=''; CYAN=''; GREEN=''; YELLOW=''; RED=''; DARKCYAN=''; }
 
+ok()   { echo "${GREEN}[+]${RESET} $*"; }
+info() { echo "${CYAN}[*]${RESET} $*"; }
+warn() { echo "${YELLOW}[!]${RESET} $*"; }
+# Not to stderr: monitor.js only passes stdout on to the journal
+err()  { echo "${RED}[x]${RESET} $*"; }
+
+rule() { echo "${DARKCYAN}------------------------------------------------------------${RESET}"; }
+section() {
+  local BAR="============================================================"
+  echo
+  echo "${DARKCYAN}${BAR}${RESET}"
+  echo "${CYAN}$1${RESET}"
+  echo "${DARKCYAN}${BAR}${RESET}"
+}
+
+# Heading for a step or a block of output
+header() { echo; echo "${CYAN}$*${RESET}"; rule; }
+
+# ---- Paths ---------------------------------------------------
 # Capture the script's real path immediately (before any cd changes the working dir)
 SCRIPT_REAL_PATH="$(readlink -f "$0")"
 
@@ -411,21 +318,14 @@ CONFIG_FILE="$HOME_DIR/atem.config"
 SERVICE_FILE="/etc/systemd/system/atem-monitor.service"
 LOCAL_DEST_DIR="$HOME_DIR/atem"
 
-# Default ATEM connection values (used only when creating a fresh config)
-DEFAULT_ATEM_IP="10.1.0.40"
-DEFAULT_ATEM_SOURCE_DIR="CPC"
-
-# ==========================================
-# SHARED HELPERS
-# ==========================================
-
+# ---- Shared helpers ------------------------------------------
 # Load config into current environment
 load_config() {
     if [ -f "$CONFIG_FILE" ]; then
         # shellcheck disable=SC1090
         source "$CONFIG_FILE"
     else
-        echo "❌ Config not found at $CONFIG_FILE"
+        err "Config not found at $CONFIG_FILE"
         exit 1
     fi
 }
@@ -433,18 +333,19 @@ load_config() {
 # Log buffer for email body construction
 LOG_BUFFER=""
 
-# journal only — does NOT appear in email
-log() { echo "$1"; }
-
-# journal + email buffer
-email_log() { echo "$1"; LOG_BUFFER+="${1}\n"; }
+# email_log KIND ICON TEXT - to the journal and to the email. The icon only
+# goes in the email; the journal gets the usual tag. KIND: ok info warn err.
+email_log() {
+    "$1" "$3"
+    LOG_BUFFER+="$2$3\n"
+}
 
 send_notification() {
-    if [ "${ENABLE_EMAIL:-}" != "true" ]; then echo "📧 Email Disabled."; return; fi
+    if [ "${ENABLE_EMAIL:-}" != "true" ]; then info "Email Disabled."; return; fi
     local STATUS="$1"
     local BODY="${2:-$LOG_BUFFER}"
 
-    if [[ "${SMTP_USER:-}" == *"your_email"* ]]; then echo "⚠️ Email not configured."; return; fi
+    if [[ "${SMTP_USER:-}" == *"your_email"* ]]; then warn "Email not configured."; return; fi
 
     if [[ -n "${EMAIL_FROM_NAME:-}" ]]; then
         FROM_HEADER="From: $EMAIL_FROM_NAME <$EMAIL_FROM>"
@@ -452,20 +353,26 @@ send_notification() {
         FROM_HEADER="From: ${EMAIL_FROM:-}"
     fi
 
-    echo "📧 Sending Email ($STATUS)..."
-    swaks --to "$EMAIL_TO" \
+    info "Sending Email ($STATUS)..."
+    # Tested directly: under set -e a failed send used to end the script here,
+    # before it could say so
+    if swaks --to "$EMAIL_TO" \
           --from "${EMAIL_FROM:-}" \
           --header "$FROM_HEADER" \
           --server "${SMTP_SERVER:-}" --port "${SMTP_PORT:-587}" \
           --auth LOGIN --auth-user "${SMTP_USER:-}" --auth-password "${SMTP_PASS:-}" --tls \
           --header "Subject: ${EMAIL_SUBJECT_PREFIX:-[ATEM-Pi]} $STATUS" \
           --body "$BODY" \
-          --hide-all
-
-    if [ $? -eq 0 ]; then echo "✅ Email Sent."; else echo "❌ Email Failed."; fi
+          --hide-all; then
+        ok "Email sent."
+    else
+        err "Email failed."
+        return 1
+    fi
 }
 
-die() { email_log "❌ FATAL: $1"; send_notification "FAILED" "$LOG_BUFFER"; exit 1; }
+# Stops the run and emails what happened so far
+die() { email_log err "❌ " "FATAL: $1"; send_notification "FAILED" "$LOG_BUFFER" || true; exit 1; }
 
 # add_config_if_missing KEY DEFAULT COMMENT
 # Appends a key=value line (with optional comment) only if the key is absent.
@@ -477,7 +384,7 @@ add_config_if_missing() {
         echo "" >> "$CONFIG_FILE"
         [[ -n "$COMMENT" ]] && echo "# ${COMMENT}" >> "$CONFIG_FILE"
         echo "${KEY}=\"${DEFAULT}\"" >> "$CONFIG_FILE"
-        echo ">>> Added missing config key: ${KEY}=\"${DEFAULT}\""
+        info "Added missing config key: ${KEY}=\"${DEFAULT}\""
     fi
 }
 
@@ -506,7 +413,7 @@ _cf_version() {
 
 # _cf_download_binary URL
 # Downloads cloudflared to a temp file, verifies it, then swaps it into place.
-# The existing binary is never touched until the new one passes verification —
+# The existing binary is never touched until the new one passes verification -
 # a failed or corrupt download leaves the old one intact. Returns 0 only if the
 # downloaded version is really the one installed. Sets CF_ERROR on failure.
 _cf_download_binary() {
@@ -514,7 +421,7 @@ _cf_download_binary() {
     CF_ERROR=""
     rm -f "$CF_STAGED"
 
-    log "⬇️  Downloading cloudflared binary..."
+    info "Downloading cloudflared binary..."
 
     # --timeout only limits stalls; a slow but moving download can take hours
     if [ -t 1 ]; then WGET_OPTS+=(--show-progress); fi
@@ -550,116 +457,119 @@ _cf_download_binary() {
     return 0
 }
 
-# ==========================================
-# cmd_install — full install / re-install
-# ==========================================
+# ---- cmd_install ---------------------------------------------
+# Full install / re-install
 cmd_install() {
     if [ "$CURRENT_USER" == "root" ]; then
-        echo "❌ ERROR: Run as normal user (e.g. edgeadmin), not root."
+        err "Run as normal user (e.g. edgeadmin), not root."
         exit 1
     fi
 
-    echo ">>> Starting Installation for user: $CURRENT_USER (v${INSTALLER_VERSION})"
+    section "ATEM AGENT SETUP V${SCRIPT_VERSION}"
+    info "Installing for user $CURRENT_USER"
 
-    # --- APT DEPENDENCIES ---
+    # apt packages
     sudo apt update
     sudo apt install -y nodejs npm lftp swaks ffmpeg
 
-    # --- fastfetch ---
+    # fastfetch
     if command -v fastfetch >/dev/null 2>&1; then
-        echo ">>> fastfetch already installed."
+        info "fastfetch already installed."
     else
-        echo ">>> Installing fastfetch..."
-        sudo apt install -y fastfetch
+        info "Installing fastfetch..."
+        sudo apt install -y fastfetch || warn "fastfetch is not available here. Continuing without it."
     fi
 
-    # --- smartmontools ---
+    # smartmontools
     if command -v smartctl >/dev/null 2>&1; then
-        echo ">>> smartmontools already installed."
+        info "smartmontools already installed."
     else
-        echo ">>> Installing smartmontools..."
-        sudo apt install -y smartmontools
+        info "Installing smartmontools..."
+        sudo apt install -y smartmontools || warn "smartmontools could not be installed. Continuing without it."
     fi
 
-    # --- Ookla Speedtest ---
+    # Ookla Speedtest
     # Remove the old packagecloud repo if present (returns 402 Payment Required)
     for REPO_FILE in "/etc/apt/sources.list.d/ookla_speedtest-cli.list" \
                      "/etc/apt/sources.list.d/speedtest.list"; do
         if [ -f "$REPO_FILE" ]; then
-            echo ">>> Removing broken Ookla packagecloud repo: $REPO_FILE"
+            info "Removing broken Ookla packagecloud repo: $REPO_FILE"
             sudo rm -f "$REPO_FILE"
             sudo apt-get update -qq
         fi
     done
 
     if command -v speedtest >/dev/null 2>&1; then
-        echo ">>> Ookla speedtest already installed."
+        info "Ookla speedtest already installed."
     else
-        echo ">>> Installing Ookla speedtest (direct install script)..."
-        curl -s https://install.speedtest.net/app/cli/install.deb.sh | sudo bash
-        sudo apt-get install -y speedtest
+        info "Installing Ookla speedtest (direct install script)..."
+        curl -s https://install.speedtest.net/app/cli/install.deb.sh | sudo bash || true
+        sudo apt-get install -y speedtest || warn "speedtest could not be installed. Continuing without it."
     fi
 
-    # --- cloudflared ---
+    # cloudflared
     if command -v cloudflared >/dev/null 2>&1; then
-        echo ">>> cloudflared already installed: $(cloudflared --version 2>&1 | head -1)"
+        info "cloudflared already installed: $(cloudflared --version 2>&1 | head -1)"
     else
         local CF_ARCH CF_URL
         CF_ARCH=$(_cf_arch)
         CF_URL="https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${CF_ARCH}"
-        echo ">>> Installing cloudflared for ${CF_ARCH}..."
+        info "Installing cloudflared for ${CF_ARCH}..."
         if _cf_download_binary "$CF_URL"; then
-            echo ">>> cloudflared installed: $(cloudflared --version 2>&1 | head -1)"
+            info "cloudflared installed: $(cloudflared --version 2>&1 | head -1)"
         else
-            echo ">>> ❌ cloudflared install failed (${CF_ERROR}) — continuing without it"
+            err "cloudflared install failed (${CF_ERROR}) - continuing without it"
         fi
     fi
 
-    # --- sudoers rule for passwordless cloudflared update ---
+    # sudoers rule for passwordless cloudflared update
     local SUDOERS_FILE="/etc/sudoers.d/atem-cloudflared"
     local SUDOERS_RULE="${CURRENT_USER} ALL=(root) NOPASSWD: /usr/bin/install -m 755 -o root -g root ${CF_STAGED} ${CF_BIN}.new, /usr/bin/mv -f ${CF_BIN}.new ${CF_BIN}"
     if [ "$(sudo cat "$SUDOERS_FILE" 2>/dev/null || true)" = "$SUDOERS_RULE" ]; then
-        echo ">>> Sudoers rule for cloudflared is current. Skipping."
+        info "Sudoers rule for cloudflared is current. Skipping."
     else
-        echo ">>> Writing sudoers rule for passwordless cloudflared update..."
+        info "Writing sudoers rule for passwordless cloudflared update..."
         # Validate a copy first so a bad rule never reaches /etc/sudoers.d
         local SUDOERS_TMP
         SUDOERS_TMP=$(mktemp)
         echo "$SUDOERS_RULE" > "$SUDOERS_TMP"
         if sudo visudo -cf "$SUDOERS_TMP" >/dev/null 2>&1; then
             sudo install -m 440 -o root -g root "$SUDOERS_TMP" "$SUDOERS_FILE"
-            echo ">>> Sudoers rule written: $SUDOERS_FILE"
+            info "Sudoers rule written: $SUDOERS_FILE"
         else
-            echo "❌ Sudoers rule failed validation — not installed. cloudflared will not self-update."
+            err "Sudoers rule failed validation - not installed. cloudflared will not self-update."
         fi
         rm -f "$SUDOERS_TMP"
     fi
 
-    # --- Persistent journal ---
+    # Persistent journal
     local JOURNAL_CONF_DIR="/etc/systemd/journald.conf.d"
     local JOURNAL_CONF_FILE="$JOURNAL_CONF_DIR/50-persistent.conf"
     local JOURNAL_NEEDS_REBOOT=false
 
-    echo ">>> Checking systemd journal persistence..."
+    info "Checking systemd journal persistence..."
     if grep -qs "Storage=persistent" "$JOURNAL_CONF_FILE" 2>/dev/null; then
-        echo ">>> Persistent journal already configured. Skipping."
+        info "Persistent journal already configured. Skipping."
     else
-        echo ">>> Configuring persistent journal logging..."
+        info "Configuring persistent journal logging..."
         sudo mkdir -p "$JOURNAL_CONF_DIR"
         sudo bash -c "cat > $JOURNAL_CONF_FILE" <<EOF
 [Journal]
 Storage=persistent
 SystemMaxUse=200M
 EOF
-        echo ">>> Persistent journal configured."
+        info "Persistent journal configured."
         JOURNAL_NEEDS_REBOOT=true
     fi
 
-    # --- Directories ---
+    # Directories
     mkdir -p "$PROJECT_DIR"
     mkdir -p "$LOCAL_DEST_DIR"
+    # Under sudo this folder was left owned by root, so the service could not
+    # save recordings into it
+    sudo chown "$CURRENT_USER:$CURRENT_USER" "$LOCAL_DEST_DIR"
 
-    # --- Node project ---
+    # Node project
     cd "$PROJECT_DIR"
     if [ ! -f "package.json" ]; then npm init -y; fi
     npm install atem-connection dotenv
@@ -669,75 +579,66 @@ EOF
     _setup_aliases
     _deploy_service
 
-    echo "================================================="
-    echo "✅ INSTALLED v${INSTALLER_VERSION}"
-    echo "   Run 'source ~/.bashrc' to activate aliases"
-    echo "   Use 'atem-agent.sh --help' to see all commands"
-    echo "================================================="
+    echo
+    ok "Installed. (pi-atem-agent v${SCRIPT_VERSION})"
+    info "Run 'source ~/.bashrc' to activate the aliases."
+    info "Use 'atem-agent.sh --help' to see all commands."
 
     if [ "$JOURNAL_NEEDS_REBOOT" = true ]; then
-        echo ""
-        echo "⚠️  REBOOT REQUIRED"
-        echo "   Persistent journal logging was just configured."
-        echo "   Logs will not persist across reboots until you reboot."
-        echo ""
-        read -r -p "   Reboot now? [y/N]: " REBOOT_CONFIRM
+        echo
+        warn "Reboot required: logs are not kept across reboots until then."
+        read -r -p "Reboot now? [y/N] " REBOOT_CONFIRM
         if [[ "$REBOOT_CONFIRM" =~ ^[Yy]$ ]]; then
-            echo ">>> Rebooting..."
+            info "Rebooting..."
             sudo reboot
         else
-            echo ">>> Skipping reboot. Remember to reboot before expecting persistent logs."
+            info "Skipping reboot. Remember to reboot before expecting persistent logs."
         fi
     fi
 }
 
-# ==========================================
-# ==========================================
-# cmd_update — check and update components
-# ==========================================
+# ---- cmd_update ----------------------------------------------
+# Check and update components
 cmd_update() {
     if [ "$CURRENT_USER" == "root" ]; then
-        echo "❌ ERROR: Run as normal user (e.g. edgeadmin), not root."
+        err "Run as normal user (e.g. edgeadmin), not root."
         exit 1
     fi
 
-    echo "================================================="
-    echo "  ATEM AGENT — COMPONENT UPDATE CHECK"
-    echo "================================================="
+    section "ATEM AGENT UPDATE V${SCRIPT_VERSION}"
 
-    # --- apt packages ---
-    echo ""
-    echo ">>> Checking apt packages..."
+    # apt packages
+    header "Checking apt packages"
     sudo apt update -qq
     local APT_PKGS=(nodejs npm lftp swaks ffmpeg fastfetch smartmontools)
     for PKG in "${APT_PKGS[@]}"; do
-        if apt-cache policy "$PKG" 2>/dev/null | grep -q "Installed:"; then
-            local INSTALLED CANDIDATE
-            INSTALLED=$(apt-cache policy "$PKG" | grep "Installed:" | awk '{print $2}')
+        local INSTALLED CANDIDATE
+        INSTALLED=$(apt-cache policy "$PKG" 2>/dev/null | awk '/Installed:/{print $2}')
+        # apt lists packages that are not installed as "(none)"
+        if [[ -n "$INSTALLED" && "$INSTALLED" != "(none)" ]]; then
             CANDIDATE=$(apt-cache policy "$PKG" | grep "Candidate:" | awk '{print $2}')
             if [ "$INSTALLED" = "$CANDIDATE" ]; then
-                echo "   ✅ $PKG up to date ($INSTALLED)"
+                ok "$PKG up to date ($INSTALLED)"
             else
-                echo "   ⬆️  $PKG $INSTALLED -> $CANDIDATE — upgrading..."
-                sudo apt install -y "$PKG"
+                info "$PKG $INSTALLED -> $CANDIDATE - upgrading..."
+                sudo apt install -y "$PKG" || err "$PKG upgrade failed"
             fi
         else
-            echo "   ⚠️  $PKG not installed (skipping)"
+            warn "$PKG not installed (skipping)"
         fi
     done
 
-    # --- Ookla speedtest (no apt candidate — check binary exists) ---
+    # Ookla speedtest (no apt candidate - check binary exists)
     if command -v speedtest >/dev/null 2>&1; then
-        echo "   ✅ speedtest present ($(speedtest --version 2>&1 | head -1))"
+        ok "speedtest present ($(speedtest --version 2>&1 | head -1))"
     else
-        echo "   ⚠️  speedtest not installed (run --install to add it)"
+        warn "speedtest not installed (run --install to add it)"
     fi
 
-    # --- cloudflared binary ---
-    echo ""
-    echo ">>> Checking cloudflared..."
+    # cloudflared binary
+    header "Checking cloudflared"
     if ! command -v cloudflared >/dev/null 2>&1; then
-        echo "   ⚠️  cloudflared not installed (run --install to add it)"
+        warn "cloudflared not installed (run --install to add it)"
     else
         local CF_BIN_ARCH CF_URL CF_INSTALLED CF_LATEST
         CF_BIN_ARCH=$(_cf_arch)
@@ -747,22 +648,21 @@ cmd_update() {
                     | grep '"tag_name"' | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
 
         if [[ -z "$CF_LATEST" ]]; then
-            echo "   ⚠️  cloudflared v${CF_INSTALLED} (GitHub unreachable — skipping update check)"
+            warn "cloudflared v${CF_INSTALLED} (GitHub unreachable - skipping update check)"
         elif [[ "$CF_INSTALLED" == "$CF_LATEST" ]]; then
-            echo "   ✅ cloudflared up to date v${CF_INSTALLED}"
+            ok "cloudflared up to date v${CF_INSTALLED}"
         else
-            echo "   ⬆️  cloudflared v${CF_INSTALLED} -> v${CF_LATEST} — updating..."
+            info "cloudflared v${CF_INSTALLED} -> v${CF_LATEST} - updating..."
             if _cf_download_binary "$CF_URL"; then
-                echo "   ✅ cloudflared updated to v$(_cf_version)"
+                ok "cloudflared updated to v$(_cf_version)"
             else
-                echo "   ❌ cloudflared update failed (${CF_ERROR}) — still on v${CF_INSTALLED:-unknown}"
+                err "cloudflared update failed (${CF_ERROR}) - still on v${CF_INSTALLED:-unknown}"
             fi
         fi
     fi
 
-    # --- npm packages ---
-    echo ""
-    echo ">>> Checking npm packages in $PROJECT_DIR..."
+    # npm packages
+    header "Checking npm packages in $PROJECT_DIR"
     if [ -f "$PROJECT_DIR/package.json" ]; then
         cd "$PROJECT_DIR"
         # Run as the normal user, even under sudo, so no root-owned files are left
@@ -774,84 +674,70 @@ cmd_update() {
         local NPM_BEFORE NPM_AFTER
         NPM_BEFORE=$(cksum package-lock.json 2>/dev/null || true)
         if ! "${AS_USER[@]}" npm update; then
-            echo "   ❌ npm update failed"
+            err "npm update failed"
         else
             NPM_AFTER=$(cksum package-lock.json 2>/dev/null || true)
             if [ "$NPM_BEFORE" = "$NPM_AFTER" ]; then
-                echo "   ✅ npm packages up to date"
+                ok "npm packages up to date"
             elif pgrep -f "cloudflared tunnel" >/dev/null 2>&1; then
                 # Restarting the service would also stop the tunnel it started
-                echo "   ✅ npm packages updated"
-                echo "   ⚠️  Not restarting the service: download links are active and would stop."
-                echo "      New packages load at the next reboot or atemrestart."
+                ok "npm packages updated"
+                warn "Not restarting the service: download links are active and would stop."
+                info "New packages load at the next reboot or atemrestart."
             else
-                echo "   ✅ npm packages updated — restarting service..."
+                ok "npm packages updated - restarting service..."
                 sudo systemctl restart atem-monitor
             fi
         fi
     else
-        echo "   ⚠️  $PROJECT_DIR/package.json not found (run --install first)"
+        warn "$PROJECT_DIR/package.json not found (run --install first)"
     fi
 
-    echo ""
-    echo "================================================="
-    echo "✅ UPDATE CHECK COMPLETE"
-    echo "================================================="
+    echo
+    ok "Update check complete."
 }
 
-# ==========================================
-# cmd_status — show service status + config
-# ==========================================
+# ---- cmd_status ----------------------------------------------
+# Show service status + config
 cmd_status() {
-    echo "================================================="
-    echo "  ATEM AGENT v${INSTALLER_VERSION} — STATUS"
-    echo "================================================="
-    echo ""
+    section "ATEM AGENT STATUS V${SCRIPT_VERSION}"
 
-    echo "--- Service ---"
+    header "Service"
     sudo systemctl status atem-monitor --no-pager -l 2>/dev/null || true
-    echo ""
-
-    echo "--- Recent Logs (last 20 lines) ---"
+    header "Recent Logs (last 20 lines)"
     journalctl -u atem-monitor --no-pager -n 20 2>/dev/null || true
-    echo ""
-
-    echo "--- Config ($CONFIG_FILE) ---"
+    header "Config ($CONFIG_FILE)"
     if [ -f "$CONFIG_FILE" ]; then
         # Show config without SMTP password
         grep -v "^SMTP_PASS=" "$CONFIG_FILE" | grep -v "^#" | grep -v "^$" || true
         echo "  SMTP_PASS=(hidden)"
     else
-        echo "  ❌ Config not found at $CONFIG_FILE"
+        err "Config not found at $CONFIG_FILE"
     fi
-    echo ""
 }
 
-# ==========================================
-# cmd_run — normal pipeline (called by monitor.js)
-# ==========================================
+# ---- cmd_run -------------------------------------------------
+# Normal pipeline (called by monitor.js)
 cmd_run() {
     load_config
     _pipeline_run false
 }
 
-# ==========================================
-# cmd_on_demand — bypass day/time guards
-# ==========================================
+# ---- cmd_on_demand -------------------------------------------
+# Bypass day/time guards
 cmd_on_demand() {
     load_config
-    echo "🛠️ ON-DEMAND MODE ACTIVE: Bypassing time checks."
+    info "ON-DEMAND MODE ACTIVE: Bypassing time checks."
     _pipeline_run true
 }
 
-# ==========================================
-# cmd_renotify — resend email with existing files
-# ==========================================
+# ---- cmd_renotify --------------------------------------------
+# Resend email with existing files
 cmd_renotify() {
     load_config
 
     local RENOTIFY_DATE="${1:-}"
-    echo "🔁 RENOTIFY MODE: Skipping download, using existing files."
+    info "RENOTIFY MODE: Skipping download, using existing files."
 
     local DEST_DIR="$HOME_DIR/atem"
     local -a AUDIO_FILES=()
@@ -864,7 +750,7 @@ cmd_renotify() {
         MATCH_PREFIX=$(date +"%Y-%m%d")
     fi
 
-    log "🔁 Renotify: looking for files matching ${MATCH_PREFIX}* in $DEST_DIR"
+    info "Renotify: looking for files matching ${MATCH_PREFIX}* in $DEST_DIR"
 
     while IFS= read -r f; do
         case "$f" in
@@ -874,58 +760,50 @@ cmd_renotify() {
     done < <(find "$DEST_DIR" -maxdepth 1 -name "${MATCH_PREFIX}*" \( -name "*.mp4" -o -name "*.m4a" \) | sort)
 
     if [ "${#DOWNLOADED_FILES[@]}" -eq 0 ] && [ "${#AUDIO_FILES[@]}" -eq 0 ]; then
-        echo "❌ No files found matching ${MATCH_PREFIX}* in $DEST_DIR"
+        err "No files found matching ${MATCH_PREFIX}* in $DEST_DIR"
         exit 1
     fi
 
-    email_log "📋 Found ${#DOWNLOADED_FILES[@]} video file(s) and ${#AUDIO_FILES[@]} audio file(s)"
+    email_log info "📋 " "Found ${#DOWNLOADED_FILES[@]} video file(s) and ${#AUDIO_FILES[@]} audio file(s)"
 
     _tunnel_and_notify "$DEST_DIR" DOWNLOADED_FILES AUDIO_FILES
 }
 
-# ==========================================
-# cmd_test_email — SMTP smoke test
-# ==========================================
+# ---- cmd_test_email ------------------------------------------
+# SMTP smoke test
 cmd_test_email() {
     load_config
-    echo "🧪 RUNNING EMAIL TEST..."
+    info "RUNNING EMAIL TEST..."
     ENABLE_EMAIL="true"
     send_notification "TEST SUCCESS" "This is a test email.\nSMTP settings are correct!"
 }
 
-# ==========================================
-# cmd_alert SUBJECT BODY — alert email (called by monitor.js)
-# ==========================================
+# ---- cmd_alert -----------------------------------------------
+# SUBJECT BODY: alert email (called by monitor.js)
 cmd_alert() {
     load_config
     send_notification "${1:-ALERT}" "${2:-No details provided.}"
 }
 
-# ==========================================
-# cmd_test_record — trigger ATEM recording
-# ==========================================
+# ---- cmd_test_record -----------------------------------------
+# Trigger ATEM recording
 cmd_test_record() {
-    echo "🧪 TRIGGERING ATEM RECORDING..."
+    info "TRIGGERING ATEM RECORDING..."
     /usr/bin/node "$HOME_DIR/atem-monitor-js/trigger.js" record
 }
 
-# ==========================================
-# cmd_test_stream — trigger ATEM streaming
-# ==========================================
+# ---- cmd_test_stream -----------------------------------------
+# Trigger ATEM streaming
 cmd_test_stream() {
-    echo "🧪 TRIGGERING ATEM STREAM..."
+    info "TRIGGERING ATEM STREAM..."
     /usr/bin/node "$HOME_DIR/atem-monitor-js/trigger.js" stream
 }
 
-# ==========================================
-# cmd_help — usage guide
-# ==========================================
+# ---- cmd_help ------------------------------------------------
+# Usage guide
 cmd_help() {
+    section "ATEM AGENT HELP V${SCRIPT_VERSION}"
     cat <<HELP
-
-=================================================
-  ATEM AGENT v${INSTALLER_VERSION} — HELP
-=================================================
 
 USAGE:
   atem-agent.sh [FLAG] [ARG]
@@ -934,7 +812,7 @@ FLAGS:
   (no flag) or --install
                  Full install: apt dependencies, Node.js packages,
                  JS files, config, sudoers rule, service.
-                 Safe to re-run — preserves existing atem.config.
+                 Safe to re-run - preserves existing atem.config.
 
   --update       Check and update installed components: apt packages
                  (nodejs, npm, lftp, swaks, ffmpeg, fastfetch,
@@ -996,10 +874,10 @@ CONFIG FILE:  ~/atem.config
     DOWNLOAD_DAY="N"
         Day(s) to allow downloads. 1=Mon 2=Tue 3=Wed 4=Thu 5=Fri
         6=Sat 7=Sun. Comma-separated for multiple days: "3,7"
-        Required — no default.
+        Required - no default.
     DOWNLOAD_AFTER_HOUR="H"
         Only proceed if recording stops at or after this hour (24h).
-        Required — no default.
+        Required - no default.
 
   AUDIO:
     ENABLE_AUDIO_EXTRACT="true|false"
@@ -1046,13 +924,10 @@ EXAMPLES:
 HELP
 }
 
-# ==========================================
-# PRIVATE HELPERS (not cmd_* entry points)
-# ==========================================
-
-# _deploy_js_files — write monitor.js and trigger.js
+# ---- Private helpers -----------------------------------------
+# _deploy_js_files - write monitor.js and trigger.js
 _deploy_js_files() {
-    echo ">>> Deploying JS files to $PROJECT_DIR..."
+    info "Deploying JS files to $PROJECT_DIR..."
 
     # trigger.js
     cat > "$TRIGGER_SCRIPT" <<JSEOF
@@ -1073,25 +948,25 @@ try {
 const ATEM_IP = config.ATEM_IP || '${DEFAULT_ATEM_IP}';
 const command = process.argv[2];
 
-console.log(\`🔌 Connecting to ATEM at \${ATEM_IP}...\`);
+console.log(\`[*] Connecting to ATEM at \${ATEM_IP}...\`);
 const myAtem = new Atem();
 
 myAtem.on('connected', async () => {
-    console.log('✅ Connected.');
+    console.log('[+] Connected.');
     try {
         if (command === 'record') {
-            console.log('🔴 Sending START RECORDING command...');
+            console.log('[*] Sending START RECORDING command...');
             await myAtem.startRecording();
-            console.log('✅ Command Sent.');
+            console.log('[+] Command Sent.');
         } else if (command === 'stream') {
-            console.log('📡 Sending START STREAMING command...');
+            console.log('[*] Sending START STREAMING command...');
             await myAtem.startStreaming();
-            console.log('✅ Command Sent.');
+            console.log('[+] Command Sent.');
         } else {
-            console.log('❌ Unknown command.');
+            console.log('[x] Unknown command.');
         }
     } catch (e) {
-        console.error('❌ Error sending command:', e);
+        console.error('[x] Error sending command:', e);
     }
     setTimeout(() => {
         myAtem.disconnect();
@@ -1100,7 +975,7 @@ myAtem.on('connected', async () => {
 });
 
 myAtem.on('error', (e) => {
-    console.error('❌ Connection Error:', e);
+    console.error('[x] Connection Error:', e);
     process.exit(1);
 });
 
@@ -1134,7 +1009,7 @@ const RETRY_MINUTES = 15;        // keep retrying a failed scheduled start this 
 const COMMAND_TIMEOUT = 15000;   // ms to wait for the ATEM to acknowledge a command
 
 console.log('-------------------------------------');
-console.log('📡 ATEM MONITOR STARTED');
+console.log('[*] ATEM MONITOR STARTED');
 console.log('-------------------------------------');
 
 const myAtem = new Atem();
@@ -1143,7 +1018,7 @@ let recordTriggered = false;
 let streamTriggered = false;
 
 myAtem.on('connected', () => {
-    console.log(\`✅ Connected to ATEM\`);
+    console.log(\`[+] Connected to ATEM\`);
     if (myAtem.state && myAtem.state.recording && myAtem.state.recording.status) {
         wasRecording = myAtem.state.recording.status.state === 1;
     }
@@ -1154,9 +1029,9 @@ myAtem.on('stateChanged', (state, pathToChange) => {
         const isRecording = state.recording.status.state === 1;
         if (wasRecording !== isRecording) {
             if (isRecording) {
-                console.log('🔴 RECORDING STARTED');
+                console.log('[*] RECORDING STARTED');
             } else {
-                console.log('⬜ RECORDING STOPPED -> Triggering Download...');
+                console.log('[*] RECORDING STOPPED -> Triggering Download...');
                 exec(\`\${SCRIPT_TO_RUN}\`, (error, stdout, stderr) => {
                     if (stdout) console.log(stdout.trim());
                 });
@@ -1180,7 +1055,7 @@ function isRecordingNow() {
 function sendAlert(subject, lines) {
     execFile(AGENT_SCRIPT, ['--alert', subject, lines.join('\n')], (error, stdout) => {
         if (stdout && stdout.trim()) console.log(stdout.trim());
-        if (error) console.log(\`❌ Alert email failed: \${subject}\`);
+        if (error) console.log(\`[x] Alert email failed: \${subject}\`);
     });
 }
 
@@ -1196,10 +1071,10 @@ async function sendToAtem(command) {
 
 async function startRecord(isRetry) {
     if (isRecordingNow()) {
-        // On a retry, someone may have already started it by hand — leave it alone
+        // On a retry, someone may have already started it by hand - leave it alone
         if (isRetry) return;
         if (config.FORCE_NEW_RECORDING === 'true') {
-            console.log('⏰ Recording already active — stopping for fresh start');
+            console.log('[*] Recording already active - stopping for fresh start');
             await sendToAtem(() => myAtem.stopRecording());
             await sleep(10000);
         }
@@ -1217,7 +1092,7 @@ const jobs = {
 };
 
 function triggerJob(job) {
-    console.log(\`⏰ TRIGGER: \${job.name}\`);
+    console.log(\`[*] TRIGGER: \${job.name}\`);
     job.pending = true;
     job.busy = false;
     job.failed = false;
@@ -1230,7 +1105,7 @@ async function runJob(job) {
     if (config[job.enableKey] !== 'true') { job.pending = false; return; }
     if (job.failed && Date.now() > job.deadline) {
         job.pending = false;
-        console.log(\`❌ \${job.name} gave up after \${RETRY_MINUTES} minutes\`);
+        console.log(\`[x] \${job.name} gave up after \${RETRY_MINUTES} minutes\`);
         return;
     }
     job.busy = true;
@@ -1239,7 +1114,7 @@ async function runJob(job) {
         job.pending = false;
         if (job.failed) {
             const at = hhmm(new Date());
-            console.log(\`✅ \${job.name} started late at \${at}\`);
+            console.log(\`[+] \${job.name} started late at \${at}\`);
             sendAlert(\`\${job.name} started late\`, [
                 \`\${job.name} was scheduled for \${job.scheduled} and started at \${at}.\`
             ]);
@@ -1250,7 +1125,7 @@ async function runJob(job) {
             job.failed = true;
             const reason = String((e && e.message) || e).split('\n')[0];
             const until = hhmm(new Date(job.deadline));
-            console.log(\`⚠️ \${job.name} failed — \${reason}. Retrying until \${until}\`);
+            console.log(\`[!] \${job.name} failed - \${reason}. Retrying until \${until}\`);
             sendAlert(\`\${job.name} FAILED\`, [
                 \`\${job.name} did not start at \${job.scheduled}.\`,
                 \`Reason: \${reason} (\${ATEM_IP})\`,
@@ -1298,15 +1173,15 @@ JSEOF
 
     chown -R "$CURRENT_USER:$CURRENT_USER" "$PROJECT_DIR"
     chown "$CURRENT_USER:$CURRENT_USER" "$TRIGGER_SCRIPT" 2>/dev/null || true
-    echo ">>> JS files deployed."
+    info "JS files deployed."
 }
 
-# _setup_config — create config if absent, then add missing keys
+# _setup_config - create config if absent, then add missing keys
 _setup_config() {
     if [ -f "$CONFIG_FILE" ]; then
-        echo ">>> Config file exists. Preserving settings."
+        info "Config file exists. Preserving settings."
     else
-        echo ">>> Creating Central Config at $CONFIG_FILE..."
+        info "Creating Central Config at $CONFIG_FILE..."
         cat > "$CONFIG_FILE" <<EOF
 # ===================================================
 # ATEM AUTOMATION CONFIGURATION
@@ -1334,7 +1209,7 @@ ENABLE_EMAIL="true"
 # Single day or comma-separated list (e.g. "3,7" for Wed and Sun)
 DOWNLOAD_DAY="7"
 # Only download if recording stops at or after this hour (24h, no leading zero).
-# There is no default — this must be set.
+# There is no default - this must be set.
 DOWNLOAD_AFTER_HOUR="11"
 
 # --- AUDIO EXTRACTION ---
@@ -1363,7 +1238,7 @@ EOF
         chmod 600 "$CONFIG_FILE"
     fi
 
-    echo ">>> Checking config for missing keys..."
+    info "Checking config for missing keys..."
     add_config_if_missing "ATEM_IP"              "$DEFAULT_ATEM_IP"     "IP address of the ATEM switcher"
     add_config_if_missing "ATEM_SOURCE_DIR"      "$DEFAULT_ATEM_SOURCE_DIR" "FTP directory on the ATEM to download from"
     add_config_if_missing "ENABLE_AUTO_RECORD"   "true"                 "Auto-start ATEM recording at RECORD_START_TIME"
@@ -1389,10 +1264,10 @@ EOF
     add_config_if_missing "EMAIL_LINK_VIDEO"     "false"                "Include direct MP4 links in email (requires ENABLE_TUNNEL)"
 }
 
-# _setup_aliases — manage ~/.bashrc aliases
+# _setup_aliases - manage ~/.bashrc aliases
 _setup_aliases() {
     local BASHRC="$HOME_DIR/.bashrc"
-    echo ">>> Setting up aliases..."
+    info "Setting up aliases..."
 
     # Remove old alias names from previous installs
     for OLD_ALIAS in checkatem logatem restartatem checkdrive ff atemcheck drivecheck; do
@@ -1410,10 +1285,10 @@ _setup_aliases() {
         local ALIAS_LINE="alias ${ALIAS_NAME}='${ALIAS_CMD}'"
         sed -i "/^alias ${ALIAS_NAME}=/d" "$BASHRC"
         echo "$ALIAS_LINE" >> "$BASHRC"
-        echo ">>> alias ${ALIAS_NAME} set."
+        info "alias ${ALIAS_NAME} set."
     done
 
-    # drivestatus — remove any previous form (alias or function) then write alias
+    # drivestatus - remove any previous form (alias or function) then write alias
     sed -i "/^alias drivestatus=/d" "$BASHRC"
     python3 -c "
 import re
@@ -1421,23 +1296,23 @@ content = open('$BASHRC').read()
 content = re.sub(r'# BEGIN drivestatus\n.*?# END drivestatus\n', '', content, flags=re.DOTALL)
 open('$BASHRC', 'w').write(content)
 "
-    # Write alias via heredoc — avoids all shell quoting layers
+    # Write alias via heredoc - avoids all shell quoting layers
     cat >> "$BASHRC" <<'DRIVESTATUS_ALIAS'
 alias drivestatus='sudo smartctl -i -H -A /dev/sda | awk '\''/^SMART Attributes Data Structure/ {skip=1} !skip {print} /Wear_Leveling_Count|Media_Wearout_Indicator|Percent_Lifetime_Remain|SSD_Life_Left/ {h=$4+0} END {if (h!="") print "Drive health: " h "%\n"}'\'''
 DRIVESTATUS_ALIAS
-    echo ">>> alias drivestatus set."
+    info "alias drivestatus set."
 }
 
-# _deploy_service — write service unit and restart
+# _deploy_service - write service unit and restart
 _deploy_service() {
-    echo ">>> Deploying systemd service..."
+    info "Deploying systemd service..."
 
     # Copy this script to the user's home if it isn't there already
     if [ "$SCRIPT_REAL_PATH" != "$AGENT_SCRIPT" ]; then
         cp "$SCRIPT_REAL_PATH" "$AGENT_SCRIPT"
         chown "$CURRENT_USER:$CURRENT_USER" "$AGENT_SCRIPT"
         chmod 700 "$AGENT_SCRIPT"
-        echo ">>> Installed script to $AGENT_SCRIPT"
+        info "Installed script to $AGENT_SCRIPT"
     fi
 
     sudo bash -c "cat > $SERVICE_FILE" <<EOF
@@ -1459,16 +1334,16 @@ EOF
     sudo systemctl daemon-reload
     sudo systemctl enable atem-monitor
     sudo systemctl restart atem-monitor
-    echo ">>> Service deployed and restarted."
+    info "Service deployed and restarted."
 }
 
 # _pipeline_run ON_DEMAND_BOOL
-# Core download → extract → tunnel → email pipeline
+# Core download -> extract -> tunnel -> email pipeline
 _pipeline_run() {
     local ON_DEMAND="${1:-false}"
 
     if [ "${ENABLE_DOWNLOAD:-true}" != "true" ] && [ "$ON_DEMAND" = "false" ]; then
-        echo "🚫 Downloads Disabled in Config. Exiting."
+        info "Downloads Disabled in Config. Exiting."
         exit 0
     fi
 
@@ -1486,16 +1361,16 @@ _pipeline_run() {
             if [ "$CURRENT_DAY" -eq "${D// /}" ]; then DAY_MATCH=true; break; fi
         done
         if [ "$DAY_MATCH" = false ]; then
-            echo "⏳ Not a configured download day (${DOWNLOAD_DAY}). Skipping."
+            info "Not a configured download day (${DOWNLOAD_DAY}). Skipping."
             exit 0
         fi
         if [ "$CURRENT_HOUR" -lt "$DOWNLOAD_AFTER_HOUR" ]; then
-            echo "⏳ Before ${DOWNLOAD_AFTER_HOUR}:00. Skipping."
+            info "Before ${DOWNLOAD_AFTER_HOUR}:00. Skipping."
             exit 0
         fi
     fi
 
-    log "⏳ Waiting 5 seconds..."
+    info "Waiting 5 seconds..."
     sleep 5
     set -u
 
@@ -1506,7 +1381,7 @@ _pipeline_run() {
     mkdir -p "$DEST_DIR"
     if ! ping -c 1 -W 1 "$ATEM_IP" >/dev/null 2>&1; then die "ATEM unreachable."; fi
 
-    log "📂 Listing files..."
+    info "Listing files..."
     local RAW_LIST
     RAW_LIST=$(lftp -c "set net:max-retries 1; set net:timeout $TIMEOUT; open ftp://anonymous:@$ATEM_IP; cd $ATEM_SOURCE_DIR; cls --long --time-style=long-iso") || die "FTP Error"
     if [[ -z "$RAW_LIST" ]]; then die "No files returned."; fi
@@ -1532,7 +1407,7 @@ _pipeline_run() {
     local LATEST_DATE
     LATEST_DATE=$(echo "$TMP_LIST" | cut -d'|' -f1 | sort -u | tail -n 1)
     if [[ -z "$LATEST_DATE" ]]; then die "No date found."; fi
-    email_log "📅 Latest Date: $LATEST_DATE"
+    email_log info "📅 " "Latest Date: $LATEST_DATE"
 
     local LATEST_MP4
     LATEST_MP4=$(echo "$TMP_LIST" | awk -F'|' -v d="$LATEST_DATE" '$1==d {print $2}' | sort)
@@ -1542,43 +1417,48 @@ _pipeline_run() {
     COUNT=1
     local -a DOWNLOADED_FILES=()
 
-    log "⬇️  Downloading..."
+    info "Downloading..."
     while IFS= read -r file; do
         local NEW_NAME="${FILE_PREFIX}-${COUNT}.mp4"
         local LOCAL_PATH="$DEST_DIR/$NEW_NAME"
         if [ -f "$LOCAL_PATH" ]; then
-            email_log "   ⚠️ Exists: $NEW_NAME"
+            email_log warn "   ⚠️ " "Exists: $NEW_NAME"
         else
-            email_log "   ➡️  $file -> $NEW_NAME"
-            lftp -c "set net:timeout $TIMEOUT; open ftp://anonymous:@$ATEM_IP; cd $ATEM_SOURCE_DIR; get \"$file\" -o \"$LOCAL_PATH\"" || die "Download failed"
-            email_log "   ✅ Saved"
+            email_log info "   ➡️  " "$file -> $NEW_NAME"
+            # Under a temporary name until it is complete: a dropped download used
+            # to look finished to every later run
+            rm -f "$LOCAL_PATH.part"
+            lftp -c "set net:timeout $TIMEOUT; open ftp://anonymous:@$ATEM_IP; cd $ATEM_SOURCE_DIR; get \"$file\" -o \"$LOCAL_PATH.part\"" || { rm -f "$LOCAL_PATH.part"; die "Download failed"; }
+            mv -f "$LOCAL_PATH.part" "$LOCAL_PATH"
+            email_log ok "   ✅ " "Saved"
             DOWNLOADED_FILES+=("$LOCAL_PATH")
         fi
         COUNT=$((COUNT+1))
     done <<< "$LATEST_MP4"
 
-    # --- Audio extraction ---
+    # Audio extraction
     local -a AUDIO_FILES=()
 
     if [ "${ENABLE_AUDIO_EXTRACT:-false}" = "true" ]; then
         if ! command -v ffmpeg >/dev/null 2>&1; then
-            email_log "⚠️ ffmpeg not found — skipping audio extraction"
+            email_log warn "⚠️ " "ffmpeg not found - skipping audio extraction"
         elif [ "${#DOWNLOADED_FILES[@]}" -eq 0 ]; then
-            log "ℹ️  No new files downloaded — skipping audio extraction."
+            info "No new files downloaded - skipping audio extraction."
         else
-            log "🎵 Extracting audio..."
+            info "Extracting audio..."
             for MP4_PATH in "${DOWNLOADED_FILES[@]}"; do
                 local M4A_PATH="${MP4_PATH%.mp4}.m4a"
                 if [ -f "$M4A_PATH" ]; then
-                    email_log "   ⚠️ Audio exists: $(basename "$M4A_PATH")"
+                    email_log warn "   ⚠️ " "Audio exists: $(basename "$M4A_PATH")"
                     AUDIO_FILES+=("$M4A_PATH")
                 else
-                    log "   🎵 $(basename "$MP4_PATH") -> $(basename "$M4A_PATH")"
+                    info "$(basename "$MP4_PATH") -> $(basename "$M4A_PATH")"
                     if ffmpeg -i "$MP4_PATH" -vn -acodec copy "$M4A_PATH" -y -loglevel error 2>&1; then
-                        email_log "   ✅ Audio extracted: $(basename "$M4A_PATH")"
+                        email_log ok "   ✅ " "Audio extracted: $(basename "$M4A_PATH")"
                         AUDIO_FILES+=("$M4A_PATH")
                     else
-                        email_log "   ❌ Audio extraction failed for $(basename "$MP4_PATH")"
+                        rm -f "$M4A_PATH"
+                        email_log err "   ❌ " "Audio extraction failed for $(basename "$MP4_PATH")"
                     fi
                 fi
             done
@@ -1606,7 +1486,7 @@ _cleanup_old_recordings() {
         return 0
     fi
 
-    log "💾 Disk at ${USAGE}% — cleaning old recordings to get below 90%..."
+    info "Disk at ${USAGE}% - cleaning old recordings to get below 90%..."
 
     # Collect all date prefixes in DEST_DIR except the current run's
     local -a PREFIXES
@@ -1618,7 +1498,7 @@ _cleanup_old_recordings() {
     )
 
     if [[ ${#PREFIXES[@]} -eq 0 ]]; then
-        email_log "⚠️ Disk at ${USAGE}% but no old recordings to remove — manual cleanup needed"
+        email_log warn "⚠️ " "Disk at ${USAGE}% but no old recordings to remove - manual cleanup needed"
         return 0
     fi
 
@@ -1633,15 +1513,15 @@ _cleanup_old_recordings() {
             FILES_DELETED+=("$(basename "$f")")
         done < <(find "$DEST_DIR" -maxdepth 1 -name "${PREFIX}-*" \( -name "*.mp4" -o -name "*.m4a" \))
         if [[ ${#FILES_DELETED[@]} -gt 0 ]]; then
-            email_log "🗑️  Removed old recording set ${PREFIX} ($(IFS=', '; echo "${FILES_DELETED[*]}"))"
+            email_log info "🗑️  " "Removed old recording set ${PREFIX} ($(IFS=', '; echo "${FILES_DELETED[*]}"))"
         fi
     done
 
     USAGE=$(df --output=pcent "$DEST_DIR" | tail -1 | tr -d ' %')
     if [[ "$USAGE" -gt 90 ]]; then
-        email_log "⚠️ Disk still at ${USAGE}% after removing all old recordings — manual cleanup needed"
+        email_log warn "⚠️ " "Disk still at ${USAGE}% after removing all old recordings - manual cleanup needed"
     else
-        email_log "💾 Disk now at ${USAGE}% after cleanup"
+        email_log info "💾 " "Disk now at ${USAGE}% after cleanup"
     fi
 }
 
@@ -1664,7 +1544,7 @@ _tunnel_and_notify() {
 
     if [ "${ENABLE_TUNNEL:-false}" = "true" ]; then
         if ! command -v cloudflared >/dev/null 2>&1; then
-            email_log "⚠️ cloudflared not found — skipping tunnel"
+            email_log warn "⚠️ " "cloudflared not found - skipping tunnel"
         else
             local CF_BIN_ARCH CF_URL
             CF_BIN_ARCH=$(_cf_arch)
@@ -1677,20 +1557,20 @@ _tunnel_and_notify() {
                         | grep '"tag_name"' | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
 
             if [[ -z "$CF_INSTALLED" ]]; then
-                # Installed binary will not run — replace it
+                # Installed binary will not run - replace it
                 if _cf_download_binary "$CF_URL"; then
-                    email_log "☁️  cloudflared reinstalled v$(_cf_version)"
+                    email_log info "☁️  " "cloudflared reinstalled v$(_cf_version)"
                 else
-                    email_log "⚠️ cloudflared is broken and reinstall failed (${CF_ERROR})"
+                    email_log warn "⚠️ " "cloudflared is broken and reinstall failed (${CF_ERROR})"
                 fi
             elif [[ -z "$CF_LATEST" ]]; then
-                email_log "☁️  cloudflared v${CF_INSTALLED} (update check unavailable)"
+                email_log info "☁️  " "cloudflared v${CF_INSTALLED} (update check unavailable)"
             elif [[ "$CF_INSTALLED" == "$CF_LATEST" ]]; then
-                email_log "☁️  cloudflared up to date v${CF_INSTALLED}"
+                email_log info "☁️  " "cloudflared up to date v${CF_INSTALLED}"
             elif _cf_download_binary "$CF_URL"; then
-                email_log "☁️  cloudflared updated v${CF_INSTALLED} -> v$(_cf_version)"
+                email_log info "☁️  " "cloudflared updated v${CF_INSTALLED} -> v$(_cf_version)"
             else
-                email_log "⚠️ cloudflared update to v${CF_LATEST} failed (${CF_ERROR}) — using v${CF_INSTALLED}"
+                email_log warn "⚠️ " "cloudflared update to v${CF_LATEST} failed (${CF_ERROR}) - using v${CF_INSTALLED}"
             fi
 
             # Kill any previous tunnel and HTTP server
@@ -1698,8 +1578,9 @@ _tunnel_and_notify() {
             pkill -f "AtemFileHandler" 2>/dev/null || true
             sleep 2
 
-            # Start Python HTTP server (stays up across tunnel retries)
-            python3 - "$DEST_DIR" <<'PYEOF' > "$HTTPD_LOG" 2>&1 &
+            # Start Python HTTP server (stays up across tunnel retries). The extra
+            # argument is only there so the pkill above can find it.
+            python3 - "$DEST_DIR" AtemFileHandler <<'PYEOF' > "$HTTPD_LOG" 2>&1 &
 import http.server
 import socketserver
 import os
@@ -1736,7 +1617,11 @@ class AtemFileHandler(http.server.SimpleHTTPRequestHandler):
     def log_message(self, format, *args):
         pass  # suppress per-request console noise
 
-with socketserver.TCPServer(('', PORT), AtemFileHandler) as httpd:
+class AtemServer(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True   # restart at once after a previous run
+    daemon_threads = True        # several downloads at the same time
+
+with AtemServer(('', PORT), AtemFileHandler) as httpd:
     httpd.serve_forever()
 PYEOF
             sleep 1
@@ -1762,22 +1647,22 @@ PYEOF
                 done
 
                 if [[ -n "$TUNNEL_URL" ]]; then
-                    email_log "✅ Tunnel active"
+                    email_log ok "✅ " "Tunnel active"
                     break
                 fi
 
                 if [ $TUNNEL_ATTEMPT -lt $TUNNEL_MAX_ATTEMPTS ]; then
-                    email_log "⚠️ Tunnel attempt ${TUNNEL_ATTEMPT}/${TUNNEL_MAX_ATTEMPTS}: no URL returned within 30s — retrying in ${TUNNEL_RETRY_DELAY}s..."
+                    email_log warn "⚠️ " "Tunnel attempt ${TUNNEL_ATTEMPT}/${TUNNEL_MAX_ATTEMPTS}: no URL returned within 30s - retrying in ${TUNNEL_RETRY_DELAY}s..."
                     sleep $TUNNEL_RETRY_DELAY
                 else
-                    email_log "❌ Tunnel failed after ${TUNNEL_MAX_ATTEMPTS} attempts — use --renotify when Cloudflare recovers"
+                    email_log err "❌ " "Tunnel failed after ${TUNNEL_MAX_ATTEMPTS} attempts - use --renotify when Cloudflare recovers"
                 fi
             done
         fi
     fi
 
-    # --- Build and send email ---
-    email_log "🎉 Complete"
+    # Build and send email
+    email_log info "🎉 " "Complete"
 
     local EMAIL_BODY="$LOG_BUFFER"
     if [[ -n "$TUNNEL_URL" ]]; then
@@ -1819,9 +1704,7 @@ ${LINKS_SECTION}"
     send_notification "SUCCESS" "$EMAIL_BODY"
 }
 
-# ==========================================
-# DISPATCH
-# ==========================================
+# ---- Main ----------------------------------------------------
 case "${1:-}" in
     ""|--install)         cmd_install                ;;
     --update)             cmd_update                 ;;
@@ -1834,5 +1717,5 @@ case "${1:-}" in
     --test-record)        cmd_test_record            ;;
     --test-stream)        cmd_test_stream            ;;
     --help|-h)            cmd_help                   ;;
-    *)  echo "❌ Unknown option: ${1}"; echo ""; cmd_help; exit 1 ;;
+    *)  err "Unknown option: ${1}"; echo; cmd_help; exit 1 ;;
 esac
