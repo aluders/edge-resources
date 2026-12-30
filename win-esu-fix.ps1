@@ -45,14 +45,14 @@
 #   It will not install a MAK, spoof eligibility, delete MDM
 #   enrollments, or unhook WSUS. Those need a human.
 #
-#   Reference points baked in at 1.3 (Patch Tuesday after this
+#   Reference points baked in at 1.6 (Patch Tuesday after this
 #   date will move the build; the script says so rather than
 #   pretending it knows):
 #
 #     KB5066791  2025-10-14  19045.6456  last pre-ESU cumulative
 #     KB5072653  2025-11     ESU licensing preparation package
 #     KB5126256  2026-09-08  later ESU licensing preparation package
-#     KB5129236  2026-09-14  19045.7727  September OOB, catalog only
+#     KB5143583  2026-12-10  19045.7943  December OOB, cumulative
 #
 #   Commercial activation IDs (same on every edition):
 #
@@ -64,12 +64,16 @@
 #            2027-10-14 .. 2028-10-13
 #
 #   A behind build installs
-#   C:\ProgramData\EdgeTools\windows10.0-kb5129236-x64.msu via
+#   C:\ProgramData\EdgeTools\windows10.0-kb5143583-x64.msu via
 #   wusa /quiet /norestart, then this script should be re-run.
 #
 #   Logs go to C:\ProgramData\EdgeTools\.
 #
 # Changelog:
+#   1.6 - Newest update is now KB5143583 (19045.7943, December 10
+#         2026). A Year 1 license no longer counts as covered
+#         after 2026-10-13; Year 2 is needed. The local MSU name
+#         follows the KB in CONFIG
 #   1.5 - House style: standard header, DarkCyan bars with a Cyan
 #         title. Fixed an error message when reading update
 #         history times out (Stop-Job has no -Force)
@@ -95,11 +99,11 @@
 # ==============================================================
 
 # ---- CONFIG --------------------------------------------------
-$ScriptVersion = '1.5'
-$ScriptDate    = '2026-10-07'
-$RefBuild      = [version]'19045.7727'   # KB5129236, September 14 2026 OOB
-$TargetKb      = 'KB5129236'
-$MsuName       = 'windows10.0-kb5129236-x64.msu'
+$ScriptVersion = '1.6'
+$ScriptDate    = '2026-12-29'
+$RefBuild      = [version]'19045.7943'   # KB5143583, December 10 2026 OOB
+$TargetKb      = 'KB5143583'
+$MsuName       = "windows10.0-$($TargetKb.ToLower())-x64.msu"
 $FloorBuild    = [version]'19045.6456'   # KB5066791, October 2025 baseline
 
 $EsuYears = [ordered]@{
@@ -225,7 +229,7 @@ if ($buildNum -lt $FloorBuild) {
 }
 if ($buildNum -lt $RefBuild) {
     Write-Warn ("Build {0} is behind {1} ({2})." -f $buildStr, $RefBuild, $TargetKb)
-    Add-Finding Warn 'Build' ("Installed build {0} is behind {1}. {2} is catalog-only and will be installed from the MSU." -f $buildStr, $RefBuild, $TargetKb) 'Install cumulative'
+    Add-Finding Warn 'Build' ("Installed build {0} is behind {1}. {2} will be installed from the MSU." -f $buildStr, $RefBuild, $TargetKb) 'Install cumulative'
 } else {
     Write-Ok ("Build {0} is at or past {1} ({2})." -f $buildStr, $RefBuild, $TargetKb)
 }
@@ -285,17 +289,23 @@ foreach ($year in $EsuYears.Keys) {
 }
 
 $licensedYears = @($esuHits | Where-Object Status -eq 'Licensed')
-$commercialOk = $licensedYears.Count -gt 0
-if (-not $commercialOk) {
+$today     = Get-Date
+$year1End  = Get-Date '2026-10-13'
+$year1Over = $today.Date -gt $year1End
+# Year 1 stays "Licensed" after it ends, but no longer brings updates
+$coveredYears = @($licensedYears | Where-Object { $_.Year -ne 'Year1' -or -not $year1Over })
+$commercialOk = $coveredYears.Count -gt 0
+if ($licensedYears.Count -gt 0 -and -not $commercialOk) {
+    Write-Bad 'Only Year 1 is licensed, and it ended 2026-10-13. A Year 2 MAK must be installed and activated before new updates will install.'
+    Add-Finding Fail 'MAK' 'Year 1 coverage ended 2026-10-13 and Year 2 is not licensed.'
+} elseif (-not $commercialOk) {
     Write-Warn 'No Licensed commercial ESU year. A key that was "enabled" but never /ato will not unlock updates.'
     Add-Finding Warn 'MAK' 'No Licensed Win10 ESU Year1/Year2/Year3 activation ID. Consumer enrollment may still cover this PC.'
 } else {
-    Write-Ok ("Commercial ESU licensed: {0}" -f (($licensedYears.Year) -join ', '))
+    Write-Ok ("Commercial ESU licensed: {0}" -f (($coveredYears.Year) -join ', '))
 }
 
-$today = Get-Date
-$year1End = Get-Date '2026-10-13'
-if (($licensedYears.Year -contains 'Year1') -and ($licensedYears.Year -notcontains 'Year2') -and ($today -gt $year1End.AddDays(-14))) {
+if (-not $year1Over -and ($licensedYears.Year -contains 'Year1') -and ($licensedYears.Year -notcontains 'Year2') -and ($today -gt $year1End.AddDays(-14))) {
     Write-Warn 'Year 1 ends 2026-10-13. Year 2 MAK must be installed and activated on or before that date or updates stop.'
     Add-Finding Warn 'MAK' 'Year 1 coverage ends 2026-10-13 and Year 2 is not licensed.'
 }
@@ -567,7 +577,7 @@ $behind   = $buildNum -lt $RefBuild
 $real     = @($Findings | Where-Object Level -eq 'Fail')
 
 if (-not $entitled -and -not $consumerSeen) {
-    Write-Bad 'No commercial ESU license and no consumer enrollment cache. The red banner is expected.'
+    Write-Bad 'No current commercial ESU license and no consumer enrollment cache. The red banner is expected.'
     Write-Info 'Commercial: install KB5072653, then slmgr /ipk <MAK>, then slmgr /ato <year activation id>.'
     Write-Info 'Consumer: Settings > Update & Security > Windows Update > Enroll now, with an admin Microsoft account. Not offered if domain/Entra/MDM.'
     Add-Finding Fail 'Entitlement' 'Nothing on this PC shows an active ESU entitlement.'
@@ -630,7 +640,7 @@ if ($behind) {
         Start-Process -FilePath "$env:SystemRoot\System32\wusa.exe" -ArgumentList "`"$msu`" /quiet /norestart"
         Write-Warn 'Update started. Reboot when it finishes, then re-run this script.'
     } else {
-        Write-Bad ("No MSU at {0}. Copy windows10.0-kb5129236-x64.msu there and re-run." -f $msu)
+        Write-Bad ("No MSU at {0}. Copy {1} there and re-run." -f $msu, $MsuName)
     }
 }
 
