@@ -1,92 +1,108 @@
-# ============================================================================
-# yt-tools.ps1 v1.6
-# ============================================================================
+# ==============================================================
+# yt-tools.ps1 - YouTube subscription and playlist import
+# Edge Integrated - Edge Tools
 #
-# Imports YouTube subscriptions and playlists into a Google account from a
-# Google Takeout export, using the YouTube Data API v3.
-#
-# HOW IT WORKS
-#   1. Finds the OAuth client (client_secrets.json). Uses the one already
-#      saved by gyb-toolkit under EdgeTools\gyb-personal if there is one,
-#      otherwise asks for the client ID and secret once.
-#   2. You pick a saved account or sign in to a new one. Sign-in opens the
-#      browser and catches Google's reply on a local loopback port. The
-#      sign-in is saved (DPAPI-protected, this Windows user only) under
-#      EdgeTools\yt\accounts.
-#   3. Subscriptions: reads the channel IDs from subscriptions.csv, lists
-#      what the account already follows, and only adds the missing ones.
-#   4. Playlists: reads a Takeout "playlists" folder (playlists.csv plus one
-#      <name>-videos.csv per playlist). Creates each playlist with its
-#      original title, description and privacy unless one with that title
-#      already exists, then adds the missing videos in their original order.
-#      Smallest playlists go first. Watch later can't be written by the API,
-#      so it becomes a private playlist named "Watch later (imported)".
-#      Videos that are deleted, private or restricted are skipped and
-#      remembered in EdgeTools\yt\unavailable-videos_<email>.txt, so they
-#      aren't retried. Delete that file to try them again. "Precondition
-#      check failed" can be temporary, so it takes failures on two different
-#      days (kept in precondition-failures_<email>.txt) before a video is
-#      marked unavailable.
-#   Re-running either import after a stop picks up where it left off.
-#
-# USAGE
+# Usage:
 #   irm yt.vcc.net | iex
 #   & ([scriptblock]::Create((irm yt.vcc.net))) -CsvPath C:\path\subscriptions.csv
 #   & ([scriptblock]::Create((irm yt.vcc.net))) -PlaylistFolder C:\path\playlists
+#
 #   Unattended:
 #   & ([scriptblock]::Create((irm yt.vcc.net))) -Account name@gmail.com `
 #       -Import Playlists -PlaylistFolder C:\path\playlists -Yes
 #
-# PARAMETERS
-#   -Account          Saved sign-in to use, by email (skips the account menu)
-#   -Import           Subscriptions or Playlists (skips the import menu and
-#                     exits when done)
-#   -Yes              No prompts: imports everything unfinished. Needs
-#                     -Account, -Import and the matching path
-#   -CsvPath          Takeout subscriptions.csv (asked for if not given)
-#   -PlaylistFolder   Takeout playlists folder (asked for if not given)
-#   -DelaySeconds     Pause between additions (default 3)
+# Parameters (all optional):
+#   -Account         Saved sign-in to use, by email (skips the
+#                    account menu)
+#   -Import          Subscriptions or Playlists (skips the import
+#                    menu and exits when done)
+#   -Yes             No prompts: imports everything unfinished.
+#                    Needs -Account, -Import and the matching path
+#   -CsvPath         Takeout subscriptions.csv (asked for if not
+#                    given)
+#   -PlaylistFolder  Takeout playlists folder (asked for if not
+#                    given)
+#   -DelaySeconds    Pause between additions (default 3)
 #
-# NOTES
-#   - Needs the YouTube Data API v3 enabled in the Cloud project, and the
-#     account listed as a test user while the app is in Testing mode.
-#   - Each subscription, new playlist and playlist video costs 50 of the
-#     project's 10,000 daily quota units, so about 195 fit in one day. Quota
-#     resets at midnight Pacific. A large playlist folder takes several days
-#     of runs.
-#   - YouTube may refuse with "too many recent subscriptions". The script
-#     stops there; run it again in a few hours.
-#   - Sign-ins for an app in Testing mode expire after 7 days. The script
-#     asks you to sign in again when that happens.
+# Notes:
+#   Imports YouTube subscriptions and playlists into a Google
+#   account from a Google Takeout export, using the YouTube Data
+#   API v3.
 #
-# CHANGELOG (newest first)
-#   1.6  Renamed from yt-toolkit.ps1 to yt-tools.ps1. Log files are now named
-#        yt-tools_<date>.log. Saved sign-ins and data stay in EdgeTools\yt.
-#   1.5  New flags -Account, -Import and -Yes, so an import can run without
-#        any prompts, for example from Task Scheduler. With -Yes, a sign-in
-#        that no longer works stops the script instead of opening a browser.
-#   1.4  A video refused with "Precondition check failed" is only marked
-#        unavailable after failing on two different days. After the first
-#        failure it is left alone for the rest of that day. Videos already
-#        known to be unavailable are no longer retried in later playlists of
-#        the same run.
-#   1.3  Quota, rate limit and missing-channel errors are now explained in
-#        plain words while checking the account too, not only while adding.
-#        HTML is stripped from Google's messages. Videos refused with
-#        "Precondition check failed" are skipped and remembered as
-#        unavailable.
-#   1.2  When YouTube answers "Requested entity already exists" (it does this
-#        on new playlists), wait, check whether the video went in, and add it
-#        again only if it didn't.
-#   1.1  New menu option: import playlists from a Takeout playlists folder,
-#        smallest first, keeping title, description, privacy and video order.
-#        Watch later becomes "Watch later (imported)". Unavailable videos are
-#        skipped and remembered per account.
-#   1.0  First version: import subscriptions from a Takeout CSV, skipping
-#        channels the account already follows.
+#   How it works:
+#     1. Finds the OAuth client (client_secrets.json). Uses the
+#        one already saved by gyb-toolkit under
+#        EdgeTools\gyb-personal if there is one, otherwise asks
+#        for the client ID and secret once.
+#     2. You pick a saved account or sign in to a new one. Sign-in
+#        opens the browser and catches Google's reply on a local
+#        loopback port. The sign-in is saved (DPAPI-protected,
+#        this Windows user only) under EdgeTools\yt\accounts.
+#     3. Subscriptions: reads the channel IDs from
+#        subscriptions.csv, lists what the account already
+#        follows, and only adds the missing ones.
+#     4. Playlists: reads a Takeout "playlists" folder
+#        (playlists.csv plus one <name>-videos.csv per playlist).
+#        Creates each playlist with its original title,
+#        description and privacy unless one with that title
+#        already exists, then adds the missing videos in their
+#        original order. Smallest playlists go first. Watch later
+#        can't be written by the API, so it becomes a private
+#        playlist named "Watch later (imported)". Videos that are
+#        deleted, private or restricted are skipped and remembered
+#        in EdgeTools\yt\unavailable-videos_<email>.txt, so they
+#        aren't retried. Delete that file to try them again.
+#        "Precondition check failed" can be temporary, so it takes
+#        failures on two different days (kept in
+#        precondition-failures_<email>.txt) before a video is
+#        marked unavailable.
+#   Re-running either import after a stop picks up where it left
+#   off.
 #
-# ============================================================================
-
+#     - Needs the YouTube Data API v3 enabled in the Cloud
+#       project, and the account listed as a test user while the
+#       app is in Testing mode.
+#     - Each subscription, new playlist and playlist video costs
+#       50 of the project's 10,000 daily quota units, so about 195
+#       fit in one day. Quota resets at midnight Pacific. A large
+#       playlist folder takes several days of runs.
+#     - YouTube may refuse with "too many recent subscriptions".
+#       The script stops there; run it again in a few hours.
+#     - Sign-ins for an app in Testing mode expire after 7 days.
+#       The script asks you to sign in again when that happens.
+#
+# Changelog:
+#   1.7 - House style: standard header, menu options at the left
+#         edge in white, DarkCyan separator lines. No change to
+#         what it does
+#   1.6 - Renamed from yt-toolkit.ps1 to yt-tools.ps1. Log files
+#         are now named yt-tools_<date>.log. Saved sign-ins and
+#         data stay in EdgeTools\yt.
+#   1.5 - New flags -Account, -Import and -Yes, so an import can
+#         run without any prompts, for example from Task
+#         Scheduler. With -Yes, a sign-in that no longer works
+#         stops the script instead of opening a browser.
+#   1.4 - A video refused with "Precondition check failed" is only
+#         marked unavailable after failing on two different days.
+#         After the first failure it is left alone for the rest of
+#         that day. Videos already known to be unavailable are no
+#         longer retried in later playlists of the same run.
+#   1.3 - Quota, rate limit and missing-channel errors are now
+#         explained in plain words while checking the account too,
+#         not only while adding. HTML is stripped from Google's
+#         messages. Videos refused with "Precondition check
+#         failed" are skipped and remembered as unavailable.
+#   1.2 - When YouTube answers "Requested entity already exists"
+#         (it does this on new playlists), wait, check whether the
+#         video went in, and add it again only if it didn't.
+#   1.1 - New menu option: import playlists from a Takeout
+#         playlists folder, smallest first, keeping title,
+#         description, privacy and video order. Watch later
+#         becomes "Watch later (imported)". Unavailable videos are
+#         skipped and remembered per account.
+#   1.0 - First version: import subscriptions from a Takeout CSV,
+#         skipping channels the account already follows.
+# ==============================================================
 param(
     [string]$CsvPath,
     [string]$PlaylistFolder,
@@ -96,8 +112,8 @@ param(
     [int]$DelaySeconds = 3
 )
 
-# ---------------------------------------------------------------- CONFIG ----
-$ScriptVersion  = '1.6'
+# ---- CONFIG --------------------------------------------------
+$ScriptVersion  = '1.7'
 $EdgeRoot       = Join-Path $env:LOCALAPPDATA 'EdgeTools'
 $DataDir        = Join-Path $EdgeRoot 'yt'
 $AccountsDir    = Join-Path $DataDir 'accounts'
@@ -108,7 +124,7 @@ $Scopes         = 'openid email https://www.googleapis.com/auth/youtube'
 $QuotaPerDay    = 10000
 $QuotaPerInsert = 50
 $SignInTimeout  = 300
-# ----------------------------------------------------------------------------
+# --------------------------------------------------------------
 
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 $script:LogFile = $null
@@ -128,14 +144,14 @@ function Show-Header {
     $bar = '=' * 60
     Write-Host ''
     Write-Host $bar -ForegroundColor DarkCyan
-    Write-Host "  YT TOOLS v$ScriptVersion" -ForegroundColor Cyan
-    Write-Host '  YouTube subscription and playlist import' -ForegroundColor Gray
+    Write-Host "YT TOOLS V$ScriptVersion" -ForegroundColor Cyan
+    Write-Host 'YouTube subscription and playlist import' -ForegroundColor Gray
     Write-Host $bar -ForegroundColor DarkCyan
     Write-Host ''
 }
 
 function Read-Choice([string]$Prompt = 'Select') {
-    Write-Host ('-' * 40) -ForegroundColor DarkGray
+    Write-Host ('-' * 60) -ForegroundColor DarkCyan
     return (Read-Host $Prompt).Trim()
 }
 
@@ -160,7 +176,7 @@ function Unprotect-Text([string]$Cipher) {
     finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr) }
 }
 
-# ---------------------------------------------------------- OAuth client ----
+# ---- OAuth client --------------------------------------------
 
 function Get-OAuthClient {
     if (-not (Test-Path $ClientFile) -and (Test-Path $GybClientFile)) {
@@ -190,7 +206,7 @@ function Get-OAuthClient {
     }
 }
 
-# --------------------------------------------------------------- Sign-in ----
+# ---- Sign-in -------------------------------------------------
 
 function Wait-OAuthRedirect($Listener, [string]$State) {
     $deadline = (Get-Date).AddSeconds($SignInTimeout)
@@ -328,11 +344,11 @@ function Select-Account($Client) {
         $saved = @(Get-ChildItem $AccountsDir -Filter '*.json' -ErrorAction SilentlyContinue | Sort-Object Name)
         Write-Host 'Account to import into:' -ForegroundColor White
         for ($i = 0; $i -lt $saved.Count; $i++) {
-            Write-Host ("  {0}) {1}" -f ($i + 1), $saved[$i].BaseName)
+            Write-Host ("{0}) {1}" -f ($i + 1), $saved[$i].BaseName) -ForegroundColor White
         }
-        Write-Host '  N) Sign in to another account' -ForegroundColor White
-        if ($saved.Count) { Write-Host '  R) Remove a saved sign-in' -ForegroundColor White }
-        Write-Host '  Q) Quit' -ForegroundColor White
+        Write-Host 'N) Sign in to another account' -ForegroundColor White
+        if ($saved.Count) { Write-Host 'R) Remove a saved sign-in' -ForegroundColor White }
+        Write-Host 'Q) Quit' -ForegroundColor White
         $c = Read-Choice
         if ($c -match '^[Qq]$') { return $null }
         if ($c -match '^[Nn]$') { $a = New-SignIn $Client; if ($a) { return $a }; continue }
@@ -354,7 +370,7 @@ function Select-Account($Client) {
     }
 }
 
-# ------------------------------------------------------------------- API ----
+# ---- API -----------------------------------------------------
 
 function Invoke-YtApi([string]$Method, [string]$Uri, $Body) {
     for ($try = 1; $try -le 2; $try++) {
@@ -418,7 +434,7 @@ function Get-CurrentSubscriptions {
     return ,$ids
 }
 
-# ---------------------------------------------------------------- Import ----
+# ---- Import --------------------------------------------------
 
 function Read-TakeoutCsv([string]$Path) {
     $rows = Import-Csv -Path $Path
@@ -494,7 +510,7 @@ function Start-Import($Acct) {
     elseif ($left -or $failed) { Write-Info 'Running the import again only tries the channels still missing.' }
 }
 
-# -------------------------------------------------------------- Playlists ----
+# ---- Playlists -----------------------------------------------
 
 function Get-CleanText([string]$Text, [int]$Max) {
     $t = ($Text -replace '[<>]', '').Trim()
@@ -749,7 +765,7 @@ function Start-PlaylistImport($Acct) {
     else { Write-Ok 'Playlist import finished.' }
 }
 
-# ------------------------------------------------------------------ Main ----
+# ---- Main ----------------------------------------------------
 
 function Invoke-Main {
     Show-Header
@@ -785,9 +801,9 @@ function Invoke-Main {
 
     while ($true) {
         Write-Host 'What to import:' -ForegroundColor White
-        Write-Host '  1) Subscriptions (subscriptions.csv)'
-        Write-Host '  2) Playlists (Takeout playlists folder)'
-        Write-Host '  Q) Quit' -ForegroundColor White
+        Write-Host '1) Subscriptions (subscriptions.csv)' -ForegroundColor White
+        Write-Host '2) Playlists (Takeout playlists folder)' -ForegroundColor White
+        Write-Host 'Q) Quit' -ForegroundColor White
         $c = Read-Choice
         Write-Host ''
         if ($c -eq '1') { Start-Import $acct }

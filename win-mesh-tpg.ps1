@@ -1,55 +1,59 @@
-# =============================================================================
-# Deploy-MeshCentralAgent-HTTPS.ps1
-# MeshCentral Agent — download-and-install (Intune / irm | iex / RMM)
-# =============================================================================
-# Purpose
-#   Same idempotent install as the GPO UNC script, but the agent EXE comes
-#   from HTTPS instead of \\server\share. Safe to run as SYSTEM (Intune
-#   platform script, scheduled task) or as an admin one-liner.
+# ==============================================================
+# mesh-tpg.ps1 - MeshCentral agent install from HTTPS (TPG)
+# Edge Integrated - Edge Tools
 #
-# One-liner (interactive / bootstrap — HTTPS only)
-#   irm https://tpg.vcc.net | iex
-#   Host THIS file at that URL (raw .ps1 text). irm | iex does not fetch
-#   the EXE; this script does.
+# Usage:
+#   irm tpg.vcc.net | iex
 #
-# Deployment chain
-#   irm https://tpg.vcc.net | iex
-#     → this script in memory
-#     → if agent missing, download https://files.url.net/meshagent64.exe
-#     → C:\Windows\Temp\meshagent64.exe -fullinstall
+# Notes:
+#   Purpose
+#     Same idempotent install as the GPO UNC script, but the agent EXE comes
+#     from HTTPS instead of \\server\share. Safe to run as SYSTEM (Intune
+#     platform script, scheduled task) or as an admin one-liner.
 #
-# Why not MSI / why no --silent
-#   MeshCentral has no official MSI. -fullinstall is the silent install.
+#   One-liner (interactive / bootstrap - HTTPS only)
+#     irm https://tpg.vcc.net | iex
+#     Host THIS file at that URL (raw .ps1 text). irm | iex does not fetch
+#     the EXE; this script does.
 #
-# Notes
-#   RunAs:           SYSTEM or elevated admin
-#   Install switch:  -fullinstall  (baked in; do not add --silent)
-#   Service name:    Mesh Agent
-#   Default path:    C:\Program Files\Mesh Agent\MeshAgent.exe
-#   TLS:             script forces TLS 1.2 for older Windows PowerShell
-#   MotW:            downloaded EXE is Unblock-File'd before launch
-#   Idempotent:      exits 0 if Mesh Agent is already present
-#   Security:        both URLs must be HTTPS. Treat tpg.vcc.net like code
-#                    signing — anyone who can change that content can run
-#                    as whoever invoked irm | iex. Prefer locking the file
-#                    host to a known object key / no anonymous overwrite.
-# =============================================================================
+#   Deployment chain
+#     irm https://tpg.vcc.net | iex
+#       -> this script in memory
+#       -> if agent missing, download https://files.url.net/meshagent64.exe
+#       -> C:\Windows\Temp\meshagent64.exe -fullinstall
+#
+#   Why not MSI / why no --silent
+#     MeshCentral has no official MSI. -fullinstall is the silent install.
+#
+#   Notes
+#     RunAs:           SYSTEM or elevated admin
+#     Install switch:  -fullinstall  (baked in; do not add --silent)
+#     Service name:    Mesh Agent
+#     Default path:    C:\Program Files\Mesh Agent\MeshAgent.exe
+#     TLS:             script forces TLS 1.2 for older Windows PowerShell
+#     MotW:            downloaded EXE is Unblock-File'd before launch
+#     Idempotent:      exits 0 if Mesh Agent is already present
+#     Security:        both URLs must be HTTPS. Treat tpg.vcc.net like code
+#                      signing - anyone who can change that content can run
+#                      as whoever invoked irm | iex. Prefer locking the file
+#                      host to a known object key / no anonymous overwrite.
+#
+# Changelog:
+#   1.0 - First numbered version. Standard header; the log now
+#         records the version
+# ==============================================================
 
-# ---------------------------------------------------------------------------
-# CONFIGURATION
-# ---------------------------------------------------------------------------
-
+# ---- CONFIG --------------------------------------------------
+$ScriptVersion = '1.0'
 $InstallerUrl  = 'https://files.edgeintegrated.net/meshagent64-TPG.exe'
 $InstallerFile = 'meshagent64-TPG.exe'
 $WorkDir       = 'C:\Windows\Temp'
 $LogFile       = 'C:\Windows\Temp\MeshCentral-HTTPS-Deploy.log'
 $PostInstallWaitSeconds = 20
 $ExtraInstallArgs = @()
+# --------------------------------------------------------------
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
+# ---- Helpers -------------------------------------------------
 function Write-DeployLog {
     param([string]$Message)
     $line = '{0:yyyy-MM-dd HH:mm:ss}  {1}' -f (Get-Date), $Message
@@ -72,16 +76,13 @@ function Test-MeshAgentPresent {
     return $false
 }
 
-# ---------------------------------------------------------------------------
-# Main
-# ---------------------------------------------------------------------------
-
+# ---- Main ----------------------------------------------------
 $ErrorActionPreference = 'Continue'
 try {
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 } catch { }
 
-Write-DeployLog "==== MeshCentral HTTPS deploy start on $env:COMPUTERNAME ===="
+Write-DeployLog "==== MeshCentral HTTPS deploy v$ScriptVersion start on $env:COMPUTERNAME ===="
 
 if (Test-MeshAgentPresent) {
     $svc = Get-Service -Name 'Mesh Agent' -ErrorAction SilentlyContinue

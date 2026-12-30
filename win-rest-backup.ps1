@@ -1,67 +1,107 @@
-# ==============================================================================
-# Backup-JsonUpload.ps1
-# ------------------------------------------------------------------------------
-# Captures everything on this server needed to rebuild the Salesforce -> IIS
-# JSON upload endpoint and the Neogrid agent that picks up its files:
+# ==============================================================
+# rest-backup.ps1 - JSON upload endpoint and Neogrid agent backup
+# Edge Integrated - Edge Tools
 #
-#   iis\     Site, application(s), app pool(s), effective config, auth
-#            settings, and a copy of the IIS config files
-#   app\     Deployed application files (web.config, binaries, settings)
-#   cert\    SSL certificate bound to the site (.cer, public part only)
-#   agent\   Neogrid agent config files + full file listing w/ versions
-#   system\  Services, non-Microsoft scheduled tasks, installed software,
-#            IIS/Windows features, custom firewall rules, local accounts,
-#            http.sys bindings, NTFS permissions on referenced folders
+# Usage:
+#   .\rest-backup.ps1
 #
-# Also scans app + agent config files for folder paths (the drop folder)
-# and records whether they exist and who has access.
+# Notes:
+#   Captures everything on this server needed to rebuild the
+#   Salesforce -> IIS JSON upload endpoint and the Neogrid agent
+#   that picks up its files:
 #
-# Read-only against the server: it only lists/exports settings and copies
-# files. All output is staged in %TEMP%, then moved to the folder the
-# script runs from:
-#   .\Backup-JsonUpload-<HOST>-<timestamp>\  (+ .zip)
-# Aborts with the reason if that folder is inside the app, drop folder,
-# agent folder, or C:\Windows, or isn't writable.
+#     iis\     Site, application(s), app pool(s), effective config,
+#              auth settings, and a copy of the IIS config files
+#     app\     Deployed application files (web.config, binaries,
+#              settings)
+#     cert\    SSL certificate bound to the site (.cer, public part
+#              only)
+#     agent\   Neogrid agent config files + full file listing w/
+#              versions
+#     system\  Services, non-Microsoft scheduled tasks, installed
+#              software, IIS/Windows features, custom firewall
+#              rules, local accounts, http.sys bindings, NTFS
+#              permissions on referenced folders
 #
-# Run as Administrator in 64-bit PowerShell on the server.
+#   Also scans app + agent config files for folder paths (the drop
+#   folder) and records whether they exist and who has access.
 #
-# The output WILL contain secrets if the app/agent configs do (connection
-# strings, API keys). Store it accordingly.
+#   Read-only against the server: it only lists/exports settings
+#   and copies files. All output is staged in %TEMP%, then moved
+#   to the folder the script runs from:
 #
-# Not captured (see MANUAL-CHECKLIST.txt): source code, passwords,
-# Salesforce-side config, DNS, router/NAT, Neogrid account details.
+#     .\Backup-JsonUpload-<HOST>-<timestamp>\  (+ .zip)
 #
-# Each backup includes RESTORE-GUIDE.txt: step-by-step rebuild commands
-# filled in with the names, paths and settings from that run.
-# ------------------------------------------------------------------------------
-# Changelog
-#   1.6  Writes RESTORE-GUIDE.txt with step-by-step commands built from
-#        this run's values; folder permissions also saved restorable (.acl)
-#   1.5  Known drop folder (C:\JsonPayloads) in CONFIG: permissions saved,
-#        file count in summary, guarded against; checklist adds \JSON task
-#   1.4  Drop .pfx export (no password prompt); agent folder detection
-#        walks up from the service exe to the top Neogrid folder
-#   1.3  Numbered site picker replaces host-header auto-detect
-#   1.2  Output to execution directory (staged in %TEMP%); aborts if run
-#        from app/drop/agent/Windows folders or an unwritable folder
-#   1.1  Flag self-signed origin cert; checklist covers Cloudflare proxy
-#        settings and router Cloudflare-only IP restriction
-#   1.0  Initial version
-# ==============================================================================
+#   Aborts with the reason if that folder is inside the app, drop
+#   folder, agent folder, or C:\Windows, or isn't writable.
+#
+#   Run as Administrator in 64-bit PowerShell on the server.
+#
+#   The output WILL contain secrets if the app/agent configs do
+#   (connection strings, API keys). Store it accordingly.
+#
+#   Not captured (see MANUAL-CHECKLIST.txt): source code,
+#   passwords, Salesforce-side config, DNS, router/NAT, Neogrid
+#   account details.
+#
+#   Each backup includes RESTORE-GUIDE.txt: step-by-step rebuild
+#   commands filled in with the names, paths and settings from
+#   that run.
+#
+# Changelog:
+#   1.7 - House style: standard header, DarkCyan bars with a Cyan
+#         title. Errors no longer close the PowerShell window
+#         under irm | iex (exit replaced with return; still exits
+#         1 when run as a file)
+#   1.6 - Writes RESTORE-GUIDE.txt with step-by-step commands
+#         built from this run's values; folder permissions also
+#         saved restorable (.acl)
+#   1.5 - Known drop folder (C:\JsonPayloads) in CONFIG:
+#         permissions saved, file count in summary, guarded
+#         against; checklist adds \JSON task
+#   1.4 - Drop .pfx export (no password prompt); agent folder
+#         detection walks up from the service exe to the top
+#         Neogrid folder
+#   1.3 - Numbered site picker replaces host-header auto-detect
+#   1.2 - Output to execution directory (staged in %TEMP%); aborts
+#         if run from app/drop/agent/Windows folders or an
+#         unwritable folder
+#   1.1 - Flag self-signed origin cert; checklist covers
+#         Cloudflare proxy settings and router Cloudflare-only IP
+#         restriction
+#   1.0 - Initial version
+# ==============================================================
 
-# ---- CONFIG ------------------------------------------------------------------
-$Version    = "1.6"
-$SiteName   = ""                   # force a site name; blank = pick from a list
-$DropFolder = "C:\JsonPayloads"    # where the endpoint writes files for Neogrid
-$AgentMatch = "neogrid"            # matched against services, tasks, folders
-$ConfigExts = @(".config",".xml",".json",".ini",".properties",".yml",".yaml",".conf",".cfg",".settings")
-# ------------------------------------------------------------------------------
+# Under irm | iex there's no script file, and exit would close the window
+$RunFromFile = [bool]$MyInvocation.MyCommand.Path
+$Outcome     = @{ Ok = $true }
 
+& {
+
+# ---- CONFIG --------------------------------------------------
+$ScriptVersion = "1.7"
+$SiteName      = ""                   # force a site name; blank = pick from a list
+$DropFolder    = "C:\JsonPayloads"    # where the endpoint writes files for Neogrid
+$AgentMatch    = "neogrid"            # matched against services, tasks, folders
+$ConfigExts    = @(".config",".xml",".json",".ini",".properties",".yml",".yaml",".conf",".cfg",".settings")
+# --------------------------------------------------------------
+
+# ---- Output --------------------------------------------------
 function Write-Ok   ($m) { Write-Host "[+] $m" -ForegroundColor Green }
 function Write-Info ($m) { Write-Host "[*] $m" -ForegroundColor Cyan }
 function Write-Warn ($m) { Write-Host "[!] $m" -ForegroundColor Yellow }
 function Write-Err  ($m) { Write-Host "[x] $m" -ForegroundColor Red }
 
+function Write-Section {
+    param([string]$Label)
+    $bar = '=' * 60
+    Write-Host ''
+    Write-Host $bar -ForegroundColor DarkCyan
+    Write-Host $Label.ToUpper() -ForegroundColor Cyan
+    Write-Host $bar -ForegroundColor DarkCyan
+}
+
+# ---- Helpers -------------------------------------------------
 function Get-SafeName ($s) { (($s -replace '[\\/:*?"<>| ]', '_').Trim('_')) }
 
 function Find-ReferencedPaths {
@@ -81,17 +121,15 @@ function Find-ReferencedPaths {
     return $found
 }
 
-Write-Host ""
-Write-Host "Backup-JsonUpload v$Version" -ForegroundColor White
-Write-Host ""
+Write-Section "JSON Upload Backup v$ScriptVersion"
 
-# ---- Preflight ---------------------------------------------------------------
+# ---- Preflight -----------------------------------------------
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-if (-not $isAdmin) { Write-Err "Run this from an elevated (Administrator) PowerShell."; exit 1 }
-if (-not [Environment]::Is64BitProcess) { Write-Err "Run this from 64-bit PowerShell (32-bit can't read IIS config)."; exit 1 }
+if (-not $isAdmin) { Write-Err "Run this from an elevated (Administrator) PowerShell."; $Outcome.Ok = $false; return }
+if (-not [Environment]::Is64BitProcess) { Write-Err "Run this from 64-bit PowerShell (32-bit can't read IIS config)."; $Outcome.Ok = $false; return }
 
 $AppCmd = "$env:windir\System32\inetsrv\appcmd.exe"
-if (-not (Test-Path $AppCmd)) { Write-Err "appcmd.exe not found - is IIS installed?"; exit 1 }
+if (-not (Test-Path $AppCmd)) { Write-Err "appcmd.exe not found - is IIS installed?"; $Outcome.Ok = $false; return }
 
 function Invoke-AppCmdXml { [xml]((& $AppCmd @args /xml) -join "`n") }
 
@@ -104,7 +142,8 @@ $Out     = Join-Path $env:TEMP $Name   # staging - moved to $ExecDir at the end
 # starts in System32) and must be writable. Checked before any work.
 if (($ExecDir.TrimEnd('\') + '\').StartsWith($env:windir.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) {
     Write-Err "Running from $ExecDir (inside $env:windir). cd to another folder, e.g. C:\Temp, and run again."
-    exit 1
+    $Outcome.Ok = $false
+    return
 }
 try {
     $probe = Join-Path $ExecDir ".write-test-$Stamp"
@@ -112,30 +151,31 @@ try {
     Remove-Item $probe -Force
 } catch {
     Write-Err "Can't write to $ExecDir. Run from a folder you can write to."
-    exit 1
+    $Outcome.Ok = $false
+    return
 }
 foreach ($d in "iis", "app", "cert", "agent", "system", "system\tasks", "system\acl") {
     New-Item -ItemType Directory -Path (Join-Path $Out $d) -Force | Out-Null
 }
 $Summary = New-Object System.Collections.Generic.List[string]
-$Summary.Add("Backup-JsonUpload v$Version")
+$Summary.Add("Backup-JsonUpload v$ScriptVersion")
 $Summary.Add("Server : $env:COMPUTERNAME")
 $Summary.Add("OS     : $((Get-CimInstance Win32_OperatingSystem).Caption)")
 $Summary.Add("Taken  : $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')")
 $Summary.Add("")
 Write-Info "Staging: $Out"
 
-# ---- IIS site ----------------------------------------------------------------
+# ---- IIS site ------------------------------------------------
 $siteNodes = @((Invoke-AppCmdXml list site /config).appcmd.SITE)
 if (-not $SiteName) {
     Write-Host ""
-    Write-Host "    IIS sites on this server:" -ForegroundColor White
+    Write-Host "IIS sites on this server:" -ForegroundColor White
     for ($i = 0; $i -lt $siteNodes.Count; $i++) {
-        Write-Host ("      {0}) {1}  [{2}]" -f ($i + 1), $siteNodes[$i].'SITE.NAME', $siteNodes[$i].bindings)
+        Write-Host ("{0}) {1}  [{2}]" -f ($i + 1), $siteNodes[$i].'SITE.NAME', $siteNodes[$i].bindings) -ForegroundColor White
     }
-    Write-Host ""
+    Write-Host ('-' * 60) -ForegroundColor DarkCyan
     do {
-        $pick = Read-Host "    Enter the number of the site to back up"
+        $pick = Read-Host "Enter the number of the site to back up"
         $n = 0
         $valid = [int]::TryParse($pick, [ref]$n) -and $n -ge 1 -and $n -le $siteNodes.Count
         if (-not $valid) { Write-Warn "Enter a number from 1 to $($siteNodes.Count)" }
@@ -146,7 +186,8 @@ $site = $siteNodes | Where-Object { $_.'SITE.NAME' -eq $SiteName }
 if (-not $site) {
     Remove-Item -LiteralPath $Out -Recurse -Force -ErrorAction SilentlyContinue
     Write-Err "Site '$SiteName' not found."
-    exit 1
+    $Outcome.Ok = $false
+    return
 }
 Write-Ok "Site: $SiteName  [$($site.bindings)]"
 
@@ -198,7 +239,7 @@ Copy-Item "$env:windir\System32\inetsrv\config\*.config" (Join-Path $Out "iis\in
 Write-Ok "Copied applicationHost.config and related IIS config"
 $Summary.Add("")
 
-# ---- Application files + referenced paths ------------------------------------
+# ---- Application files + referenced paths --------------------
 $Summary.Add("== Application files ==")
 $appPhysPaths = @()
 foreach ($v in $vdirNodes) {
@@ -216,7 +257,7 @@ foreach ($phys in $appPhysPaths) {
         Select-Object -ExpandProperty FullName
 }
 
-# ---- Neogrid agent -----------------------------------------------------------
+# ---- Neogrid agent -------------------------------------------
 $services = Get-CimInstance Win32_Service
 $services | Select-Object Name, DisplayName, State, StartMode, StartName, PathName |
     Sort-Object Name | Export-Csv (Join-Path $Out "system\services.csv") -NoTypeInformation
@@ -266,7 +307,7 @@ foreach ($dir in $agentDirs) {
 }
 if ($agentDirs.Count -eq 0) { $Summary.Add("Folder   : none found"); Write-Warn "No install folder matching '$AgentMatch'" }
 
-# ---- Referenced folders (drop folder etc.) -----------------------------------
+# ---- Referenced folders (drop folder etc.) -------------------
 $refPaths = @(Find-ReferencedPaths -Files ($appCfgFiles + $agentCfgFiles))
 $dataDirs = @()
 $Summary.Add("")
@@ -311,7 +352,8 @@ if ($conflict.Count -gt 0) {
     Remove-Item -LiteralPath $Out -Recurse -Force -ErrorAction SilentlyContinue
     Write-Err "Running from $ExecDir, which is inside $($conflict[0])."
     Write-Err "Backup files there could be picked up by the app or Neogrid agent. Run from another folder, e.g. C:\Temp."
-    exit 1
+    $Outcome.Ok = $false
+    return
 }
 
 # NTFS permissions on app folders + referenced folders
@@ -334,7 +376,7 @@ foreach ($phys in $appPhysPaths) {
 }
 $Summary.Add("")
 
-# ---- Certificate -------------------------------------------------------------
+# ---- Certificate ---------------------------------------------
 $Summary.Add("== SSL certificate ==")
 $ssl = netsh http show sslcert
 $ssl | Out-File (Join-Path $Out "system\netsh-sslcert.txt") -Encoding utf8
@@ -376,7 +418,7 @@ foreach ($e in ($certEntries | Sort-Object Hash -Unique)) {
 if ($certEntries.Count -eq 0) { $Summary.Add("No https binding/cert found for this site"); Write-Warn "No SSL cert found for site bindings" }
 $Summary.Add("")
 
-# ---- System context ----------------------------------------------------------
+# ---- System context ------------------------------------------
 # Scheduled tasks (non-Microsoft) - catches agent schedules and cert renewal
 $tasks = @(Get-ScheduledTask | Where-Object { $_.TaskPath -notlike "\Microsoft\*" })
 foreach ($t in $tasks) {
@@ -441,7 +483,7 @@ try {
     Write-Warn "Couldn't read local accounts (domain controller?) - document the service account manually"
 }
 
-# ---- Summary + checklist -----------------------------------------------------
+# ---- Summary + checklist -------------------------------------
 $checklist = @"
 MANUAL CHECKLIST - things this backup can't capture
 ===================================================
@@ -499,7 +541,7 @@ MANUAL CHECKLIST - things this backup can't capture
     does - it needs that account's password to be re-created.
 "@
 
-# ---- Restore guide -----------------------------------------------------------
+# ---- Restore guide -------------------------------------------
 # Written from this run's values so the commands match what was backed up.
 $G = New-Object System.Collections.Generic.List[string]
 function Add-G { param([string]$s = "") $G.Add($s) }
@@ -525,7 +567,7 @@ $hosting      = $software | Where-Object { $_.DisplayName -match "Hosting" } | S
 $restoreTasks = @($tasks | Where-Object { $_.TaskName -notlike "Optimize Start Menu*" -and $_.TaskName -notlike "ShadowCopyVolume*" -and $_.TaskPath -notlike "\GoogleSystem\*" })
 
 Add-G "RESTORE GUIDE - JSON upload endpoint + Neogrid agent"
-Add-G "Generated by Backup-JsonUpload v$Version from $env:COMPUTERNAME on $(Get-Date -Format 'yyyy-MM-dd')"
+Add-G "Generated by Backup-JsonUpload v$ScriptVersion from $env:COMPUTERNAME on $(Get-Date -Format 'yyyy-MM-dd')"
 Add-G "===================================================================="
 Add-G ""
 Add-G "Target: a fresh Windows Server with the same name/domain if possible"
@@ -716,7 +758,7 @@ $Summary | Out-File (Join-Path $Out "SUMMARY.txt") -Encoding utf8
 $checklist | Out-File (Join-Path $Out "MANUAL-CHECKLIST.txt") -Encoding utf8
 $G | Out-File (Join-Path $Out "RESTORE-GUIDE.txt") -Encoding utf8
 
-# ---- Move to execution directory ---------------------------------------------
+# ---- Move to execution directory -----------------------------
 $Final = Join-Path $ExecDir $Name
 $zip   = "$Final.zip"
 Copy-Item -LiteralPath $Out -Destination $Final -Recurse -Force
@@ -731,3 +773,7 @@ Write-Ok "Backup zip   : $zip"
 Write-Warn "Zip may contain secrets from app/agent configs. Move it off the server and store securely."
 Write-Info "Work through MANUAL-CHECKLIST.txt for the pieces that live outside this server."
 Write-Host ""
+
+}
+
+if ($RunFromFile -and -not $Outcome.Ok) { exit 1 }

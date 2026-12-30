@@ -1,332 +1,386 @@
-# ============================================================================
-# gyb-toolkit.ps1 v4.4
-# ----------------------------------------------------------------------------
-# All-in-one menu-driven toolkit for GYB (Got Your Back): backs up the mail,
-# contacts and calendars of Google Workspace and personal Gmail accounts,
-# restores backups into Gmail or Workspace accounts, and pulls attachments out
-# of backups. Workspace work uses a domain-wide-delegated service account per
-# domain (no per-mailbox password or consent); Gmail accounts use a one-time
-# browser sign-in each.
+# ==============================================================
+# gyb-toolkit.ps1 - Google Workspace and Gmail backup and restore
+# Edge Integrated - Edge Tools
 #
-# MAIN MENU
-#   1) Back up Google Workspace mailboxes
-#   2) Back up personal Gmail accounts
-#   3) Restore backups into Gmail or Workspace accounts
-#   4) Extract attachments from backups (Media, Documents or All)
-#   Backups and restores then ask which of Mail, Contacts and Calendar to
-#   include (Enter for all; -Include answers it up front).
-#
-# WHAT IT DOES ON EVERY RUN
-#   - Installs a portable copy of GYB to %LOCALAPPDATA%\EdgeTools\gyb if it's
-#     missing (latest Windows release from GitHub - no Python needed), and
-#     checks for a newer GYB, asking before it updates. Keys and sign-ins
-#     are kept across updates.
-#   - Blocks sleep until the window is closed, so long runs aren't cut off.
-#   - Writes a session log to %LOCALAPPDATA%\EdgeTools\logs and always cleans
-#     up its scratch files in %LOCALAPPDATA%\EdgeTools\temp.
-#   - Shows GYB's progress as one updating line. Messages Google skips while
-#     busy (503s and the like) and batches it refuses are counted on that
-#     line, and the mailbox is re-run once automatically to pick them up.
-#     Messages Google refuses outright are counted separately, with its
-#     reasons listed at the end. Anything still missing marks the mailbox
-#     PARTIAL in the end-of-run summary.
-#
-# WORKSPACE BACKUP (option 1)
-#   - Lists the Workspace domains already set up and asks which one to use,
-#     or sets up a new one. Each domain keeps its own key and saved admin
-#     under %LOCALAPPDATA%\EdgeTools\gyb-domains\<domain>, so domains in
-#     different organizations don't interfere.
-#   - New domain: a setup checklist walks through the Cloud project, service
-#     account (or reusing an existing one), APIs to enable (Gmail, Admin SDK,
-#     Drive) and domain-wide delegation in the Admin console. A key .json in
-#     the script folder or Downloads is offered automatically.
-#   - Checks the key against Google before use; if a mailbox comes back "not
-#     authorized", it offers to swap in a different key for that domain.
-#   - Mailboxes come from the Workspace directory, a text file, or typed
-#     addresses, shown as a numbered list you pick from ("2,5,8-10").
-#   - Asks what to include and where to save the backups after the
-#     mailboxes are picked, then backs each one up into its own folder.
-#     Re-running only downloads new mail.
-#
-# GMAIL BACKUP (option 2) AND RESTORE (option 3)
-#   - Restore lists backups from every folder you've backed up to, then pairs
-#     each one you pick with a target account and an optional extra label.
-#     Original labels are always kept. It checks the target's free space
-#     first, and re-running resumes where the last restore stopped.
-#   - Workspace targets restore through that domain's service account; a
-#     domain not set up yet can be added during the restore.
-#   - Gmail accounts (backup or restore target) are signed in up front, so
-#     the runs themselves are unattended. The first time, a walkthrough
-#     creates the Google sign-in client GYB needs for personal accounts in a
-#     Cloud project you choose; each account is added as a test user and
-#     signed in once. Saved under %LOCALAPPDATA%\EdgeTools\gyb-personal.
-#     These sign-ins expire after about a week; the script notices and signs
-#     the account in again.
-#
-# EXTRACT ATTACHMENTS (option 4)
-#   - Saves attachments under <backup folder>\extracted\media, \documents and
-#     \other (archives fall under All) as YYYY-MMDD_<hash>_<name>, lowercase
-#     with accented letters swapped for plain ones. Re-running only adds
-#     what's new. Images and video under 15 KB are skipped (-MinMediaSize 0
-#     keeps everything).
-#
-# CONTACTS AND CALENDAR
-#   - Mail goes through GYB; contacts and calendars go through Google's People
-#     and Calendar APIs. Each backup folder gets contacts\contacts.vcf and
-#     calendar\<name>.ics to open anywhere, plus a .json copy of each that
-#     restores use (it keeps contact labels and changed or cancelled
-#     occurrences of repeating events).
-#   - Workspace: the domain's service account needs two more delegated scopes
-#     (contacts, calendar) and the People and Calendar APIs turned on in its
-#     project. The script checks and walks through whatever is missing.
-#   - Gmail: one more browser sign-in per account, made by this script
-#     (GYB's sign-in only covers mail), saved as
-#     gyb-personal\<address>.contacts-calendar.json with the token protected
-#     for this Windows user only.
-#   - Restores keep contact labels and add your label to each contact.
-#     Events keep their IDs, so re-running updates rather than duplicates
-#     them, and guests aren't emailed. With a label, events go into a
-#     separate calendar named after it. Google won't import birthdays,
-#     events Gmail added (flights and the like), out-of-office or working-
-#     location entries; those are counted and skipped. Contact photos aren't
-#     restored.
-#
-#   Re-running anything is safe: finished setup steps are skipped and GYB
-#   picks up where it left off. Nothing here needs an elevated PowerShell.
-#
-# REQUIREMENTS
-#   - Windows 10/11, PowerShell 5.1+
-#   - Workspace: a super admin to authorize each domain's service account
-#   - Gmail: a Google Cloud project to hold the personal sign-in client
-#   - Outbound HTTPS to github.com, accounts.google.com, *.googleapis.com
-#
-# USAGE
-#   .\gyb-toolkit.ps1
-#       Interactive: shows the main menu.
-#
-#   .\gyb-toolkit.ps1 -Mailboxes user1@domain.com,user2@domain.com
-#   .\gyb-toolkit.ps1 -MailboxListPath C:\lists\mailboxes.txt
-#   .\gyb-toolkit.ps1 -Domain example.com -PullFromDirectory
-#       Workspace backup without the menu (any backup-only parameter implies
-#       -Mode Backup). List files take one address per line; blank lines and
-#       lines starting with # are ignored.
-#
-#   .\gyb-toolkit.ps1 -Mode GmailBackup
-#   .\gyb-toolkit.ps1 -Mode Restore
-#   .\gyb-toolkit.ps1 -Mode Extract -ExtractType Documents
-#       Jump straight to a menu option.
-#
-#   .\gyb-toolkit.ps1 -Mode Restore -Include Contacts,Calendar
-#       Choose what to include up front (Mail, Contacts, Calendar or All).
-#       Runs given -Mailboxes or -MailboxListPath (scheduled tasks) stay
-#       mail-only unless -Include says otherwise.
-#
-#   .\gyb-toolkit.ps1 -SkipBackup        Set up a domain only, no backups
-#   .\gyb-toolkit.ps1 -Reauthorize       Redo a domain's service account setup
-#   .\gyb-toolkit.ps1 -SkipUpdateCheck   Don't check GitHub for a newer GYB
-#   .\gyb-toolkit.ps1 -Help              Full parameter list
-#
-# REMOTE USE (no saved copy needed)
+# Usage:
 #   irm gyb.vcc.net | iex
-#       Fully interactive run, same as the first example above.
-#
 #   & ([scriptblock]::Create((irm gyb.vcc.net))) -Mode Restore
-#       Same as running the saved file with parameters.
+#   .\gyb-toolkit.ps1 -Mailboxes user1@domain.com,user2@domain.com
+#   .\gyb-toolkit.ps1 -Domain example.com -PullFromDirectory
+#   .\gyb-toolkit.ps1 -Mode Extract -ExtractType Documents
+#   .\gyb-toolkit.ps1 -Mode Restore -Include Contacts,Calendar
+#   .\gyb-toolkit.ps1 -Help
 #
-#   Either way it never closes your PowerShell window, and everything it
-#   keeps (GYB, keys, sign-ins, logs, scratch files) lives under
-#   %LOCALAPPDATA%\EdgeTools. Backups go to %USERPROFILE%\GYB-Backups unless
-#   you choose another folder.
+# Parameters (all optional):
+#   -Mode               Backup, GmailBackup, Restore or Extract.
+#                       Skips the menu. Any backup-only parameter
+#                       implies Backup
+#   -Domain             Workspace domain to use or set up
+#   -Mailboxes          One or more addresses to back up
+#   -MailboxListPath    Text file, one address per line. Blank
+#                       lines and lines starting with # are
+#                       ignored
+#   -PullFromDirectory  Mailbox list from the Workspace directory
+#   -DirectoryAdmin     Admin to use for the directory lookup
+#   -Include            Mail, Contacts, Calendar or All. Runs
+#                       given -Mailboxes or -MailboxListPath
+#                       (scheduled tasks) stay mail-only without
+#                       it
+#   -ExtractType        Media, Documents or All
+#   -MinMediaSize       Skip images and video under this many
+#                       bytes (default 15360, 0 keeps everything)
+#   -BackupRoot         Where backups go (default
+#                       %USERPROFILE%\GYB-Backups)
+#   -InstallDir         Where GYB goes (default
+#                       %LOCALAPPDATA%\EdgeTools)
+#   -TempDir            Scratch folder (default EdgeTools\temp)
+#   -LogDir             Session logs (default EdgeTools\logs)
+#   -TestMailbox        Address for the sign-in check
+#   -Reauthorize        Redo a domain's service account setup
+#   -SkipBackup         Set up a domain only, no backups
+#   -SkipUpdateCheck    Don't check GitHub for a newer GYB
+#   -Help               Print the full parameter list
 #
-# CHANGELOG (newest first)
-#   4.4  Contacts and calendars: backups and restores now ask which of Mail,
-#        Contacts and Calendar to include. Contacts are saved as .vcf and
-#        calendars as .ics (plus .json copies for restoring) in each backup
-#        folder, and restored with their labels, repeats and exceptions,
-#        without duplicates on re-runs. Workspace domains get two more
-#        delegated scopes; Gmail accounts get a second sign-in for these.
-#        The setup walkthroughs now include the People and Calendar APIs.
-#        The closing line no longer says to re-run when the only problems
-#        were items Google refused.
-#   4.3  Progress line now tells "Google busy" (overloaded, fixed by a re-run)
-#        apart from messages Google refused outright, such as one it won't
-#        import during a restore. Refusals alone don't trigger the automatic
-#        second pass, and Google's reasons are listed when the mailbox ends.
-#        Clearer Gmail sign-in step: the instructions now go in order (press
-#        Enter to open GYB's menu, then 0, 5, 7), and while the menu is open
-#        the window's title bar shows the keys to press, since GYB clears the
-#        screen. Header notes rewritten to match what the toolkit does now.
-#   4.2  Fixed Gmail sign-in hanging on a blank screen: GYB's permissions menu
-#        was being captured instead of shown, so it waited for input you
-#        couldn't see. GYB now gets the console directly for sign-ins.
-#   4.1  A whole batch Google refuses (GYB's "400: ... - Giving up." lines, e.g.
-#        "Precondition check failed") now counts like skipped messages: shown
-#        on the progress line instead of printed, and it triggers the
-#        automatic second pass and PARTIAL status. -Mailboxes a,b,c now works
-#        when the script is started with "powershell -File" (scheduled tasks),
-#        which passed the list as one string.
-#   4.0  Extracted filenames now start with the date as YYYY-MMDD
-#        (2026-1120_<hash>_name). "Already extracted" now matches on the hash
-#        alone, so files saved under earlier date or name formats still count
-#        as done.
-#   3.9  Extracted filenames are all lowercase (beach_day.jpg). Files already
-#        saved in mixed case still count as extracted.
-#   3.8  Extracted filenames keep accented letters as their plain versions
-#        (Resume.docx, not R_sum_.docx). "Already extracted" is now decided
-#        by the date + hash part of the name, so a file saved under an older
-#        naming rule isn't extracted again.
-#   3.7  New main option 4: extract attachments from backups - Media
-#        (images/video), Documents (PDF, Office, OpenDocument, RTF, TXT, CSV)
-#        or All (adds archives and everything else). Files go next to each
-#        backup in extracted\media, \documents and \other, named
-#        YYYY-MM-DD_<hash>_<name> like extract-gyb-media.sh, so re-running
-#        after a new backup only adds new attachments. Images/video under
-#        15 KB (signature logos, tracking pixels) are skipped. Emails are read
-#        by a small built-in MIME parser compiled on first use - nothing to
-#        download.
-#   3.6  Sleep stays blocked until the PowerShell window is closed rather than
-#        being released when the run ends, so the window doubles as a
-#        keep-awake tool.
-#   3.5  Renamed from Backup-GYBMailboxes.ps1 to gyb-toolkit.ps1, since it now
-#        backs up and restores both Workspace and Gmail accounts.
-#   3.4  Status lines read as plain sentences ("Sleep blocked until this run
-#        finishes", "GYB is up to date") instead of a label column with the
-#        value set off to the side.
-#   3.3  Back up personal Gmail accounts too (start menu option 2, or -Mode
-#        GmailBackup), using the same saved browser sign-ins as restores.
-#        Sign-ins now ask for GYB's "Backup And Restore" permission so one
-#        sign-in does both; older restore-only sign-ins are redone when first
-#        used for a backup. Messages Google skips with "service unavailable"
-#        (503) errors are now counted on the progress line instead of
-#        flooding the screen, and a mailbox that finished with skipped
-#        messages is run once more automatically to pick them up. The start
-#        menu is now 1) Workspace backup 2) Gmail backup 3) Restore.
-#   3.2  Restores can now go into Google Workspace accounts as well as
-#        personal Gmail: an address in a Workspace domain set up here restores
-#        through that domain's service account, and an unknown domain can be
-#        set up on the spot. Free-space check now covers Workspace targets too
-#        (uses the drive.appdata scope already delegated; needs the Drive API
-#        on in the project). Keys are now marked verified once they work; an
-#        unverified key is shown as such and you're asked whether to keep it,
-#        and a "client not authorized" failure offers to choose a different key
-#        and retry instead of stopping. New-service-account walkthrough also
-#        enables the Drive API.
-#   3.1  Blocks idle sleep for the whole run (same method as the Backblaze
-#        script, no admin needed), released when the run ends, fails or is
-#        stopped with Ctrl+C. The screen can still turn off.
-#   3.0  Restore mode: restore backups into personal Gmail accounts, chosen at
-#        the start or with -Mode Restore. Lists backups from every folder
-#        backups were saved to (now remembered), shows where each was already
-#        restored, pairs each chosen backup with a Gmail account and optional
-#        extra label, signs new or expired accounts in up front, checks free
-#        storage, confirms, then restores one after another with the same
-#        progress line, log and summary as backups. Failed backups now also
-#        set a non-zero exit code.
-#   2.9  New-service-account wizard now also enables the Admin SDK API
-#        (without it a new project's mailbox picker fails with a 403), says
-#        "create or select" for the project, and explains the "key creation
-#        is disabled" organization policy if Google blocks the key. Directory
-#        errors now show Google's actual reason on Windows PowerShell 5.1
-#        instead of a bare "(403) Forbidden".
-#   2.8  Multiple Workspace domains: each gets its own folder under
-#        EdgeTools\gyb-domains (key + saved directory admin), chosen from a
-#        numbered list at start or with -Domain, and passed to GYB with
-#        --config-folder. A new domain can reuse an existing service
-#        account and only needs delegation authorized in its own Admin
-#        console. The pre-2.8 key next to gyb.exe is moved into a folder
-#        named after its saved admin's domain. Startup output is now a
-#        short aligned checklist. Fixed the GYB update check never firing:
-#        GYB's own update nag was mixed into its version output so the
-#        version couldn't be read; the nag is now switched off with
-#        noupdatecheck.txt (also removes its 15-second wait).
-#   2.7  Runs remotely via "irm gyb.vcc.net | iex" or with parameters via
-#        "& ([scriptblock]::Create((irm gyb.vcc.net))) -Param ...", as well
-#        as from a saved file. No more "exit" calls outside file mode, so
-#        it can't close the console. Session logs moved to -LogDir
-#        (default %LOCALAPPDATA%\EdgeTools\logs) since remote runs have no
-#        script folder. Service account JSON auto-detect now checks the
-#        current folder as well as the script's folder. Replaced
-#        "#requires" with an explicit PowerShell version check.
-#   2.6  Install/update scratch files (downloaded zip, extraction staging,
-#        key-preservation backup) now go under a new -TempDir, defaulting
-#        to %LOCALAPPDATA%\EdgeTools\temp, instead of the system %TEMP%.
-#   2.5  Install/update's scratch files (downloaded zip, extraction
-#        staging folder, key-preservation backup folder) are now cleaned
-#        up in a finally block, so a failure partway through no longer
-#        leaves orphaned folders in %TEMP%. Also fixed three duplicated
-#        "CHANGELOG (newest first)" header lines here from an earlier
-#        edit - cosmetic, no functional impact.
-#   2.4  Installs now always land in $InstallDir\gyb\gyb.exe - extraction
-#        goes to a scratch folder first, then whatever sits next to
-#        gyb.exe gets moved into a "gyb" folder we name ourselves, instead
-#        of trusting the release zip's internal layout. Also fixes a real
-#        bug this introduced: an update would have deleted the existing
-#        oauth2service.json (and saved directory admin) along with the
-#        old files - those are now backed up and restored across the
-#        swap.
-#   2.3  Default install path simplified to %LOCALAPPDATA%\EdgeTools - the
-#        release zip already contains its own "gyb" subfolder, so the
-#        previous \EdgeTools\GYB default just duplicated that layer.
-#   2.2  Default install path moved under %LOCALAPPDATA%\EdgeTools\GYB to
-#        keep tool data grouped under one parent folder. Added a check
-#        against GitHub's latest release when GYB is already installed -
-#        prompts to update if a newer version exists (-SkipUpdateCheck to
-#        skip it and keep the pinned version).
-#   2.1  Blank stderr noise from GYB (shown as a bare
-#        "System.Management.Automation.RemoteException" line once the
-#        progress-collapsing logic started extracting message text
-#        itself) is now dropped from the live display instead of printed.
-#        Still captured in the log file; real error messages still show.
-#   2.0  Backup-location prompt now comes after mailbox selection instead
-#        of before, so you pick who's being backed up first and where to
-#        put it second.
-#   1.9  GYB's repeating per-batch lines ("Got N Message IDs", "backed up
-#        N of M messages") now overwrite a single status line on screen
-#        instead of scrolling one line per batch. Milestone lines ("Using
-#        backup folder...", "GYB needs to...") still print normally, and
-#        the log file still gets every line, uncollapsed.
-#   1.8  Now keeps a full session log (session-log-<timestamp>.log) next to
-#        the script itself, capturing everything from the version banner
-#        onward - setup steps, the pre-flight test, and all GYB output,
-#        including any stray "NativeCommandError" noise from merged
-#        stderr. Independent of -BackupRoot, so it's still there even if
-#        that's a network/removable drive.
-#   1.7  Now confirms the backup destination folder (showing the default,
-#        editable) before gathering mailboxes, instead of silently using
-#        %USERPROFILE%\GYB-Backups. Skipped when -BackupRoot is passed
-#        explicitly.
-#   1.6  Directory pull failures now surface Google's actual JSON error
-#        body instead of a generic "(403) Forbidden" - and the hint text
-#        now calls out the Admin SDK API needing to be enabled in the
-#        Cloud project, which is a separate step from Gmail API and easy
-#        to miss.
-#   1.5  Pre-flight auth test no longer asks for a separate throwaway
-#        mailbox - it now reuses the first address from whatever list you
-#        end up with (directory pull, file, or typed). -SkipBackup still
-#        asks on its own since there's no list to draw from in that mode.
-#   1.4  Added an option to auto-pull the full mailbox list from the
-#        Workspace directory (Admin SDK) instead of typing or maintaining
-#        a file, then run it through the same numbered picker. Needs one
-#        extra delegated scope -
-#        https://www.googleapis.com/auth/admin.directory.user.readonly -
-#        on top of the three already in use; the delegation step now
-#        mentions it. Signs its own JWT for this since Windows
-#        PowerShell's .NET runtime can't import PKCS#8 keys directly.
-#   1.3  Mailbox lists (from -MailboxListPath or typed in) now show as a
-#        numbered menu - pick a subset with something like "2,5,8-10", or
-#        press Enter to use all of them.
-#   1.2  Fixed a bug where GYB's own console output leaked into the
-#        auth-test return value, making a successful test look like a
-#        failure. Native command output is now routed through Out-Host so
-#        it can't get captured.
-#   1.1  Auto-detect a service account JSON sitting next to the script and
-#        offer to use it; added a shortcut for "I already have a key" /
-#        "delegation's already done" so the wizard only asks about what's
-#        actually missing.
-#   1.0  Initial version - GYB install, service account wizard, mailbox
-#        loop with logging/summary.
-# ============================================================================
-
+# Notes:
+#   All-in-one menu-driven toolkit for GYB (Got Your Back): backs
+#   up the mail, contacts and calendars of Google Workspace and
+#   personal Gmail accounts, restores backups into Gmail or
+#   Workspace accounts, and pulls attachments out of backups.
+#   Workspace work uses a domain-wide-delegated service account
+#   per domain (no per-mailbox password or consent); Gmail
+#   accounts use a one-time browser sign-in each.
+#
+#   What it does on every run:
+#     - Installs a portable copy of GYB to
+#       %LOCALAPPDATA%\EdgeTools\gyb if it's missing (latest
+#       Windows release from GitHub - no Python needed), and
+#       checks for a newer GYB, asking before it updates. Keys and
+#       sign-ins are kept across updates.
+#     - Blocks sleep until the window is closed, so long runs
+#       aren't cut off.
+#     - Writes a session log to %LOCALAPPDATA%\EdgeTools\logs and
+#       always cleans up its scratch files in
+#       %LOCALAPPDATA%\EdgeTools\temp.
+#     - Shows GYB's progress as one updating line. Messages Google
+#       skips while busy (503s and the like) and batches it
+#       refuses are counted on that line, and the mailbox is
+#       re-run once automatically to pick them up. Messages Google
+#       refuses outright are counted separately, with its reasons
+#       listed at the end. Anything still missing marks the
+#       mailbox PARTIAL in the end-of-run summary.
+#
+#   Workspace backup (option 1):
+#     - Lists the Workspace domains already set up and asks which
+#       one to use, or sets up a new one. Each domain keeps its
+#       own key and saved admin under
+#       %LOCALAPPDATA%\EdgeTools\gyb-domains\<domain>, so domains
+#       in different organizations don't interfere.
+#     - New domain: a setup checklist walks through the Cloud
+#       project, service account (or reusing an existing one),
+#       APIs to enable (Gmail, Admin SDK, Drive) and domain-wide
+#       delegation in the Admin console. A key .json in the script
+#       folder or Downloads is offered automatically.
+#     - Checks the key against Google before use; if a mailbox
+#       comes back "not authorized", it offers to swap in a
+#       different key for that domain.
+#     - Mailboxes come from the Workspace directory, a text file,
+#       or typed addresses, shown as a numbered list you pick from
+#       ("2,5,8-10").
+#     - Asks what to include and where to save the backups after
+#       the mailboxes are picked, then backs each one up into its
+#       own folder. Re-running only downloads new mail.
+#
+#   Gmail backup (option 2) and restore (option 3):
+#     - Restore lists backups from every folder you've backed up
+#       to, then pairs each one you pick with a target account and
+#       an optional extra label. Original labels are always kept.
+#       It checks the target's free space first, and re-running
+#       resumes where the last restore stopped.
+#     - Workspace targets restore through that domain's service
+#       account; a domain not set up yet can be added during the
+#       restore.
+#     - Gmail accounts (backup or restore target) are signed in up
+#       front, so the runs themselves are unattended. The first
+#       time, a walkthrough creates the Google sign-in client GYB
+#       needs for personal accounts in a Cloud project you choose;
+#       each account is added as a test user and signed in once.
+#       Saved under %LOCALAPPDATA%\EdgeTools\gyb-personal. These
+#       sign-ins expire after about a week; the script notices and
+#       signs the account in again.
+#
+#   Extract attachments (option 4):
+#     - Saves attachments under <backup folder>\extracted\media,
+#       \documents and \other (archives fall under All) as
+#       YYYY-MMDD_<hash>_<name>, lowercase with accented letters
+#       swapped for plain ones. Re-running only adds what's new.
+#       Images and video under 15 KB are skipped (-MinMediaSize 0
+#       keeps everything).
+#
+#   Contacts and calendar:
+#     - Mail goes through GYB; contacts and calendars go through
+#       Google's People and Calendar APIs. Each backup folder gets
+#       contacts\contacts.vcf and calendar\<name>.ics to open
+#       anywhere, plus a .json copy of each that restores use (it
+#       keeps contact labels and changed or cancelled occurrences
+#       of repeating events).
+#     - Workspace: the domain's service account needs two more
+#       delegated scopes (contacts, calendar) and the People and
+#       Calendar APIs turned on in its project. The script checks
+#       and walks through whatever is missing.
+#     - Gmail: one more browser sign-in per account, made by this
+#       script (GYB's sign-in only covers mail), saved as
+#       gyb-personal\<address>.contacts-calendar.json with the
+#       token protected for this Windows user only.
+#     - Restores keep contact labels and add your label to each
+#       contact. Events keep their IDs, so re-running updates
+#       rather than duplicates them, and guests aren't emailed.
+#       With a label, events go into a separate calendar named
+#       after it. Google won't import birthdays, events Gmail
+#       added (flights and the like), out-of-office or working-
+#       location entries; those are counted and skipped. Contact
+#       photos aren't restored.
+#
+#   Re-running anything is safe: finished setup steps are skipped
+#   and GYB picks up where it left off. Nothing here needs an
+#   elevated PowerShell.
+#
+#   Requirements:
+#     - Windows 10/11, PowerShell 5.1+
+#     - Workspace: a super admin to authorize each domain's
+#       service account
+#     - Gmail: a Google Cloud project to hold the personal sign-in
+#       client
+#     - Outbound HTTPS to github.com, accounts.google.com,
+#       *.googleapis.com
+#
+#   Run from a link or a saved file, it never closes your
+#   PowerShell window, and everything it keeps (GYB, keys,
+#   sign-ins, logs, scratch files) lives under
+#   %LOCALAPPDATA%\EdgeTools.
+#
+# Changelog:
+#   4.5 - House style: standard header, DarkCyan bars with a Cyan
+#         title, white menu options with a separator line above
+#         the prompt. No change to what it does
+#   4.4 - Contacts and calendars: backups and restores now ask
+#         which of Mail, Contacts and Calendar to include.
+#         Contacts are saved as .vcf and calendars as .ics (plus
+#         .json copies for restoring) in each backup folder, and
+#         restored with their labels, repeats and exceptions,
+#         without duplicates on re-runs. Workspace domains get two
+#         more delegated scopes; Gmail accounts get a second
+#         sign-in for these. The setup walkthroughs now include
+#         the People and Calendar APIs. The closing line no longer
+#         says to re-run when the only problems were items Google
+#         refused.
+#   4.3 - Progress line now tells "Google busy" (overloaded, fixed
+#         by a re-run) apart from messages Google refused
+#         outright, such as one it won't import during a restore.
+#         Refusals alone don't trigger the automatic second pass,
+#         and Google's reasons are listed when the mailbox ends.
+#         Clearer Gmail sign-in step: the instructions now go in
+#         order (press Enter to open GYB's menu, then 0, 5, 7),
+#         and while the menu is open the window's title bar shows
+#         the keys to press, since GYB clears the screen. Header
+#         notes rewritten to match what the toolkit does now.
+#   4.2 - Fixed Gmail sign-in hanging on a blank screen: GYB's
+#         permissions menu was being captured instead of shown, so
+#         it waited for input you couldn't see. GYB now gets the
+#         console directly for sign-ins.
+#   4.1 - A whole batch Google refuses (GYB's "400: ... - Giving
+#         up." lines, e.g. "Precondition check failed") now counts
+#         like skipped messages: shown on the progress line
+#         instead of printed, and it triggers the automatic second
+#         pass and PARTIAL status. -Mailboxes a,b,c now works when
+#         the script is started with "powershell -File" (scheduled
+#         tasks), which passed the list as one string.
+#   4.0 - Extracted filenames now start with the date as YYYY-MMDD
+#         (2026-1120_<hash>_name). "Already extracted" now matches
+#         on the hash alone, so files saved under earlier date or
+#         name formats still count as done.
+#   3.9 - Extracted filenames are all lowercase (beach_day.jpg).
+#         Files already saved in mixed case still count as
+#         extracted.
+#   3.8 - Extracted filenames keep accented letters as their plain
+#         versions (Resume.docx, not R_sum_.docx). "Already
+#         extracted" is now decided by the date + hash part of the
+#         name, so a file saved under an older naming rule isn't
+#         extracted again.
+#   3.7 - New main option 4: extract attachments from backups -
+#         Media (images/video), Documents (PDF, Office,
+#         OpenDocument, RTF, TXT, CSV) or All (adds archives and
+#         everything else). Files go next to each backup in
+#         extracted\media, \documents and \other, named
+#         YYYY-MM-DD_<hash>_<name> like extract-gyb-media.sh, so
+#         re-running after a new backup only adds new attachments.
+#         Images/video under 15 KB (signature logos, tracking
+#         pixels) are skipped. Emails are read by a small built-in
+#         MIME parser compiled on first use - nothing to download.
+#   3.6 - Sleep stays blocked until the PowerShell window is
+#         closed rather than being released when the run ends, so
+#         the window doubles as a keep-awake tool.
+#   3.5 - Renamed from Backup-GYBMailboxes.ps1 to gyb-toolkit.ps1,
+#         since it now backs up and restores both Workspace and
+#         Gmail accounts.
+#   3.4 - Status lines read as plain sentences ("Sleep blocked
+#         until this run finishes", "GYB is up to date") instead
+#         of a label column with the value set off to the side.
+#   3.3 - Back up personal Gmail accounts too (start menu option
+#         2, or -Mode GmailBackup), using the same saved browser
+#         sign-ins as restores. Sign-ins now ask for GYB's "Backup
+#         And Restore" permission so one sign-in does both; older
+#         restore-only sign-ins are redone when first used for a
+#         backup. Messages Google skips with "service unavailable"
+#         (503) errors are now counted on the progress line
+#         instead of flooding the screen, and a mailbox that
+#         finished with skipped messages is run once more
+#         automatically to pick them up. The start menu is now 1)
+#         Workspace backup 2) Gmail backup 3) Restore.
+#   3.2 - Restores can now go into Google Workspace accounts as
+#         well as personal Gmail: an address in a Workspace domain
+#         set up here restores through that domain's service
+#         account, and an unknown domain can be set up on the
+#         spot. Free-space check now covers Workspace targets too
+#         (uses the drive.appdata scope already delegated; needs
+#         the Drive API on in the project). Keys are now marked
+#         verified once they work; an unverified key is shown as
+#         such and you're asked whether to keep it, and a "client
+#         not authorized" failure offers to choose a different key
+#         and retry instead of stopping. New-service-account
+#         walkthrough also enables the Drive API.
+#   3.1 - Blocks idle sleep for the whole run (same method as the
+#         Backblaze script, no admin needed), released when the
+#         run ends, fails or is stopped with Ctrl+C. The screen
+#         can still turn off.
+#   3.0 - Restore mode: restore backups into personal Gmail
+#         accounts, chosen at the start or with -Mode Restore.
+#         Lists backups from every folder backups were saved to
+#         (now remembered), shows where each was already restored,
+#         pairs each chosen backup with a Gmail account and
+#         optional extra label, signs new or expired accounts in
+#         up front, checks free storage, confirms, then restores
+#         one after another with the same progress line, log and
+#         summary as backups. Failed backups now also set a
+#         non-zero exit code.
+#   2.9 - New-service-account wizard now also enables the Admin
+#         SDK API (without it a new project's mailbox picker fails
+#         with a 403), says "create or select" for the project,
+#         and explains the "key creation is disabled" organization
+#         policy if Google blocks the key. Directory errors now
+#         show Google's actual reason on Windows PowerShell 5.1
+#         instead of a bare "(403) Forbidden".
+#   2.8 - Multiple Workspace domains: each gets its own folder
+#         under EdgeTools\gyb-domains (key + saved directory
+#         admin), chosen from a numbered list at start or with
+#         -Domain, and passed to GYB with --config-folder. A new
+#         domain can reuse an existing service account and only
+#         needs delegation authorized in its own Admin console.
+#         The pre-2.8 key next to gyb.exe is moved into a folder
+#         named after its saved admin's domain. Startup output is
+#         now a short aligned checklist. Fixed the GYB update
+#         check never firing: GYB's own update nag was mixed into
+#         its version output so the version couldn't be read; the
+#         nag is now switched off with noupdatecheck.txt (also
+#         removes its 15-second wait).
+#   2.7 - Runs remotely via "irm gyb.vcc.net | iex" or with
+#         parameters via "& ([scriptblock]::Create((irm
+#         gyb.vcc.net))) -Param ...", as well as from a saved
+#         file. No more "exit" calls outside file mode, so it
+#         can't close the console. Session logs moved to -LogDir
+#         (default %LOCALAPPDATA%\EdgeTools\logs) since remote
+#         runs have no script folder. Service account JSON
+#         auto-detect now checks the current folder as well as the
+#         script's folder. Replaced "#requires" with an explicit
+#         PowerShell version check.
+#   2.6 - Install/update scratch files (downloaded zip, extraction
+#         staging, key-preservation backup) now go under a new
+#         -TempDir, defaulting to %LOCALAPPDATA%\EdgeTools\temp,
+#         instead of the system %TEMP%.
+#   2.5 - Install/update's scratch files (downloaded zip,
+#         extraction staging folder, key-preservation backup
+#         folder) are now cleaned up in a finally block, so a
+#         failure partway through no longer leaves orphaned
+#         folders in %TEMP%. Also fixed three duplicated
+#         "CHANGELOG (newest first)" header lines here from an
+#         earlier edit - cosmetic, no functional impact.
+#   2.4 - Installs now always land in $InstallDir\gyb\gyb.exe -
+#         extraction goes to a scratch folder first, then whatever
+#         sits next to gyb.exe gets moved into a "gyb" folder we
+#         name ourselves, instead of trusting the release zip's
+#         internal layout. Also fixes a real bug this introduced:
+#         an update would have deleted the existing
+#         oauth2service.json (and saved directory admin) along
+#         with the old files - those are now backed up and
+#         restored across the swap.
+#   2.3 - Default install path simplified to
+#         %LOCALAPPDATA%\EdgeTools - the release zip already
+#         contains its own "gyb" subfolder, so the previous
+#         \EdgeTools\GYB default just duplicated that layer.
+#   2.2 - Default install path moved under
+#         %LOCALAPPDATA%\EdgeTools\GYB to keep tool data grouped
+#         under one parent folder. Added a check against GitHub's
+#         latest release when GYB is already installed - prompts
+#         to update if a newer version exists (-SkipUpdateCheck to
+#         skip it and keep the pinned version).
+#   2.1 - Blank stderr noise from GYB (shown as a bare
+#         "System.Management.Automation.RemoteException" line once
+#         the progress-collapsing logic started extracting message
+#         text itself) is now dropped from the live display
+#         instead of printed. Still captured in the log file; real
+#         error messages still show.
+#   2.0 - Backup-location prompt now comes after mailbox selection
+#         instead of before, so you pick who's being backed up
+#         first and where to put it second.
+#   1.9 - GYB's repeating per-batch lines ("Got N Message IDs",
+#         "backed up N of M messages") now overwrite a single
+#         status line on screen instead of scrolling one line per
+#         batch. Milestone lines ("Using backup folder...", "GYB
+#         needs to...") still print normally, and the log file
+#         still gets every line, uncollapsed.
+#   1.8 - Now keeps a full session log
+#         (session-log-<timestamp>.log) next to the script itself,
+#         capturing everything from the version banner onward -
+#         setup steps, the pre-flight test, and all GYB output,
+#         including any stray "NativeCommandError" noise from
+#         merged stderr. Independent of -BackupRoot, so it's still
+#         there even if that's a network/removable drive.
+#   1.7 - Now confirms the backup destination folder (showing the
+#         default, editable) before gathering mailboxes, instead
+#         of silently using %USERPROFILE%\GYB-Backups. Skipped
+#         when -BackupRoot is passed explicitly.
+#   1.6 - Directory pull failures now surface Google's actual JSON
+#         error body instead of a generic "(403) Forbidden" - and
+#         the hint text now calls out the Admin SDK API needing to
+#         be enabled in the Cloud project, which is a separate
+#         step from Gmail API and easy to miss.
+#   1.5 - Pre-flight auth test no longer asks for a separate
+#         throwaway mailbox - it now reuses the first address from
+#         whatever list you end up with (directory pull, file, or
+#         typed). -SkipBackup still asks on its own since there's
+#         no list to draw from in that mode.
+#   1.4 - Added an option to auto-pull the full mailbox list from
+#         the Workspace directory (Admin SDK) instead of typing or
+#         maintaining a file, then run it through the same
+#         numbered picker. Needs one extra delegated scope -
+#         https://www.googleapis.com/auth/admin.directory.user.readonly
+#         - on top of the three already in use; the delegation
+#         step now mentions it. Signs its own JWT for this since
+#         Windows PowerShell's .NET runtime can't import PKCS#8
+#         keys directly.
+#   1.3 - Mailbox lists (from -MailboxListPath or typed in) now
+#         show as a numbered menu - pick a subset with something
+#         like "2,5,8-10", or press Enter to use all of them.
+#   1.2 - Fixed a bug where GYB's own console output leaked into
+#         the auth-test return value, making a successful test
+#         look like a failure. Native command output is now routed
+#         through Out-Host so it can't get captured.
+#   1.1 - Auto-detect a service account JSON sitting next to the
+#         script and offer to use it; added a shortcut for "I
+#         already have a key" / "delegation's already done" so the
+#         wizard only asks about what's actually missing.
+#   1.0 - Initial version - GYB install, service account wizard,
+#         mailbox loop with logging/summary.
+# ==============================================================
 param(
     # No [ValidateSet] here on purpose: under "irm | iex" PowerShell checks it against the
     # empty default and refuses to run. Resolve-RunMode validates -Mode instead.
@@ -350,7 +404,10 @@ param(
     [switch]$Help
 )
 
-$ScriptVersion = '4.4'
+# ---- CONFIG --------------------------------------------------
+$ScriptVersion = '4.5'
+# --------------------------------------------------------------
+
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 # How we were launched decides how we finish. A saved .ps1 can safely "exit" with a code
@@ -382,9 +439,7 @@ $script:WritablePersonFields = @('names', 'nicknames', 'emailAddresses', 'phoneN
                                  'calendarUrls', 'genders', 'locales')
 $script:SingleEntryFields   = @('names', 'birthdays', 'biographies', 'genders')
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
+# ---- Helpers -------------------------------------------------
 
 function Write-Status {
     param(
@@ -398,6 +453,17 @@ function Write-Status {
         'Error'   { Write-Host "[x] $Message" -ForegroundColor Red }
     }
 }
+
+function Write-Section {
+    param([string]$Label)
+    $bar = '=' * 60
+    Write-Host ''
+    Write-Host $bar -ForegroundColor DarkCyan
+    Write-Host $Label.ToUpper() -ForegroundColor Cyan
+    Write-Host $bar -ForegroundColor DarkCyan
+}
+
+function Write-Rule { Write-Host ('-' * 60) -ForegroundColor DarkCyan }
 
 function Set-KeepAwake {
     # Blocks idle sleep while this PowerShell process runs: ES_CONTINUOUS (0x80000000) |
@@ -890,9 +956,9 @@ function Select-DomainProfile {
         for ($i = 0; $i -lt $profiles.Count; $i++) {
             $p = $profiles[$i]
             $adminNote = if ($p.Admin) { "admin $($p.Admin)" } else { 'no directory admin saved yet' }
-            Write-Host ('  {0,3}) {1,-28} {2}' -f ($i + 1), $p.Name, $adminNote)
+            Write-Host ('  {0,3}) {1,-28} {2}' -f ($i + 1), $p.Name, $adminNote) -ForegroundColor White
         }
-        Write-Host '    N) Set up a new domain'
+        Write-Host '    N) Set up a new domain' -ForegroundColor White
         while ($true) {
             $choice = (Read-Host 'Which domain? [1]').Trim()
             if (-not $choice) { $choice = '1' }
@@ -965,7 +1031,7 @@ function Select-Mailboxes {
     Write-Host ''
     Write-Status 'Available mailboxes:' Info
     for ($i = 0; $i -lt $Candidates.Count; $i++) {
-        Write-Host ('  {0,3}) {1}' -f ($i + 1), $Candidates[$i])
+        Write-Host ('  {0,3}) {1}' -f ($i + 1), $Candidates[$i]) -ForegroundColor White
     }
     Write-Host ''
     $selection = Read-Host 'Which ones? (e.g. 2,5,8-10 - Enter for all)'
@@ -1555,9 +1621,7 @@ function Invoke-GYBBackups {
 
 
 
-# ---------------------------------------------------------------------------
-# Personal Gmail accounts (restore targets)
-# ---------------------------------------------------------------------------
+# ---- Personal Gmail accounts ---------------------------------
 # Personal @gmail.com accounts can't use a service account. GYB signs in to each one in a
 # browser instead, using an OAuth "Desktop app" client from a Cloud project you own. The
 # client lives in gyb-personal\client_secrets.json and each account's sign-in in
@@ -1653,8 +1717,8 @@ function Invoke-PersonalClientSetup {
     $projectId = $null
     if ($known.Count -gt 0) {
         Write-Status 'Cloud projects already used for Workspace backups:' Info
-        for ($i = 0; $i -lt $known.Count; $i++) { Write-Host ('  {0,3}) {1}' -f ($i + 1), $known[$i]) }
-        Write-Host '    O) Another project (type its ID)'
+        for ($i = 0; $i -lt $known.Count; $i++) { Write-Host ('  {0,3}) {1}' -f ($i + 1), $known[$i]) -ForegroundColor White }
+        Write-Host '    O) Another project (type its ID)' -ForegroundColor White
         $pick = (Read-Host 'Which project should hold the Gmail sign-in client? [1]').Trim()
         if (-not $pick) { $pick = '1' }
         if ($pick -match '^\d+$' -and [int]$pick -ge 1 -and [int]$pick -le $known.Count) { $projectId = $known[[int]$pick - 1] }
@@ -1897,9 +1961,7 @@ function Format-Bytes {
     return '{0:N0} KB' -f ($Bytes / 1KB)
 }
 
-# ---------------------------------------------------------------------------
-# Restore mode
-# ---------------------------------------------------------------------------
+# ---- Restore -------------------------------------------------
 
 function Find-GYBBackups {
     # Backups in the given folders: any GYB-GMail-Backup-* subfolder holding mail
@@ -2003,7 +2065,7 @@ function Select-BackupsToRestore {
                 Write-Host ("       {0,-$width}  already restored to: {1}" -f '', ($b.RestoredTo -join ', ')) -ForegroundColor DarkGray
             }
         }
-        Write-Host '    O) Look in another folder'
+        Write-Host '    O) Look in another folder' -ForegroundColor White
 
         $sel = (Read-Host "Which backups to $($Purpose)? (e.g. 1,3 or 2-4 - Enter to cancel)").Trim()
         if (-not $sel) { return @() }
@@ -2091,7 +2153,7 @@ function Invoke-RestoreFlow {
     Write-Host ''
     if ($accounts.Count -gt 0) {
         Write-Status 'Gmail accounts already signed in:' Info
-        for ($i = 0; $i -lt $accounts.Count; $i++) { Write-Host ('  {0,3}) {1}' -f ($i + 1), $accounts[$i]) }
+        for ($i = 0; $i -lt $accounts.Count; $i++) { Write-Host ('  {0,3}) {1}' -f ($i + 1), $accounts[$i]) -ForegroundColor White }
     }
     Write-Status 'For each backup, enter the account to restore into - a number from the list, or an address.' Info
     if ($workspaceDomains.Count -gt 0) {
@@ -2315,9 +2377,7 @@ function Invoke-RestoreFlow {
 
 
 
-# ---------------------------------------------------------------------------
-# Contacts and Calendar
-# ---------------------------------------------------------------------------
+# ---- Contacts and calendar -----------------------------------
 # Mail goes through GYB; contacts and calendars go through Google's People and Calendar APIs
 # directly. Workspace accounts use the domain's service account (with two more delegated
 # scopes). Personal accounts use a second browser sign-in made by this script, saved as
@@ -2360,9 +2420,10 @@ function Select-Items {
     }
     Write-Host ''
     Write-Status "What to $($Verb):" Info
-    for ($i = 0; $i -lt $Available.Count; $i++) { Write-Host ('    {0}) {1}' -f ($i + 1), $Available[$i]) }
+    for ($i = 0; $i -lt $Available.Count; $i++) { Write-Host ('{0}) {1}' -f ($i + 1), $Available[$i]) -ForegroundColor White }
     $allText = if ($Available.Count -eq 2) { 'Both' } else { 'All three' }
-    Write-Host "    A) $allText" -ForegroundColor White
+    Write-Host "A) $allText" -ForegroundColor White
+    Write-Rule
     while ($true) {
         $in = (Read-Host 'Choice (e.g. 1,3) [A]').Trim()
         if (-not $in -or $in -match '^[aA]') { return @($Available) }
@@ -3199,9 +3260,7 @@ function Invoke-ExtraRestore {
 }
 
 
-# ---------------------------------------------------------------------------
-# Extract mode
-# ---------------------------------------------------------------------------
+# ---- Extract -------------------------------------------------
 
 # MIME reader compiled with Add-Type on first use (C# 5, so Windows PowerShell 5.1's
 # built-in compiler can build it). Returns each attachment already decoded, with a
@@ -3757,9 +3816,10 @@ function Invoke-ExtractFlow {
     if (-not $type) {
         Write-Host ''
         Write-Status 'What should be extracted?' Info
-        Write-Host '    1) Media - photos and videos'
-        Write-Host '    2) Documents - PDF, Word, Excel, PowerPoint, OpenDocument, RTF, TXT, CSV'
-        Write-Host '    3) All attachments - the above plus archives and everything else'
+        Write-Host '1) Media - photos and videos' -ForegroundColor White
+        Write-Host '2) Documents - PDF, Word, Excel, PowerPoint, OpenDocument, RTF, TXT, CSV' -ForegroundColor White
+        Write-Host '3) All attachments - the above plus archives and everything else' -ForegroundColor White
+        Write-Rule
         while (-not $type) {
             switch ((Read-Host 'Choose [1]').Trim()) {
                 ''  { $type = 'Media' }
@@ -3804,9 +3864,7 @@ function Invoke-ExtractFlow {
 }
 
 
-# ---------------------------------------------------------------------------
-# Main
-# ---------------------------------------------------------------------------
+# ---- Main ----------------------------------------------------
 
 function Initialize-GYB {
     # Finds, installs or updates GYB and returns the path to gyb.exe. Shared by both modes.
@@ -3863,10 +3921,11 @@ function Resolve-RunMode {
 
     Write-Host ''
     Write-Status 'What do you want to do?' Info
-    Write-Host '    1) Back up Workspace mailboxes'
-    Write-Host '    2) Back up personal Gmail accounts'
-    Write-Host '    3) Restore backups into Gmail or Workspace accounts'
-    Write-Host '    4) Extract attachments from backups'
+    Write-Host '1) Back up Workspace mailboxes' -ForegroundColor White
+    Write-Host '2) Back up personal Gmail accounts' -ForegroundColor White
+    Write-Host '3) Restore backups into Gmail or Workspace accounts' -ForegroundColor White
+    Write-Host '4) Extract attachments from backups' -ForegroundColor White
+    Write-Rule
     while ($true) {
         $choice = (Read-Host 'Choose [1]').Trim()
         if (-not $choice -or $choice -eq '1') { return 'Backup' }
@@ -3889,7 +3948,7 @@ function Invoke-GmailBackupFlow {
     Write-Host ''
     if ($accounts.Count -gt 0) {
         Write-Status 'Gmail accounts already signed in:' Info
-        for ($i = 0; $i -lt $accounts.Count; $i++) { Write-Host ('  {0,3}) {1}' -f ($i + 1), $accounts[$i]) }
+        for ($i = 0; $i -lt $accounts.Count; $i++) { Write-Host ('  {0,3}) {1}' -f ($i + 1), $accounts[$i]) -ForegroundColor White }
         $prompt = 'Which accounts? (numbers like 1,3 and/or addresses, comma separated)'
     } else {
         $prompt = 'Gmail addresses to back up (comma separated)'
@@ -4067,8 +4126,7 @@ function Invoke-GYBBackupMain {
         Write-Status "Could not start session log: $($_.Exception.Message)" Warn
     }
 
-    Write-Host "gyb-toolkit.ps1 v$ScriptVersion" -ForegroundColor DarkGray
-    Write-Host ''
+    Write-Section "GYB Toolkit v$ScriptVersion"
     if ($transcriptStarted) { Write-Status "Session log: $sessionLog" Info }
     Set-KeepAwake $true
 

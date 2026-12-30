@@ -1,123 +1,132 @@
-param(
-    [string]$Path = "",
-    [switch]$Strip,
-    [string]$Remove = "",
-    [int]$First = 0,
-    [switch]$ShowTags,
-    [switch]$Purge,
-    [switch]$WhatIf,
-    [switch]$Yes,
-    [switch]$Help
-)
-
-# mkv-fix.ps1 - v2.9
+# ==============================================================
+# mkv-fix.ps1 - Batch remux to clean MKVs for Plex
+# Edge Integrated - Edge Tools
 #
-# Batch remuxes .mp4 / .avi / .mkv files into clean, correctly tagged MKVs
-# for Plex using mkvmerge, and keeps the originals in an _originals folder
-# until you purge them.
+# Usage:
+#   irm mkv.vcc.net | iex
+#   & ([scriptblock]::Create((irm mkv.vcc.net))) -Path X:\TV -Strip
+#   .\mkv-fix.ps1 -Path <folder> -Purge
 #
-# CONVERT (default) - every file goes through one pipeline:
-#   1. Inspect   - read tracks with mkvmerge -J (and MP4 track names directly)
-#   2. Plan      - work out what needs changing (see below)
-#   3. Preview   - show the full plan, then ask before touching anything
-#   4. Write     - mux to Name.mkv.tmp next to the source
-#   5. Verify    - temp file must open cleanly with the expected tracks/duration
-#   6. Finish    - move the source (and any SRTs used) into _originals beside it,
-#                  then rename the temp file to Name.mkv
+# Parameters (all optional):
+#   -Path      Folder to scan (recursive). Local, mapped, UNC,
+#              brackets OK. Defaults to the script folder (or
+#              current folder via irm)
+#   -Strip     Drop non-English audio and subtitle tracks
+#   -Remove    Comma-separated literal strings to cut from output
+#              names, e.g. -Remove '.Rus.Eng,.REPACK'
+#   -First     Only convert the first n files that need work
+#   -ShowTags  List what the title and tags contain
+#   -Purge     Delete _originals folders under -Path instead of
+#              converting
+#   -WhatIf    Show the plan and stop. Changes nothing
+#   -Yes       Skip the confirmation prompt (for unattended runs)
+#   -Help      Show help. -h, --help and /? also work
 #
-# WHAT GETS FIXED (always on):
-#   - Untagged (und/blank) video and audio tracks are tagged English.
-#     Tracks already tagged with a language are never relabeled.
-#   - Embedded subtitle tracks named "forced" get the forced flag.
-#   - Embedded subtitle tracks named SDH / CC get the hearing-impaired flag.
-#   - MP4 track names (e.g. "English[Forced]") are carried into the MKV.
-#   - Matching English SRT files are muxed in (forced / SDH flagged by name).
-#   - The title field, global tags and track tags are removed. Track names,
-#     languages, flags and chapters are not tags and are kept. mkvmerge's own
-#     statistics tags are ignored (it rewrites them in every file).
-#     An MKV that needs nothing else is edited in place with mkvpropedit: no
-#     rewrite, and no copy in _originals.
+# Notes:
+#   Batch remuxes .mp4 / .avi / .mkv files into clean, correctly
+#   tagged MKVs for Plex using mkvmerge, and keeps the originals
+#   in an _originals folder until you purge them.
 #
-# OPTIONAL:
-#   - Strip: drop audio and subtitle tracks tagged with a non-English language.
-#     Untagged tracks are kept. If a file has no English or untagged audio,
-#     all audio is kept and a warning is shown (never writes a silent file).
-#   - Remove: strip literal strings from the output filename.
+#   Convert (default) - every file goes through one pipeline:
+#     1. Inspect - read tracks with mkvmerge -J (and MP4 track
+#        names directly)
+#     2. Plan - work out what needs changing (see below)
+#     3. Preview - show the full plan, then ask before touching
+#        anything
+#     4. Write - mux to Name.mkv.tmp next to the source
+#     5. Verify - temp file must open cleanly with the expected
+#        tracks/duration
+#     6. Finish - move the source (and any SRTs used) into
+#        _originals beside it, then rename the temp file to
+#        Name.mkv
 #
-# OUTPUT NAMING:
-#   Every output is Name.mkv. Show.mp4 -> Show.mkv. Show.mkv is replaced in
-#   place (the original moves to _originals first).
+#   What gets fixed (always on):
+#     - Untagged (und/blank) video and audio tracks are tagged
+#       English. Tracks already tagged with a language are never
+#       relabeled.
+#     - Embedded subtitle tracks named "forced" get the forced
+#       flag.
+#     - Embedded subtitle tracks named SDH / CC get the
+#       hearing-impaired flag.
+#     - MP4 track names (e.g. "English[Forced]") are carried into
+#       the MKV.
+#     - Matching English SRT files are muxed in (forced / SDH
+#       flagged by name).
+#     - The title field, global tags and track tags are removed.
+#       Track names, languages, flags and chapters are not tags
+#       and are kept. mkvmerge's own statistics tags are ignored
+#       (it rewrites them in every file). An MKV that needs
+#       nothing else is edited in place with mkvpropedit: no
+#       rewrite, and no copy in _originals.
 #
-# ORIGINALS FOLDER:
-#   Created beside each source. Gets a .plexignore containing * so Plex does
-#   not show the originals as extra versions. Never scanned by this script.
-#   If a file of the same name is already in _originals, that video is skipped
-#   with a warning - nothing in _originals is ever overwritten.
+#   Optional:
+#     - Strip: drop audio and subtitle tracks tagged with a
+#       non-English language. Untagged tracks are kept. If a file
+#       has no English or untagged audio, all audio is kept and a
+#       warning is shown (never writes a silent file).
+#     - Remove: strip literal strings from the output filename.
 #
-# SAFE TO RE-RUN:
-#   A .mkv that needs no changes is skipped, so a second run finds nothing to
-#   do. If a run was interrupted after the original was moved but before the
-#   rename, the next run finishes the rename (Name.mkv.tmp -> Name.mkv).
+#   Output naming:
+#   Every output is Name.mkv. Show.mp4 -> Show.mkv. Show.mkv is
+#   replaced in place (the original moves to _originals first).
 #
-# SHOW TAGS (-ShowTags):
-#   Lists what each file's title and tags contain, before they are removed. Use
-#   with -WhatIf to look without changing anything.
+#   Originals folder:
+#   Created beside each source. Gets a .plexignore containing * so
+#   Plex does not show the originals as extra versions. Never
+#   scanned by this script. If a file of the same name is already
+#   in _originals, that video is skipped with a warning - nothing
+#   in _originals is ever overwritten.
+#
+#   Safe to re-run:
+#   A .mkv that needs no changes is skipped, so a second run finds
+#   nothing to do. If a run was interrupted after the original was
+#   moved but before the rename, the next run finishes the rename
+#   (Name.mkv.tmp -> Name.mkv).
+#
+#   Show tags (-ShowTags):
+#   Lists what each file's title and tags contain, before they are
+#   removed. Use with -WhatIf to look without changing anything.
 #     title        the file's title field
 #     global tag   tags about the whole file (comment, encoder, IMDB id...)
 #     track tag    tags on one video / audio / subtitle track
 #     mp4 tag      an MP4's own tags
 #
-# PURGE (-Purge):
-#   Lists every _originals folder under -Path with file counts and sizes, asks,
-#   then deletes them. Every folder named _originals under -Path is included.
-#   Menu option 3 converts, then goes straight to this for the same folder.
+#   Purge (-Purge):
+#   Lists every _originals folder under -Path with file counts and
+#   sizes, asks, then deletes them. Every folder named _originals
+#   under -Path is included. Menu option 3 converts, then goes
+#   straight to this for the same folder.
 #
-# SUBTITLE MATCHING:
-#   An SRT matches a video when its name is the video's name followed by a dot:
+#   Subtitle matching:
+#   An SRT matches a video when its name is the video's name
+#   followed by a dot:
 #     Show.S01E01.srt  Show.S01E01.en.srt  Show.S01E01.eng.SDH.srt
 #     Show.S01E01.en.forced.srt
-#   Non-English tags (Show.S01E01.fra.srt) are ignored. SRTs next to the video
-#   win; otherwise any matching SRT under -Path is used (any subfolder name).
-#   Show.E1 will not pick up Show.E10.en.srt.
+#   Non-English tags (Show.S01E01.fra.srt) are ignored. SRTs next
+#   to the video win; otherwise any matching SRT under -Path is
+#   used (any subfolder name). Show.E1 will not pick up
+#   Show.E10.en.srt.
 #
-# USAGE:
-#   .\mkv-fix.ps1                          <- interactive menu: convert, purge,
-#                                             or convert and purge
-#   .\mkv-fix.ps1 -Path <folder> [options] <- convert
-#   .\mkv-fix.ps1 -Path <folder> -Purge    <- delete _originals folders
-#
-#   -Path <folder>   Folder to scan (recursive). Local, mapped, UNC, brackets OK.
-#                    Defaults to the script folder (or current folder via irm).
-#   -Strip           Drop non-English audio and subtitle tracks.
-#   -Remove <list>   Comma-separated literal strings to cut from output names.
-#                    Example: -Remove '.Rus.Eng,.REPACK'
-#   -First <n>       Only convert the first n files that need work.
-#   -ShowTags        List what the title and tags contain.
-#   -Purge           Delete _originals folders under -Path instead of converting.
-#   -WhatIf          Show the plan and stop. Changes nothing.
-#   -Yes             Skip the confirmation prompt (for unattended runs).
-#   -Help            Show help. -h, --help and /? also work.
-#
-# DEPLOY:
-#   irm mkv.vcc.net | iex                                      <- interactive
-#   & ([scriptblock]::Create((irm mkv.vcc.net))) -Path X:\TV -Strip   <- with parameters
-#
-# NOTES:
-#   Uses its own portable MKVToolNix and 7-Zip, shared with other EdgeTools
-#   scripts, and never needs admin rights (so mapped drives keep working):
+#   Uses its own portable MKVToolNix and 7-Zip, shared with other
+#   EdgeTools scripts, and never needs admin rights (so mapped
+#   drives keep working):
 #     %LOCALAPPDATA%\EdgeTools\mkvtoolnix\   (mkvmerge.exe etc.)
 #     %LOCALAPPDATA%\EdgeTools\7zip\         (7zr.exe - unpacks MKVToolNix)
-#   Each run checks for a newer MKVToolNix (and 7-Zip when it's needed) and
-#   updates before any work starts. A new version is unpacked and test-run
-#   before it replaces the old one. Offline, the existing copy is used. Set
-#   $MkvToolNixVersion in CONFIG to pin a release. -Purge needs neither tool.
-#   Compatible with Windows PowerShell 5.1 and PowerShell 7.
-#   Verify = output readable, expected track counts, and duration within 2s of
-#   the source (MKV, and MP4 via its header; AVI has no reliable duration).
-#   mkvmerge warnings that mean it stopped reading early count as a failure.
-#   Deleted files may not be recoverable - -Purge lists everything and asks first.
+#   Each run checks for a newer MKVToolNix (and 7-Zip when it's
+#   needed) and updates before any work starts. A new version is
+#   unpacked and test-run before it replaces the old one. Offline,
+#   the existing copy is used. Set $MkvToolNixVersion in CONFIG to
+#   pin a release. -Purge needs neither tool. Compatible with
+#   Windows PowerShell 5.1 and PowerShell 7. Verify = output
+#   readable, expected track counts, and duration within 2s of the
+#   source (MKV, and MP4 via its header; AVI has no reliable
+#   duration). mkvmerge warnings that mean it stopped reading
+#   early count as a failure. Deleted files may not be recoverable
+#   - -Purge lists everything and asks first.
 #
-# CHANGELOG (newest first):
+# Changelog:
+#   3.0 - House style: standard header, menu and prompts at the
+#         left edge, one CONFIG block. No change to what it does
 #   2.9 - MKVs that only need the title / tags removed are edited in place with
 #         mkvpropedit (seconds, no rewrite, no copy in _originals)
 #   2.8 - Title, global tags and track tags are removed from every file by default
@@ -177,10 +186,21 @@ param(
 #   1.1 - Added -Strip mode, version in -Help banner, param block on line 1
 #   1.0 - Initial release: remux, English tagging, SRT pickup, SDH flag,
 #         -Test/-Clean/-Help, -LiteralPath throughout
+# ==============================================================
+param(
+    [string]$Path = "",
+    [switch]$Strip,
+    [string]$Remove = "",
+    [int]$First = 0,
+    [switch]$ShowTags,
+    [switch]$Purge,
+    [switch]$WhatIf,
+    [switch]$Yes,
+    [switch]$Help
+)
 
-$VERSION = "2.9"
-
-# --- CONFIGURATION ---
+# ---- CONFIG --------------------------------------------------
+$ScriptVersion     = "3.0"
 $ToolsRoot         = Join-Path -Path "$env:LOCALAPPDATA" -ChildPath "EdgeTools"
 $MkvToolNixVersion = "latest"   # or pin a release, e.g. "104.0"
 $MkvToolNixFeed    = "https://mkvtoolnix.download/latest-release.xml"
@@ -200,16 +220,13 @@ $StatTagPattern    = '^(BPS|DURATION|NUMBER_OF_FRAMES|NUMBER_OF_BYTES|SOURCE_ID|
 $TagValueLength    = 120   # longer tag values are cut in the listing
 $DurationTolerance = 2   # seconds; checked for MKV and MP4 sources
 $AbortPattern      = '(?i)aborting|could not read|truncated|premature end'
-# ---------------------
+# --------------------------------------------------------------
 
 # Captured before any function runs ($PSBoundParameters is per-scope)
 $Interactive = ($PSBoundParameters.Count -eq 0)
 $ScriptDir   = $PSScriptRoot
 
-# ============================================================
-# OUTPUT HELPERS
-# ============================================================
-
+# ---- Output --------------------------------------------------
 function Write-Status {
     param([string]$Level, [string]$Message, [int]$Indent = 0)
     $colors = @{ "+" = "Green"; "*" = "Cyan"; "!" = "Yellow"; "x" = "Red" }
@@ -223,15 +240,15 @@ function Write-Detail {
 
 function Show-Help {
     Write-Host ""
-    Write-Host "  mkv-fix.ps1 v$VERSION - remux mp4/avi/mkv to clean MKVs for Plex" -ForegroundColor Cyan
-    Write-Host "  ------------------------------------------------------------------" -ForegroundColor DarkGray
+    Write-Host "mkv-fix.ps1 v$ScriptVersion - remux mp4/avi/mkv to clean MKVs for Plex" -ForegroundColor Cyan
+    Write-Host ("-" * 60) -ForegroundColor DarkCyan
     Write-Host ""
-    Write-Host "  USAGE" -ForegroundColor Yellow
+    Write-Host "USAGE" -ForegroundColor Cyan
     Write-Host "    .\mkv-fix.ps1                           interactive menu"
     Write-Host "    .\mkv-fix.ps1 -Path <folder> [options]  convert"
     Write-Host "    .\mkv-fix.ps1 -Path <folder> -Purge     delete _originals folders"
     Write-Host ""
-    Write-Host "  OPTIONS" -ForegroundColor Yellow
+    Write-Host "OPTIONS" -ForegroundColor Cyan
     Write-Host "    -Path <folder>   Folder to scan (recursive). Mapped, UNC and [brackets] OK."
     Write-Host "    -Strip           Drop non-English audio and subtitle tracks."
     Write-Host "    -Remove <list>   Comma-separated strings to cut from output names."
@@ -241,7 +258,7 @@ function Show-Help {
     Write-Host "    -WhatIf          Show the plan and stop."
     Write-Host "    -Yes             Don't ask for confirmation."
     Write-Host ""
-    Write-Host "  ALWAYS DONE" -ForegroundColor Yellow
+    Write-Host "ALWAYS DONE" -ForegroundColor Cyan
     Write-Host "    - Untagged video/audio tagged English (tagged tracks left alone)"
     Write-Host "    - Subtitle tracks named Forced -> forced flag; SDH/CC -> hearing-impaired"
     Write-Host "    - Matching English SRTs muxed in (Name.srt, Name.en.srt, Name.en.SDH.srt,"
@@ -249,16 +266,16 @@ function Show-Help {
     Write-Host "    - Title, global tags and track tags removed (if an MKV needs nothing else,"
     Write-Host "      it is edited in place: fast, but no copy goes to _originals)"
     Write-Host ""
-    Write-Host "  OUTPUT AND ORIGINALS" -ForegroundColor Yellow
+    Write-Host "OUTPUT AND ORIGINALS" -ForegroundColor Cyan
     Write-Host "    Every output is Name.mkv. The source and SRTs used move to an _originals"
     Write-Host "    folder beside it, with a .plexignore so Plex doesn't list them."
     Write-Host "    Nothing in _originals is ever overwritten. Purge when you're happy."
     Write-Host ""
-    Write-Host "  SAFE TO RE-RUN" -ForegroundColor Yellow
+    Write-Host "SAFE TO RE-RUN" -ForegroundColor Cyan
     Write-Host "    Files needing no changes are skipped. Output is verified before it"
     Write-Host "    gets its real name; an interrupted rename is finished next run."
     Write-Host ""
-    Write-Host "  EXAMPLES" -ForegroundColor Yellow
+    Write-Host "EXAMPLES" -ForegroundColor Cyan
     Write-Host "    .\mkv-fix.ps1 -Path 'X:\TV\Show [tvdb-451065]' -WhatIf"
     Write-Host "    .\mkv-fix.ps1 -Path \\nas\media\TV -Strip -Remove '.Rus.Eng'"
     Write-Host "    .\mkv-fix.ps1 -Path D:\Movies -First 1"
@@ -266,10 +283,8 @@ function Show-Help {
     Write-Host ""
 }
 
-# ============================================================
-# TOOLS (portable, shared with other EdgeTools scripts)
-# ============================================================
-
+# ---- Tools ---------------------------------------------------
+# Portable, shared with other EdgeTools scripts.
 function Initialize-Web {
     # Windows PowerShell 5.1 may default to TLS 1.0, which most sites now refuse
     try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
@@ -427,10 +442,7 @@ function Update-MkvToolNix {
     return $null
 }
 
-# ============================================================
-# INSPECTION
-# ============================================================
-
+# ---- Inspection ----------------------------------------------
 function Get-MkvInfo {
     param([string]$FilePath)
     try {
@@ -628,10 +640,7 @@ function Get-TagLines {
     }
 }
 
-# ============================================================
-# PLANNING
-# ============================================================
-
+# ---- Planning ------------------------------------------------
 function Get-OutputPath {
     param($File)
     $base = $File.BaseName
@@ -817,10 +826,7 @@ function Get-FilePlan {
     }
 }
 
-# ============================================================
-# EXECUTION
-# ============================================================
-
+# ---- Execution -----------------------------------------------
 function Test-Output {
     # Returns $null if the file looks right, otherwise a reason string
     param([string]$FilePath, $Plan)
@@ -941,10 +947,7 @@ function Invoke-Plan {
     return $true
 }
 
-# ============================================================
-# PURGE
-# ============================================================
-
+# ---- Purge ---------------------------------------------------
 function Format-Size {
     param([double]$Bytes)
     if ($Bytes -ge 1GB) { return "{0:N1} GB" -f ($Bytes / 1GB) }
@@ -969,7 +972,7 @@ function Invoke-Purge {
     }
 
     Write-Host ""
-    Write-Host "  PURGE PLAN" -ForegroundColor Yellow
+    Write-Host "PURGE PLAN" -ForegroundColor Cyan
     Write-Host ""
     foreach ($t in $targets) {
         $rel = $t.Folder.FullName.Substring($Path.Length).TrimStart('\', '/')
@@ -1006,35 +1009,32 @@ function Invoke-Purge {
     Write-Status $level "Purged $ok folder(s), $failed failed."
 }
 
-# ============================================================
-# INTERACTIVE
-# ============================================================
-
+# ---- Menu ----------------------------------------------------
 function Read-YesNo {
     param([string]$Prompt, [bool]$Default = $false)
     $hint = if ($Default) { "Y/n" } else { "y/N" }
-    $answer = Read-Host "  $Prompt ($hint)"
+    $answer = Read-Host "$Prompt [$hint]"
     if ([string]::IsNullOrWhiteSpace($answer)) { return $Default }
     return ($answer.Trim() -match '^(?i)y')
 }
 
 function Read-Settings {
     param([string]$DefaultPath)
-    $bar = "  " + ("=" * 60)
-    $line = "  " + ("-" * 60)
+    $bar = "=" * 60
+    $line = "-" * 60
     Write-Host ""
     Write-Host $bar -ForegroundColor DarkCyan
-    Write-Host "  MKV-FIX v$VERSION" -ForegroundColor Cyan
+    Write-Host "MKV-FIX V$ScriptVersion" -ForegroundColor Cyan
     Write-Host $bar -ForegroundColor DarkCyan
-    Write-Host "  (run with -Help to see the direct-use options)" -ForegroundColor DarkGray
+    Write-Host "(run with -Help to see the direct-use options)" -ForegroundColor DarkGray
     Write-Host ""
-    Write-Host "  1) Convert files" -ForegroundColor White
-    Write-Host "  2) Purge $OriginalsFolder folders" -ForegroundColor White
-    Write-Host "  3) Convert and purge" -ForegroundColor White
-    Write-Host "  Q) Quit" -ForegroundColor White
-    Write-Host $line -ForegroundColor DarkGray
+    Write-Host "1) Convert files" -ForegroundColor White
+    Write-Host "2) Purge $OriginalsFolder folders" -ForegroundColor White
+    Write-Host "3) Convert and purge" -ForegroundColor White
+    Write-Host "Q) Quit" -ForegroundColor White
+    Write-Host $line -ForegroundColor DarkCyan
     while ($true) {
-        $m = "$(Read-Host '  Select')".Trim()
+        $m = "$(Read-Host 'Select')".Trim()
         if ($m -ieq "q") { return $null }
         if ($m -in @("1", "2", "3")) { break }
         Write-Status "!" "Enter 1, 2, 3 or Q" 2
@@ -1043,7 +1043,7 @@ function Read-Settings {
     $doPurge = ($m -ne "1")
     Write-Host ""
     while ($true) {
-        $p = Read-Host "  Folder to scan [$DefaultPath]"
+        $p = Read-Host "Folder to scan [$DefaultPath]"
         if ([string]::IsNullOrWhiteSpace($p)) { $p = $DefaultPath }
         $p = $p.Trim().Trim('"').Trim("'")
         if (Test-Path -LiteralPath $p -PathType Container) { break }
@@ -1054,16 +1054,13 @@ function Read-Settings {
     if ($doConvert) {
         $s = Read-YesNo "Strip non-English audio and subtitle tracks?"
         if (Read-YesNo "Cut text from output names?") {
-            $r = Read-Host "  Text to cut (exact, case-sensitive, comma-separated)"
+            $r = Read-Host "Text to cut (exact, case-sensitive, comma-separated)"
         }
     }
     return [pscustomobject]@{ Convert = $doConvert; Purge = $doPurge; Path = $p; Strip = $s; Remove = $r }
 }
 
-# ============================================================
-# MAIN
-# ============================================================
-
+# ---- Main ----------------------------------------------------
 function Write-TagLines {
     param($Lines)
     if (@($Lines).Count -eq 0) { Write-Detail "no tags"; return }
@@ -1130,7 +1127,7 @@ function Invoke-Convert {
     $tagged = @($skips | Where-Object { $_.PSObject.Properties["TagLines"] -and $_.TagLines.Count -gt 0 })
     if ($ShowTags -and $tagged.Count -gt 0) {
         Write-Host ""
-        Write-Host "  TAGS IN SKIPPED FILES" -ForegroundColor Yellow
+        Write-Host "TAGS IN SKIPPED FILES" -ForegroundColor Cyan
         Write-Host ""
         foreach ($s in $tagged) {
             Write-Host "  $($s.File.FullName.Substring($Path.Length).TrimStart('\', '/'))" -ForegroundColor White
@@ -1143,7 +1140,7 @@ function Invoke-Convert {
     $opts = @("mkvmerge v$($tool.Version)", "Strip: $(if ($Strip) { 'on' } else { 'off' })")
     if ($RemoveList.Count -gt 0) { $opts += "Remove: " + ($RemoveList -join " | ") }
     if ($First -gt 0) { $opts += "First: $First" }
-    Write-Host "  PLAN  ($($opts -join '   '))" -ForegroundColor Yellow
+    Write-Host "PLAN  ($($opts -join '   '))" -ForegroundColor Cyan
     Write-Host ""
 
     $i = 0
