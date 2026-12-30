@@ -26,6 +26,8 @@
 #     - Hardware encoding via Apple VideoToolbox (--hardware flag)
 #
 # Changelog:
+#   2.1 - --hardware uses quality 65 when --q isn't given. It used the
+#         x265 default of 18, which is very low on Apple's scale
 #   2.0 - House style: standard header, DarkCyan bars with a Cyan
 #         title, [+]/[*]/[!]/[x] messages in place of emoji. The
 #         mkv to mp4 confirmation no longer crashes on the Mac's
@@ -63,12 +65,14 @@ set -euo pipefail
 IFS=$'\n'
 
 # ---- CONFIG --------------------------------------------------
-SCRIPT_VERSION="2.0"
+SCRIPT_VERSION="2.1"
 ENCODER="x265"
 DEFAULT_SOFT_PRESET="medium"    # x265:    ultrafast superfast veryfast faster fast medium slow slower veryslow placebo
 DEFAULT_HARD_PRESET="speed"     # vt_h265: speed balanced quality
 CURRENT_PRESET="$DEFAULT_SOFT_PRESET"
-QUALITY=18
+DEFAULT_SOFT_QUALITY=18         # x265:    lower = better
+DEFAULT_HARD_QUALITY=65         # vt_h265: 0-100, higher = better
+QUALITY="$DEFAULT_SOFT_QUALITY"
 AUDIO_MODE="copy"               # copy | aac | opus
 # --------------------------------------------------------------
 
@@ -98,6 +102,7 @@ DRY_RUN=false
 FORCE=false
 LIST_ONLY=false
 USER_PROVIDED_PRESET=false
+USER_PROVIDED_QUALITY=false
 TARGET=""          # positional arg - resolved later to INPUT_FILE or START_DIR
 INPUT_FILE=""      # set when TARGET is a file
 START_DIR=""       # set when TARGET is a directory (or prompted)
@@ -155,7 +160,7 @@ ENCODER
   --hardware          Apple VideoToolbox (vt_h265) - GPU-accelerated, much faster on Mac
 
 QUALITY
-  --q VALUE           Quality value (default: $QUALITY)
+  --q VALUE           Quality value (default: $DEFAULT_SOFT_QUALITY, or $DEFAULT_HARD_QUALITY with --hardware)
                         x265 typical range:    18-28  (lower = better, 18 about visually lossless)
                         vt_h265 typical range: 60-65  (0-100, HIGHER = better)
 
@@ -239,9 +244,10 @@ while [[ $# -gt 0 ]]; do
         --hardware)
             ENCODER="vt_h265"
             [[ "$USER_PROVIDED_PRESET" = false ]] && CURRENT_PRESET="$DEFAULT_HARD_PRESET"
+            [[ "$USER_PROVIDED_QUALITY" = false ]] && QUALITY="$DEFAULT_HARD_QUALITY"
             shift ;;
 
-        --q)       QUALITY="$2"; shift 2 ;;
+        --q)       QUALITY="$2"; USER_PROVIDED_QUALITY=true; shift 2 ;;
 
         --preset)
             CURRENT_PRESET="$2"
