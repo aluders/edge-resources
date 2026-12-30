@@ -25,6 +25,8 @@
 #   --update               Same-major update (v1 stays v1, skip if
 #                          current)
 #   --update-to-v2         Backup, then migrate image :1 -> :2
+#   --listen local|all     Limit Kuma to this server, or open it
+#                          to the network (Docker only)
 #   --detect               Print detected paths / image
 #   --config               Write / re-write ./kuma.conf
 #   --cron-install         Daily backup cron (03:15)
@@ -65,6 +67,11 @@
 #     https://github.com/louislam/uptime-kuma/wiki/Migration-From-v1-To-v2
 #
 # Changelog:
+#   2.7 - --listen limits Kuma to this server (local) or opens it to
+#         the network (all). --update and --update-to-v2 keep the
+#         address, ports and networks Kuma already uses; they used
+#         to open it on every address. If the new container can't
+#         start, the old one is put back
 #   2.6 - House style: standard header, DarkCyan bars with a Cyan
 #         title, [+]/[*]/[!]/[x] messages. --install no longer
 #         ends when you type an answer. A failed backup starts
@@ -89,7 +96,7 @@
 set -euo pipefail
 
 # ---- CONFIG --------------------------------------------------
-SCRIPT_VERSION="2.6"
+SCRIPT_VERSION="2.7"
 SCRIPT_NAME="$(basename "$0")"
 SCRIPT_PATH="$(readlink -f "$0" 2>/dev/null || echo "$0")"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -105,6 +112,7 @@ FORCE_MODE=""
 KUMA_CONTAINER="uptime-kuma"
 KUMA_IMAGE=""                 # filled from running container or config
 KUMA_PORT="3001"
+KUMA_BIND=""                  # address to listen on, empty = all. Set by --listen
 KUMA_VOLUME="uptime-kuma"
 KUMA_COMPOSE_DIR=""
 KUMA_NATIVE_DIR=""
@@ -116,6 +124,8 @@ DOCKER_RESTART_POLICY="always"
 
 MODE=""                       # docker | compose | pm2
 COMPOSE_CMD=()
+NET_ARGS=()
+EXTRA_NETS=()
 DATA_KIND=""
 DATA_SRC=""
 DATA_HOST_PATH=""
@@ -181,6 +191,7 @@ FORCE_MODE="${MODE}"
 KUMA_CONTAINER="${KUMA_CONTAINER}"
 KUMA_IMAGE="${KUMA_IMAGE}"
 KUMA_PORT="${KUMA_PORT}"
+KUMA_BIND="${KUMA_BIND}"
 KUMA_VOLUME="${DATA_SRC:-$KUMA_VOLUME}"
 KUMA_COMPOSE_DIR="${KUMA_COMPOSE_DIR}"
 KUMA_NATIVE_DIR="${KUMA_NATIVE_DIR}"
@@ -484,7 +495,7 @@ cmd_install() {
 
     header "Creating container"
     docker run -d --restart="$DOCKER_RESTART_POLICY" \
-        -p "${KUMA_PORT}:3001" \
+        -p "${KUMA_BIND:+${KUMA_BIND}:}${KUMA_PORT}:3001" \
         -v "${KUMA_VOLUME}:/app/data" \
         --name "$KUMA_CONTAINER" \
         "$KUMA_IMAGE"
@@ -518,7 +529,7 @@ cmd_start() {
             else
                 warn "Container '${KUMA_CONTAINER}' does not exist - creating it"
                 docker run -d --restart="$DOCKER_RESTART_POLICY" \
-                    -p "${KUMA_PORT}:3001" \
+                    -p "${KUMA_BIND:+${KUMA_BIND}:}${KUMA_PORT}:3001" \
                     -v "${KUMA_VOLUME}:/app/data" \
                     --name "$KUMA_CONTAINER" \
                     "${KUMA_IMAGE:-louislam/uptime-kuma:1}"
@@ -848,27 +859,105 @@ cmd_restore() {
 }
 
 # ---- Update --------------------------------------------------
+# Fills NET_ARGS (docker run options) and EXTRA_NETS from the current
+# container, so a new one is reachable in exactly the same way
+read_network_setup() {
+    NET_ARGS=(); EXTRA_NETS=()
+    local mode ip port target net
+    mode="$(docker inspect -f '{{.HostConfig.NetworkMode}}' "$KUMA_CONTAINER")"
+    [[ "$mode" == "default" || "$mode" == "bridge" ]] || NET_ARGS+=(--network "$mode")
+    while IFS='|' read -r ip port target; do
+        [[ -n "$target" ]] || continue
+        [[ "$ip" == *:* ]] && ip="[${ip}]"
+        NET_ARGS+=(-p "${ip:+${ip}:}${port}:${target}")
+    done < <(docker inspect -f '{{range $p, $l := .HostConfig.PortBindings}}{{range $l}}{{.HostIp}}|{{.HostPort}}|{{$p}}{{println}}{{end}}{{end}}' "$KUMA_CONTAINER")
+    while IFS= read -r net; do
+        [[ -n "$net" && "$net" != "$mode" && "$net" != "bridge" ]] && EXTRA_NETS+=("$net")
+    done < <(docker inspect -f '{{range $n, $x := .NetworkSettings.Networks}}{{$n}}{{println}}{{end}}' "$KUMA_CONTAINER")
+    return 0
+}
+
+# recreate_docker_container IMAGE   Uses NET_ARGS / EXTRA_NETS if the caller set them
 recreate_docker_container() {
-    local image="$1"
-    local port sock=""
-    port="$(host_port_of)"
+    local image="$1" net old="${KUMA_CONTAINER}-old"
+    local sock=()
     resolve_data_source
-    container_has_sock && sock="-v /var/run/docker.sock:/var/run/docker.sock"
+    [[ ${#NET_ARGS[@]} -gt 0 ]] || read_network_setup
+    if container_has_sock; then sock=(-v /var/run/docker.sock:/var/run/docker.sock); fi
 
     info "Recreating ${KUMA_CONTAINER}"
-    info "image  ${image}"
-    info "port   ${port}"
-    info "data   ${DATA_SRC}"
+    info "image    ${image}"
+    info "network  ${NET_ARGS[*]:-no published ports}"
+    info "data     ${DATA_SRC}"
 
+    docker rm "$old" >/dev/null 2>&1 || true
     docker stop "$KUMA_CONTAINER" >/dev/null || true
-    docker rm   "$KUMA_CONTAINER" >/dev/null || true
-    # shellcheck disable=SC2086
-    docker run -d --restart="$DOCKER_RESTART_POLICY" \
-        -p "${port}:3001" \
+    docker rename "$KUMA_CONTAINER" "$old"
+    if ! docker run -d --restart="$DOCKER_RESTART_POLICY" \
+        ${NET_ARGS[@]+"${NET_ARGS[@]}"} \
         -v "${DATA_SRC}:/app/data" \
-        $sock \
+        ${sock[@]+"${sock[@]}"} \
         --name "$KUMA_CONTAINER" \
-        "$image"
+        "$image"; then
+        warn "The new container did not start. Putting the old one back."
+        docker rm -f "$KUMA_CONTAINER" >/dev/null 2>&1 || true
+        docker rename "$old" "$KUMA_CONTAINER"
+        docker start "$KUMA_CONTAINER" >/dev/null
+        die "Nothing was changed. Kuma is running as before."
+    fi
+    for net in ${EXTRA_NETS[@]+"${EXTRA_NETS[@]}"}; do
+        docker network connect "$net" "$KUMA_CONTAINER" || warn "Could not reconnect network ${net}"
+    done
+    docker rm "$old" >/dev/null || true
+}
+
+cmd_listen() {
+    require_root --listen
+    local want="${1:-}" port try
+    case "$want" in
+        local) KUMA_BIND="127.0.0.1" ;;
+        all)   KUMA_BIND="" ;;
+        *)     die "Usage: sudo $0 --listen local   or   --listen all" ;;
+    esac
+    require_mode
+    [[ "$MODE" == "docker" ]] || die "--listen only works for the plain Docker install (this one is ${MODE})"
+    docker inspect "$KUMA_CONTAINER" >/dev/null 2>&1 || die "Container '${KUMA_CONTAINER}' not found"
+    detect_running_image
+    read_network_setup
+    [[ " ${NET_ARGS[*]:-} " == *"3001/tcp "* ]] || die "Kuma has no published port here, so there is nothing to change"
+    port="$(host_port_of)"
+
+    header "Listen address"
+    echo "Now : ${NET_ARGS[*]}"
+    echo "New : -p ${KUMA_BIND:+${KUMA_BIND}:}${port}:3001/tcp"
+    echo
+    if [[ "$want" == "local" ]]; then
+        warn "Only programs on this server will reach port ${port}."
+        warn "If a proxy or push URL uses this server's public address with :${port}, it will stop working."
+    else
+        warn "Port ${port} will be reachable from the network."
+    fi
+    confirm_yes "Type YES to backup and recreate the container" || die "Aborted"
+    _do_backup 0
+
+    local i
+    for (( i=0; i<${#NET_ARGS[@]}; i++ )); do
+        [[ "${NET_ARGS[$i]}" == *":3001/tcp" ]] && NET_ARGS[i]="${KUMA_BIND:+${KUMA_BIND}:}${port}:3001/tcp"
+    done
+    recreate_docker_container "$RUNNING_IMAGE"
+    KUMA_PORT="$port"
+    write_config_file
+
+    info "Waiting for Kuma to answer..."
+    for try in {1..30}; do
+        if curl -s -o /dev/null -m 3 "http://127.0.0.1:${port}"; then
+            ok "Kuma is up on ${KUMA_BIND:-all addresses}, port ${port}. Now open its normal web address to check that too."
+            [[ "$want" == "local" ]] && info "To undo:  sudo $0 --listen all"
+            return 0
+        fi
+        sleep 2
+    done
+    warn "No answer yet. Watch:  $0 --logs"
 }
 
 same_major_target() {
@@ -1049,6 +1138,7 @@ cmd_help() {
     echo "  sudo $0 --prune-backups       Drop archives older than ${BACKUP_KEEP} days"
     echo "  sudo $0 --update              Same-major update (v1 stays v1)"
     echo "  sudo $0 --update-to-v2        Backup + migrate :1 -> :2 (prompted)"
+    echo "  sudo $0 --listen local        Limit Kuma to this server (undo: --listen all)"
     echo "  sudo $0 --detect              Print detected paths"
     echo "  sudo $0 --config              Write ${CONFIG_FILE}"
     echo "  sudo $0 --cron-install        Daily backup at 03:15"
@@ -1088,6 +1178,7 @@ case "${1:-}" in
     --prune-backups)       cmd_prune_backups ;;
     --update)              cmd_update ;;
     --update-to-v2)        cmd_update_to_v2 ;;
+    --listen)              cmd_listen "${2:-}" ;;
     --cron-install)        cmd_cron_install "${2:-}" ;;
     --cron-remove)         cmd_cron_remove ;;
     --reset-password-help) cmd_reset_password_help ;;
