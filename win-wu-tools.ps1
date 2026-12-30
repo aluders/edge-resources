@@ -1,93 +1,93 @@
-# ============================================================
-# wu-tools.ps1
-# ============================================================
-# Windows Update tools. Run with no arguments for a menu:
+# ==============================================================
+# wu-tools.ps1 - Windows Update reset, cleanup and hide tools
+# Edge Integrated - Edge Tools
 #
-#   1) Reset Windows Update - then asks whether to run the
-#      disk cleanup stage, and whether to include DISM
-#   2) Hide an update by KB
-#   3) Unhide an update by KB
+# Usage:
+#   irm wu.vcc.net | iex
+#   & ([scriptblock]::Create((irm wu.vcc.net))) -Action Reset -ComponentCleanup
+#   & ([scriptblock]::Create((irm wu.vcc.net))) -Action Hide -KB 5129195
+#   .\wu-tools.ps1 -Action Unhide -KB KB5129195
 #
-# RESET
-#   Phase 1 stops the services that hold the update cache
-#   files, empties those caches, then restarts only the
-#   services that were stopped:
+# Parameters (all optional):
+#   -Action    Reset, Hide or Unhide. Skips the menu. Reset runs
+#              the cleanup stage too, with no prompts
+#   -KB        KB number for Hide / Unhide
+#   -ComponentCleanup
+#              Reset: also run DISM component store cleanup
+#   -TempAgeHours
+#              Reset: leave temp files newer than this (default
+#              24, 0 = all)
+#
+# Notes:
+#   Must be run elevated.
+#
+#   Reset: phase 1 stops the services that hold the update cache
+#   files, empties those caches, then restarts only the services
+#   that were stopped:
+#
 #     usosvc, wuauserv -> SoftwareDistribution
 #     bits             -> BITS queue (Downloader folder)
 #     cryptsvc         -> catroot2
 #     dosvc            -> Delivery Optimization (cleared in
 #                         phase 2, needs dosvc running)
-#   Phase 2 (asked y/n from the menu) reclaims disk space
-#   with services back up:
-#   Delivery Optimization cache, Windows + per-user temp
-#   folders, crash dumps, WER report queues, and optionally a
-#   DISM component store cleanup.
+#
+#   Phase 2 (asked y/n from the menu) reclaims disk space with
+#   services back up: Delivery Optimization cache, Windows +
+#   per-user temp folders, crash dumps, WER report queues, and
+#   optionally a DISM component store cleanup.
 #
 #   Refuses to run while an update is waiting on a reboot -
-#   clearing SoftwareDistribution then can break or roll back
-#   the pending install. Temp files modified in the last 24
-#   hours are left alone; junctions/symlinks are never
-#   followed. Clearing SoftwareDistribution also empties the
-#   update history list in Settings - normal for any reset.
+#   clearing SoftwareDistribution then can break or roll back the
+#   pending install. Temp files modified in the last 24 hours are
+#   left alone; junctions/symlinks are never followed. Clearing
+#   SoftwareDistribution also empties the update history list in
+#   Settings - normal for any reset.
 #
-# HIDE / UNHIDE
-#   Searches the Windows Update Agent for a KB and sets
-#   IsHidden on matching updates. Uses the machine's
-#   configured update source (WU or WSUS). Hide only finds
-#   updates that are offered and not installed; if a KB isn't
-#   found, check for updates once and rerun.
+#   Hide / unhide: searches the Windows Update Agent for a KB and
+#   sets IsHidden on matching updates. Uses the machine's
+#   configured update source (WU or WSUS). Hide only finds updates
+#   that are offered and not installed; if a KB isn't found, check
+#   for updates once and rerun.
 #
 #   The hide is written to the WUA catalog - that is what
-#   suppresses the update. Settings keeps its own failed-
-#   update cards; Retry / Retry all on that page is what
-#   redraws them. Nothing in this script replaces that click.
+#   suppresses the update. Settings keeps its own failed-update
+#   cards; Retry / Retry all on that page is what redraws them.
+#   Nothing in this script replaces that click.
 #
-# USAGE:
-#   irm wu.vcc.net | iex                  menu
-#   .\wu-tools.ps1                        menu
-#   .\wu-tools.ps1 -Action Reset          reset + cleanup, no prompts
-#   .\wu-tools.ps1 -Action Reset -ComponentCleanup
-#   .\wu-tools.ps1 -Action Reset -TempAgeHours 0
-#   .\wu-tools.ps1 -Action Hide -KB 5129195
-#   .\wu-tools.ps1 -Action Unhide -KB KB5129195
-#
-#   Must be run elevated.
-#
-#   Switches through remote exec use the scriptblock form:
-#     & ([scriptblock]::Create((irm wu.vcc.net))) -Action Hide -KB 5129195
-#
-# CHANGELOG (newest first):
-#   v1.6 - Renamed wu-toolkit.ps1 -> wu-tools.ps1; banner reads
-#          "WU Tools".
-#   v1.5 - Section headers match netscan: DarkCyan bars, Cyan title
-#          (magenta was hard to read).
-#   v1.4 - Section titles magenta instead of green, so they don't
-#          share a color with [+] success lines.
-#   v1.3 - Section titles are green instead of white.
-#   v1.2 - Menu simplified to Reset / Hide / Unhide. Disk cleanup is
-#          now a stage of Reset: after the services restart it asks
-#          [Y/n] to clean, then [y/N] for DISM. -Action Reset still
-#          runs cleanup without prompting (DISM with
-#          -ComponentCleanup). Cleanup moved to Invoke-DiskCleanup.
-#   v1.1 - Fixed "attribute cannot be added because variable Action
-#          ... would no longer be valid" under irm | iex. Dropped
-#          [ValidateSet] on -Action; the value is checked in MAIN.
-#   v1.0 - Merged Reset-WindowsUpdate.ps1 v2.1 and
-#          Hide-WindowsUpdateKB.ps1 v2.0 into one script with
-#          a start menu and -Action for non-interactive runs.
-#          Hide/unhide changes from Hide-WindowsUpdateKB v2.0:
-#          searches with explicit criteria (not-installed +
-#          visible for hide, hidden for unhide) instead of all
-#          software updates, so unhide reliably finds hidden
-#          ones and the search skips installed updates. KB match
-#          is on KBArticleIDs or an exact "KBnnnnnnn" in the
-#          title, not a bare digit match. Dropped -ResetCache
-#          (menu option 1 is the reset now), the pre-hide
-#          service stop / Settings kill, and the post-hide
-#          usoclient nudges - none of them affect IsHidden, and
-#          the script already said they don't redraw Settings.
-#          House-style status output throughout.
-# ============================================================
+# Changelog:
+#   1.7 - House style: standard header, menu options at the left
+#         edge with a separator line above Select. No change to
+#         what it does
+#   1.6 - Renamed wu-toolkit.ps1 -> wu-tools.ps1; banner reads "WU
+#         Tools".
+#   1.5 - Section headers match netscan: DarkCyan bars, Cyan title
+#         (magenta was hard to read).
+#   1.4 - Section titles magenta instead of green, so they don't
+#         share a color with [+] success lines.
+#   1.3 - Section titles are green instead of white.
+#   1.2 - Menu simplified to Reset / Hide / Unhide. Disk cleanup
+#         is now a stage of Reset: after the services restart it
+#         asks [Y/n] to clean, then [y/N] for DISM. -Action Reset
+#         still runs cleanup without prompting (DISM with
+#         -ComponentCleanup). Cleanup moved to Invoke-DiskCleanup.
+#   1.1 - Fixed "attribute cannot be added because variable Action
+#         ... would no longer be valid" under irm | iex. Dropped
+#         [ValidateSet] on -Action; the value is checked in MAIN.
+#   1.0 - Merged Reset-WindowsUpdate.ps1 v2.1 and
+#         Hide-WindowsUpdateKB.ps1 v2.0 into one script with a
+#         start menu and -Action for non-interactive runs.
+#         Hide/unhide changes from Hide-WindowsUpdateKB v2.0:
+#         searches with explicit criteria (not-installed + visible
+#         for hide, hidden for unhide) instead of all software
+#         updates, so unhide reliably finds hidden ones and the
+#         search skips installed updates. KB match is on
+#         KBArticleIDs or an exact "KBnnnnnnn" in the title, not a
+#         bare digit match. Dropped -ResetCache (menu option 1 is
+#         the reset now), the pre-hide service stop / Settings
+#         kill, and the post-hide usoclient nudges - none of them
+#         affect IsHidden, and the script already said they don't
+#         redraw Settings. House-style status output throughout.
+# ==============================================================
 [CmdletBinding()]
 param(
     # No [ValidateSet] - under irm | iex the param block runs as plain
@@ -99,10 +99,8 @@ param(
     [int]$TempAgeHours = 24       # Reset: leave temp files newer than this (0 = all)
 )
 
-# ============================================================
-# CONFIG
-# ============================================================
-$ScriptVersion   = "1.6"
+# ---- CONFIG --------------------------------------------------
+$ScriptVersion   = "1.7"
 $ClearCrashDumps = $true          # MEMORY.DMP, Minidump, LiveKernelReports, WER queues
 
 # Stop order. usosvc first - it can trigger wuauserv back up.
@@ -115,15 +113,15 @@ $CacheFolders = @(
     "$env:ALLUSERSPROFILE\Microsoft\Network\Downloader"
 )
 
+# --------------------------------------------------------------
+
 $ErrorActionPreference = "Stop"
 
 # Under irm | iex there's no script file, and exit would close
 # the caller's console. Return instead so the message stays up.
 $RunFromFile = [bool]$MyInvocation.MyCommand.Path
 
-# ============================================================
-# HELPERS
-# ============================================================
+# ---- Helpers -------------------------------------------------
 function Write-Status {
     param([string]$Message, [string]$Type = "Info")
     switch ($Type) {
@@ -272,9 +270,8 @@ function Clear-Folder {
     Write-Status "Cleared $Path - $(Format-Size $script:freed)$note" "Success"
 }
 
-# ============================================================
-# ACTION: DISK CLEANUP (stage of reset, runs with services up)
-# ============================================================
+# ---- Disk cleanup --------------------------------------------
+# Stage of reset, runs with services up.
 function Invoke-DiskCleanup {
     param([switch]$ComponentCleanup)
 
@@ -351,9 +348,7 @@ function Invoke-DiskCleanup {
     }
 }
 
-# ============================================================
-# ACTION: RESET
-# ============================================================
+# ---- Reset ---------------------------------------------------
 function Invoke-Reset {
     param(
         [switch]$Prompt,              # menu run: ask before disk cleanup
@@ -479,9 +474,7 @@ function Invoke-Reset {
     Write-Status "Next: Settings > Windows Update > Check for updates" "Info"
 }
 
-# ============================================================
-# ACTION: HIDE / UNHIDE
-# ============================================================
+# ---- Hide / unhide -------------------------------------------
 function Invoke-KBVisibility {
     param(
         [string]$KB,
@@ -563,9 +556,7 @@ function Invoke-KBVisibility {
     }
 }
 
-# ============================================================
-# MAIN
-# ============================================================
+# ---- Main ----------------------------------------------------
 Write-Section "WU Tools v$ScriptVersion"
 
 if (-not (Test-Admin)) {
@@ -593,11 +584,11 @@ if ($Action) {
 $quit = $false
 while (-not $quit) {
     Write-Host ""
-    Write-Host "  1) Reset Windows Update" -ForegroundColor White
-    Write-Host "  2) Hide an update (KB)" -ForegroundColor White
-    Write-Host "  3) Unhide an update (KB)" -ForegroundColor White
-    Write-Host "  Q) Quit" -ForegroundColor White
-    Write-Host ""
+    Write-Host "1) Reset Windows Update" -ForegroundColor White
+    Write-Host "2) Hide an update (KB)" -ForegroundColor White
+    Write-Host "3) Unhide an update (KB)" -ForegroundColor White
+    Write-Host "Q) Quit" -ForegroundColor White
+    Write-Host ('-' * 60) -ForegroundColor DarkCyan
 
     $choice = "$(Read-Host 'Select')".Trim().ToUpper()
     switch ($choice) {

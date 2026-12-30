@@ -1,69 +1,101 @@
-# =====================================================================
-# Windows 10 ESU Diagnostic
-# Version: 1.3
-# Investigates the Settings > Windows Update banner:
-#   "You're not up to date"
-#   "Your device is missing important security and quality fixes."
-# on a Windows 10 box that was supposed to be enrolled in Extended
-# Security Updates, and applies the known safe fixes. No prompt.
+# ==============================================================
+# esu-fix.ps1 - Windows 10 ESU diagnostic and fix
+# Edge Integrated - Edge Tools
 #
-# The right-hand pane "Your PC doesn't currently meet the minimum
-# system requirements to run Windows 11" is a hardware-eligibility
-# notice. It is not the ESU failure and this script does not try to
-# clear it.
-#
-# Checks, in order:
-#   - Windows 10 22H2 / build floor (KB5066791 = 19045.6456, or later)
-#   - ESU licensing prep packages (KB5072653, KB5126256)
-#   - Commercial ESU MAK via SoftwareLicensingProduct activation IDs
-#   - Consumer ESU local state (ConsumerESU, ClipESUConsumer)
-#   - Domain / Entra / workplace / MDM (hides the consumer offer)
-#   - WaaSAssessment cache (the usual stale-banner cause)
-#   - Windows Update services, pause, metering, WSUS, pending reboot
-#   - Recent cumulative install / failed update history
-#
-# Safe fixes (applied after the report, no prompt):
-#   - Backup and reset HKLM\...\WaaSAssessment
-#   - Clear a local update pause
-#   - Start wuauserv, bits, usosvc, dosvc, cryptsvc, DiagTrack
-#   - Kick an update detect
-# It will not install a MAK, spoof eligibility, delete MDM enrollments,
-# or unhook WSUS. Those need a human.
-#
-# Reference points baked in at 1.3 (Patch Tuesday after this date will
-# move the build; the script says so rather than pretending it knows):
-#   KB5066791  2025-10-14  build 19045.6456  last pre-ESU cumulative
-#   KB5072653  2025-11     ESU licensing preparation package
-#   KB5126256  2026-09-08  later ESU licensing preparation package
-#   KB5129236  2026-09-14  build 19045.7727  September OOB, catalog only
-# Commercial activation IDs (same on every edition):
-#   Year1  f520e45e-7413-4a34-a497-d2765967d094   through 2026-10-13
-#   Year2  1043add5-23b1-4afb-9a0f-64343c8f3f8d   2026-10-14 .. 2027-10-13
-#   Year3  83d49986-add3-41d7-ba33-87c7bfb5c0fb   2027-10-14 .. 2028-10-13
-#
-# Run (elevated - Mesh "Run as admin"):
+# Usage:
 #   irm esu.vcc.net | iex
 #
-# Fixes apply with no prompt. A behind build installs
-#   C:\ProgramData\EdgeTools\windows10.0-kb5129236-x64.msu
-# via wusa /quiet /norestart, then this script should be re-run.
+# Notes:
+#   Run elevated (Mesh "Run as admin"). Fixes apply with no
+#   prompt.
 #
-# Log:
-#   C:\ProgramData\EdgeTools\
-# =====================================================================
+#   Investigates the Settings > Windows Update banner "You're not
+#   up to date" / "Your device is missing important security and
+#   quality fixes." on a Windows 10 box that was supposed to be
+#   enrolled in Extended Security Updates, and applies the known
+#   safe fixes.
 #
-# CHANGELOG (newest first)
-#   1.4  - Build check compares as [version], not [double]: a 3-digit UBR (19045.963) read as newer than 19045.6456, so an unpatched box could pass the baseline and target checks. Removed the unused -Fix / ESU_FIX / $ESUFix switch (fixes have always applied with no prompt).
-#   1.3  - Build behind 19045.7727 installs KB5129236 from the local MSU or the Update Catalog via wusa, then tells you to re-run. WaaS cache prints a summary instead of every build. Fixes apply with no prompt.
-#   1.2  - Logs and the WaaSAssessment backup go to C:\ProgramData\EdgeTools, not ProgramData\VCC.
-#   1.1  - Commercial license check queries the three ESU activation IDs instead of enumerating SoftwareLicensingProduct. The full scan hangs with no output. Update history is capped at 20 seconds.
-#   1.0  - Initial release. Commercial MAK + consumer enrollment, prep KBs, WaaSAssessment reset, WSUS/pause/services, year-1 expiry warning. Win11 pane called out as unrelated.
-# =====================================================================
+#   The right-hand pane "Your PC doesn't currently meet the
+#   minimum system requirements to run Windows 11" is a
+#   hardware-eligibility notice. It is not the ESU failure and
+#   this script does not try to clear it.
+#
+#   Checks, in order:
+#
+#     - Windows 10 22H2 / build floor (KB5066791 = 19045.6456, or
+#       later)
+#     - ESU licensing prep packages (KB5072653, KB5126256)
+#     - Commercial ESU MAK via SoftwareLicensingProduct activation
+#       IDs
+#     - Consumer ESU local state (ConsumerESU, ClipESUConsumer)
+#     - Domain / Entra / workplace / MDM (hides the consumer
+#       offer)
+#     - WaaSAssessment cache (the usual stale-banner cause)
+#     - Windows Update services, pause, metering, WSUS, pending
+#       reboot
+#     - Recent cumulative install / failed update history
+#
+#   Safe fixes (applied after the report, no prompt):
+#
+#     - Backup and reset HKLM\...\WaaSAssessment
+#     - Clear a local update pause
+#     - Start wuauserv, bits, usosvc, dosvc, cryptsvc, DiagTrack
+#     - Kick an update detect
+#
+#   It will not install a MAK, spoof eligibility, delete MDM
+#   enrollments, or unhook WSUS. Those need a human.
+#
+#   Reference points baked in at 1.3 (Patch Tuesday after this
+#   date will move the build; the script says so rather than
+#   pretending it knows):
+#
+#     KB5066791  2025-10-14  19045.6456  last pre-ESU cumulative
+#     KB5072653  2025-11     ESU licensing preparation package
+#     KB5126256  2026-09-08  later ESU licensing preparation package
+#     KB5129236  2026-09-14  19045.7727  September OOB, catalog only
+#
+#   Commercial activation IDs (same on every edition):
+#
+#     Year1  f520e45e-7413-4a34-a497-d2765967d094
+#            through 2026-10-13
+#     Year2  1043add5-23b1-4afb-9a0f-64343c8f3f8d
+#            2026-10-14 .. 2027-10-13
+#     Year3  83d49986-add3-41d7-ba33-87c7bfb5c0fb
+#            2027-10-14 .. 2028-10-13
+#
+#   A behind build installs
+#   C:\ProgramData\EdgeTools\windows10.0-kb5129236-x64.msu via
+#   wusa /quiet /norestart, then this script should be re-run.
+#
+#   Logs go to C:\ProgramData\EdgeTools\.
+#
+# Changelog:
+#   1.5 - House style: standard header, DarkCyan bars with a Cyan
+#         title. Fixed an error message when reading update
+#         history times out (Stop-Job has no -Force)
+#   1.4 - Build check compares as [version], not [double]: a
+#         3-digit UBR (19045.963) read as newer than 19045.6456,
+#         so an unpatched box could pass the baseline and target
+#         checks. Removed the unused -Fix / ESU_FIX / $ESUFix
+#         switch (fixes have always applied with no prompt).
+#   1.3 - Build behind 19045.7727 installs KB5129236 from the
+#         local MSU or the Update Catalog via wusa, then tells you
+#         to re-run. WaaS cache prints a summary instead of every
+#         build. Fixes apply with no prompt.
+#   1.2 - Logs and the WaaSAssessment backup go to
+#         C:\ProgramData\EdgeTools, not ProgramData\VCC.
+#   1.1 - Commercial license check queries the three ESU
+#         activation IDs instead of enumerating
+#         SoftwareLicensingProduct. The full scan hangs with no
+#         output. Update history is capped at 20 seconds.
+#   1.0 - Initial release. Commercial MAK + consumer enrollment,
+#         prep KBs, WaaSAssessment reset, WSUS/pause/services,
+#         year-1 expiry warning. Win11 pane called out as
+#         unrelated.
+# ==============================================================
 
-$ScriptVersion = '1.4'
-# ---------------------------------------------------------------------
-# CONFIG
-# ---------------------------------------------------------------------
+# ---- CONFIG --------------------------------------------------
+$ScriptVersion = '1.5'
 $ScriptDate    = '2026-10-07'
 $RefBuild      = [version]'19045.7727'   # KB5129236, September 14 2026 OOB
 $TargetKb      = 'KB5129236'
@@ -93,10 +125,9 @@ $LogDir  = Join-Path $env:ProgramData 'EdgeTools'
 $Stamp   = Get-Date -Format 'yyyyMMdd-HHmmss'
 $LogFile = Join-Path $LogDir ("ESU-{0}-{1}.log" -f $env:COMPUTERNAME, $Stamp)
 New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
+# --------------------------------------------------------------
 
-# ---------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------
+# ---- Helpers -------------------------------------------------
 function Write-Log {
     param([string]$Message)
     $line = '{0}  {1}' -f (Get-Date -Format 'HH:mm:ss'), $Message
@@ -113,8 +144,11 @@ function Write-Status {
 }
 function Write-Head {
     param([string]$Text)
+    $bar = '=' * 60
     Write-Host ''
-    Write-Host "---- $Text ----" -ForegroundColor Cyan
+    Write-Host $bar -ForegroundColor DarkCyan
+    Write-Host $Text.ToUpper() -ForegroundColor Cyan
+    Write-Host $bar -ForegroundColor DarkCyan
     Write-Log "---- $Text ----"
 }
 function Write-Ok   { param([string]$Text) Write-Status $Text '+' }
@@ -138,7 +172,7 @@ function Add-Finding {
     }) | Out-Null
 }
 
-Write-Status "Windows 10 ESU Diagnostic v$ScriptVersion" '*'
+Write-Head "Windows 10 ESU Diagnostic v$ScriptVersion"
 Write-Status "Host $env:COMPUTERNAME   user $env:USERNAME" '*'
 Write-Status "Log  $LogFile" '*'
 Write-Log ("version {0}  computer {1}  user {2}" -f $ScriptVersion, $env:COMPUTERNAME, $env:USERNAME)
@@ -152,10 +186,7 @@ if (-not $IsAdmin) {
 }
 Write-Ok 'Elevated.'
 
-# ---------------------------------------------------------------------
-# platform
-# ---------------------------------------------------------------------
-
+# ---- Platform ------------------------------------------------
 Write-Head 'Platform'
 
 $os = Get-CimInstance Win32_OperatingSystem
@@ -201,10 +232,7 @@ if ($buildNum -lt $RefBuild) {
 
 Write-Info 'Win11 requirements pane is unrelated. A PC that fails CPU/TPM/Secure Boot will always show that text. Ignore it for this ticket.'
 
-# ---------------------------------------------------------------------
-# prep packages
-# ---------------------------------------------------------------------
-
+# ---- Prep packages -------------------------------------------
 Write-Head 'ESU licensing preparation packages'
 
 $hot = @()
@@ -224,10 +252,7 @@ if ($hotIds -notcontains 'KB5072653') {
     Write-Bad 'KB5072653 is the package Microsoft requires before a commercial MAK will activate. A later cumulative does not replace it.'
 }
 
-# ---------------------------------------------------------------------
-# commercial ESU license
-# ---------------------------------------------------------------------
-
+# ---- Commercial ESU license ----------------------------------
 Write-Head 'Commercial ESU license (MAK)'
 
 # Do not enumerate SoftwareLicensingProduct. On a real box that walk
@@ -275,10 +300,7 @@ if (($licensedYears.Year -contains 'Year1') -and ($licensedYears.Year -notcontai
     Add-Finding Warn 'MAK' 'Year 1 coverage ends 2026-10-13 and Year 2 is not licensed.'
 }
 
-# ---------------------------------------------------------------------
-# consumer ESU local state
-# ---------------------------------------------------------------------
-
+# ---- Consumer ESU local state --------------------------------
 Write-Head 'Consumer ESU local state'
 
 $consumerPaths = @(
@@ -320,10 +342,7 @@ if (Test-Path $clip) {
     Add-Finding Warn 'Consumer' 'ClipESUConsumer.exe missing from System32.'
 }
 
-# ---------------------------------------------------------------------
-# join and management state
-# ---------------------------------------------------------------------
-
+# ---- Join and management state -------------------------------
 Write-Head 'Join and management state'
 
 $cs = Get-CimInstance Win32_ComputerSystem
@@ -369,10 +388,7 @@ if ($diag) {
     Write-Info 'DiagTrack service not present.'
 }
 
-# ---------------------------------------------------------------------
-# WaaSAssessment cache
-# ---------------------------------------------------------------------
-
+# ---- WaaSAssessment cache ------------------------------------
 Write-Head 'WaaSAssessment cache'
 
 $waas = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WaaSAssessment'
@@ -403,10 +419,7 @@ if ($waasStale) {
     Write-Ok 'Assessment cache does not show the stale Windows 11 CURRENT value.'
 }
 
-# ---------------------------------------------------------------------
-# Windows Update health
-# ---------------------------------------------------------------------
-
+# ---- Windows Update health -----------------------------------
 Write-Head 'Windows Update health'
 
 $svcNames = @('wuauserv','bits','usosvc','dosvc','cryptsvc')
@@ -485,10 +498,7 @@ try {
     Write-Info 'Could not read connection profile.'
 }
 
-# ---------------------------------------------------------------------
-# update history
-# ---------------------------------------------------------------------
-
+# ---- Update history ------------------------------------------
 Write-Head 'Recent update history'
 Write-Info 'Reading update history (20 second cap).'
 
@@ -504,7 +514,7 @@ $histJob = Start-Job -ScriptBlock {
     })
 }
 if (-not (Wait-Job $histJob -Timeout 20)) {
-    Stop-Job $histJob -Force
+    Stop-Job $histJob
     Remove-Job $histJob -Force
     Write-Warn 'Update history did not return in 20 seconds. Skipping it.'
     $hist = @()
@@ -549,10 +559,7 @@ if ($lastCu) {
     Write-Warn 'No successful cumulative found in the last 40 history rows.'
 }
 
-# ---------------------------------------------------------------------
-# verdict
-# ---------------------------------------------------------------------
-
+# ---- Verdict -------------------------------------------------
 Write-Head 'Verdict'
 
 $entitled = $commercialOk
@@ -588,10 +595,7 @@ if ($Findings.Count -eq 0) {
 Write-Host ''
 Write-Host ("Full log: {0}" -f $LogFile) -ForegroundColor DarkGray
 
-# ---------------------------------------------------------------------
-# safe fixes
-# ---------------------------------------------------------------------
-
+# ---- Safe fixes ----------------------------------------------
 Write-Head 'Applying fixes'
 
 if ($behind) {

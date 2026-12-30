@@ -1,96 +1,131 @@
-#    Chrome Default Search Engine Repair Tool v2.6
-#    =================================================
-#    Sets Google as the default search engine and removes the others by
-#    driving Chrome's own Settings UI through Windows UI Automation - the
-#    same accessibility API screen readers use. Not file edits.
+# ==============================================================
+# chrome-search.ps1 - Chrome default search engine repair (Windows)
+# Edge Integrated - Edge Tools
 #
-#    Looking for the Mac version? chrome.vcc.net now serves this Windows
-#    script or the Mac one depending on how it's invoked (PowerShell vs.
-#    curl/wget) - the Mac source lives at:
-#    https://github.com/aluders/edge-resources/blob/main/mac-chrome-fix.sh
+# Usage:
+#   irm chrome.vcc.net | iex
+#   & ([scriptblock]::Create((irm chrome.vcc.net))) -DumpUITree
 #
-#    VERSION HISTORY
-#    ----------------
-#    2.6 - Removal loop now cleans up duplicate Google entries instead of protecting all of them
-#    2.5 - Fixed a false-negative on longer search engine lists; cleaner Add-dialog backout
-#    2.4 - Handles multi-profile machines (lists profiles, launches the chosen one)
-#    2.3 - Also removes inactive/dormant shortcuts (same Delete menu as the active list)
-#    2.2 - Dump specifically tests an inactive row's menu contents
-#    2.1 - Dump also reveals inactive shortcuts if present
-#    2.0 - UI Automation rewrite; supports both old and new Chrome settings layouts
-#    1.x - Registry policy, then file edits, then UI Automation (classic layout only) - see "HOW WE GOT HERE" below
+# Parameters (all optional):
+#   -DumpUITree
+#              Print what the automation can see instead of
+#              clicking anything. Use it first if the normal run
+#              doesn't fully work
 #
-#    NOTES
-#    -----
-#    - Run this from a normal PowerShell window, NOT "Run as Administrator" -
-#      elevation can block the automation's clicks entirely (UIPI stops a
-#      higher-integrity process from sending input to a lower one), and
-#      Chrome usually won't run elevated in the first place.
-#    - Must run in an active, logged-in desktop session - UI Automation has
-#      nothing to click if there's no visible desktop.
-#    - Uses whatever Chrome window is already open if there is one. Its
-#      active tab gets navigated to the settings page rather than opening
-#      a separate new tab - a minor courtesy trade-off, not a functional one.
-#    - Doesn't touch Web Data, Preferences, or the registry at all.
-#    - No persistent lock/enforcement - a hijacker can still change it again
-#      later. The only way to actually prevent that is enrolling the device
-#      in (free) Chrome Enterprise Core so DefaultSearchProviderEnabled
-#      becomes an honored policy - a bigger setup, not attempted here.
-#    - If this keeps recurring on the same machine even after a clean run,
-#      that points to an active hijacker (extension or background program)
-#      re-asserting itself, not a one-time corrupted setting - worth checking
-#      chrome://extensions and installed programs/Task Scheduler at that point.
+# Notes:
+#   Sets Google as the default search engine and removes the
+#   others by driving Chrome's own Settings UI through Windows UI
+#   Automation - the same accessibility API screen readers use.
+#   Not file edits.
 #
-#    USAGE
-#    -----
-#    Normal remote run:
-#        irm chrome.vcc.net | iex
+#   chrome.vcc.net serves this Windows script or the Mac one
+#   depending on how it's invoked (PowerShell vs. curl/wget). Mac
+#   source:
+#   https://github.com/aluders/edge-resources/blob/main/mac-chrome-search.sh
 #
-#    Diagnostic dump instead of clicking anything (use this first if the
-#    normal run doesn't fully work):
-#        & ([ScriptBlock]::Create((irm chrome.vcc.net))) -DumpUITree
+#   Run this from a normal PowerShell window, NOT "Run as
+#   Administrator" - elevation can block the automation's clicks
+#   entirely (UIPI stops a higher-integrity process from sending
+#   input to a lower one), and Chrome usually won't run elevated
+#   in the first place.
 #
-#    HOW WE GOT HERE (v1.x, abandoned)
-#    ----------------------------------
-#    Three earlier approaches were tried and abandoned before landing on
-#    this one:
-#    1. Registry policy (DefaultSearchProvider* keys) - Chrome only honors
-#       this on AD/Entra-joined or Chrome Enterprise Core-enrolled devices.
-#       Blocked by design everywhere else, since it's the same registry
-#       trick hijacker malware uses.
-#    2. Editing Web Data / Preferences directly - Chrome signs sensitive
-#       settings (like the default search engine) with an HMAC and reverts
-#       anything that doesn't carry a valid signature. External file edits
-#       can't produce a valid one without reverse-engineering Chrome's
-#       internal seed - not worth building, since that's genuinely what
-#       hijacker-cleanup malware does.
-#    3. UI Automation against only the classic settings layout - worked,
-#       until Chrome shipped a redesign of chrome://settings/search mid-
-#       development that moved and partially hid the same controls.
+#   Must run in an active, logged-in desktop session - UI
+#   Automation has nothing to click if there's no visible desktop.
 #
-#    The one thing Chrome inherently trusts is real interaction with its
-#    own UI, so the current approach drives the actual Settings page via
-#    Windows UI Automation - genuine OS-level input Chrome can't tell apart
-#    from a person clicking - which sidesteps the tamper protections above
-#    entirely rather than fighting them.
+#   Uses whatever Chrome window is already open if there is one.
+#   Its active tab gets navigated to the settings page rather than
+#   opening a separate new tab - a minor courtesy trade-off, not a
+#   functional one.
+#
+#   Doesn't touch Web Data, Preferences, or the registry at all.
+#
+#   No persistent lock/enforcement - a hijacker can still change
+#   it again later. The only way to actually prevent that is
+#   enrolling the device in (free) Chrome Enterprise Core so
+#   DefaultSearchProviderEnabled becomes an honored policy - a
+#   bigger setup, not attempted here.
+#
+#   If this keeps recurring on the same machine even after a clean
+#   run, that points to an active hijacker (extension or
+#   background program) re-asserting itself, not a one-time
+#   corrupted setting - worth checking chrome://extensions and
+#   installed programs/Task Scheduler at that point.
+#
+#   How we got here (v1.x, abandoned):
+#
+#     - Registry policy (DefaultSearchProvider* keys) - Chrome
+#       only honors this on AD/Entra-joined or Chrome Enterprise
+#       Core-enrolled devices. Blocked by design everywhere else,
+#       since it's the same registry trick hijacker malware uses
+#     - Editing Web Data / Preferences directly - Chrome signs
+#       sensitive settings (like the default search engine) with
+#       an HMAC and reverts anything that doesn't carry a valid
+#       signature. External file edits can't produce a valid one
+#       without reverse-engineering Chrome's internal seed - not
+#       worth building, since that's genuinely what
+#       hijacker-cleanup malware does
+#     - UI Automation against only the classic settings layout -
+#       worked, until Chrome shipped a redesign of
+#       chrome://settings/search mid-development that moved and
+#       partially hid the same controls
+#
+#   The one thing Chrome inherently trusts is real interaction
+#   with its own UI, so the current approach drives the actual
+#   Settings page via Windows UI Automation - genuine OS-level
+#   input Chrome can't tell apart from a person clicking - which
+#   sidesteps the tamper protections above entirely rather than
+#   fighting them.
+#
+# Changelog:
+#   2.7 - House style: standard header, DarkCyan bars with a Cyan
+#         title, profile list shown as 1) options. Fixed the link
+#         to the Mac script
+#   2.6 - Removal loop now cleans up duplicate Google entries
+#         instead of protecting all of them
+#   2.5 - Fixed a false-negative on longer search engine lists;
+#         cleaner Add-dialog backout
+#   2.4 - Handles multi-profile machines (lists profiles, launches
+#         the chosen one)
+#   2.3 - Also removes inactive/dormant shortcuts (same Delete
+#         menu as the active list)
+#   2.2 - Dump specifically tests an inactive row's menu contents
+#   2.1 - Dump also reveals inactive shortcuts if present
+#   2.0 - UI Automation rewrite; supports both old and new Chrome
+#         settings layouts
+#   1.x - Registry policy, then file edits, then UI Automation
+#         (classic layout only); see "How we got here" above
+# ==============================================================
 
 [CmdletBinding()]
 param(
     [switch]$DumpUITree   # don't click anything - just print every element the automation can see, for calibration
 )
 
-$ScriptVersion = "2.6"
+# ---- CONFIG --------------------------------------------------
+$ScriptVersion = "2.7"
+# --------------------------------------------------------------
 
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 Add-Type -AssemblyName System.Windows.Forms
 
-function Write-Sep  { Write-Host ("-" * 60) -ForegroundColor DarkGray }
+# ---- Output --------------------------------------------------
+function Write-Sep  { Write-Host ("-" * 60) -ForegroundColor DarkCyan }
 function Write-Ok    ($msg) { Write-Host "[+] $msg" -ForegroundColor Green }
 function Write-Info  ($msg) { Write-Host "[*] $msg" -ForegroundColor Cyan }
 function Write-Warn2 ($msg) { Write-Host "[!] $msg" -ForegroundColor Yellow }
 function Write-Err2  ($msg) { Write-Host "[x] $msg" -ForegroundColor Red }
 
+function Write-Section {
+    param([string]$Label)
+    $bar = '=' * 60
+    Write-Host ''
+    Write-Host $bar -ForegroundColor DarkCyan
+    Write-Host $Label.ToUpper() -ForegroundColor Cyan
+    Write-Host $bar -ForegroundColor DarkCyan
+}
+
+# ---- Helpers -------------------------------------------------
 function Test-IsAdmin {
     $id = [Security.Principal.WindowsIdentity]::GetCurrent()
     $p  = New-Object Security.Principal.WindowsPrincipal($id)
@@ -120,11 +155,9 @@ function Send-LiteralKeys([string]$Text) {
     [System.Windows.Forms.SendKeys]::SendWait($escaped)
 }
 
-Write-Sep
-Write-Host "Chrome Default Search Repair  v$ScriptVersion" -ForegroundColor White
-Write-Sep
+Write-Section "Chrome Default Search Repair v$ScriptVersion"
 
-# ---------------------------------------------------------------------------
+# --------------------------------------------------------------
 # 1. Elevation check. Unlike the old file-editing versions, this one should
 #    NOT run elevated: Windows blocks a higher-integrity (Administrator)
 #    process from sending synthetic input to a lower-integrity window
@@ -133,7 +166,7 @@ Write-Sep
 #    Also worth knowing: UI Automation can only ever reach the one Chrome
 #    window in the current interactive desktop session - elevation never
 #    extended that reach anyway, unlike the old registry/file approach did.
-# ---------------------------------------------------------------------------
+# --------------------------------------------------------------
 $IsElevated = Test-IsAdmin
 
 if ($IsElevated) {
@@ -145,13 +178,13 @@ if ($IsElevated) {
 
 Write-Sep
 
-# ---------------------------------------------------------------------------
+# --------------------------------------------------------------
 # 2. Find or launch a Chrome window. Settings are profile-wide, not per-
 #    window, so it doesn't matter whether this is a pre-existing window or
 #    a freshly-launched one - either gets us to the same place. If Chrome's
 #    already running, just use whatever window is there; only launch a new
 #    one if Chrome isn't running at all.
-# ---------------------------------------------------------------------------
+# --------------------------------------------------------------
 $chromeExe = @(
     "$env:ProgramFiles\Google\Chrome\Application\chrome.exe",
     "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe",
@@ -188,7 +221,7 @@ else {
                 for ($p = 0; $p -lt $profiles.Count; $p++) {
                     $label = $profiles[$p].Name
                     if ($profiles[$p].User) { $label += " ($($profiles[$p].User))" }
-                    Write-Host "  [$($p + 1)] $label" -ForegroundColor Cyan
+                    Write-Host "$($p + 1)) $label" -ForegroundColor White
                 }
                 $choice = Read-Host "Which profile should this fix? (1-$($profiles.Count))"
                 $idx = 0
@@ -266,11 +299,11 @@ $RootElement = [System.Windows.Automation.AutomationElement]::FromHandle($Chrome
 Write-Ok "On the settings page"
 Write-Sep
 
-# ---------------------------------------------------------------------------
+# --------------------------------------------------------------
 # 3a. -DumpUITree: print everything the automation can see instead of
 #     clicking anything. Use this if the real run below doesn't fully work -
 #     it shows exactly what labels/structure Chrome is actually using.
-# ---------------------------------------------------------------------------
+# --------------------------------------------------------------
 if ($DumpUITree) {
     function Show-UITree {
         param($Element, $Depth = 0, $MaxDepth = 40)
@@ -582,12 +615,12 @@ if ($DumpUITree) {
     return
 }
 
-# ---------------------------------------------------------------------------
+# --------------------------------------------------------------
 # 3b. Real run: make Google default if it isn't already, then remove every
 #     other entry from the search engines table specifically (there's a
 #     second, unrelated "Site search" table further down the page -
 #     Bookmarks, Gemini, History, etc. - that must NOT be touched).
-# ---------------------------------------------------------------------------
+# --------------------------------------------------------------
 function Invoke-UIA($Element) {
     $Element.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
 }
@@ -976,13 +1009,13 @@ Write-Sep
 Write-Ok "Done. chrome://settings/search should now show Google as the only option"
 Write-Sep
 
-# ---------------------------------------------------------------------------
+# --------------------------------------------------------------
 # 4. Close Chrome so the result is easy to verify - relaunching shows a
 #    clean result instead of leaving it sitting on the settings page.
 #    Only reached after a successful run - none of the early-exit error
 #    paths above touch this, since closing Chrome after a failed attempt
 #    would just add disruption on top of not having fixed anything.
-# ---------------------------------------------------------------------------
+# --------------------------------------------------------------
 Write-Info "Closing Chrome so you can relaunch and confirm..."
 $ChromeProcs = Get-Process -Name "chrome" -ErrorAction SilentlyContinue
 if ($ChromeProcs) {

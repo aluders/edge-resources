@@ -1,40 +1,52 @@
+# ==============================================================
+# bootfix.ps1 - McAfee boot driver cleanup
+# Edge Integrated - Edge Tools
 #
-# bootfix.ps1
-# Removes leftover McAfee boot drivers that cause a Windows boot loop
-# (a stale mfedisk filter in the disk class UpperFilters, plus mfe* services/drivers).
-#
-# Usage (admin PowerShell, Safe Mode with Networking):
+# Usage:
 #   irm bootfix.vcc.net | iex
 #
-# Fully non-interactive and idempotent; safe to run more than once.
-# Does NOT reboot. Does NOT touch BitLocker, Memory Integrity or the hypervisor.
-# Does NOT run MCPR (MCPR re-enabled mfe* services and re-broke boot before).
+# Notes:
+#   Removes leftover McAfee boot drivers that cause a Windows boot
+#   loop (a stale mfedisk filter in the disk class UpperFilters,
+#   plus mfe* services/drivers).
 #
-# Backups (.reg) and a log are written to %LOCALAPPDATA%\EdgeTools\bootfix\
+#   Run in an admin PowerShell, in Safe Mode with Networking.
 #
-# Changelog
-#   1.0  Initial release
+#   Fully non-interactive and idempotent; safe to run more than
+#   once.
 #
+#   Does NOT reboot. Does NOT touch BitLocker, Memory Integrity or
+#   the hypervisor. Does NOT run MCPR (MCPR re-enabled mfe*
+#   services and re-broke boot before).
+#
+#   Backups (.reg) and a log are written to
+#   %LOCALAPPDATA%\EdgeTools\bootfix\.
+#
+# Changelog:
+#   1.1 - House style: standard header, title without the extra
+#         indent. No change to what it does
+#   1.0 - Initial release
+# ==============================================================
 
 function Invoke-BootFix {
 
-    # ==== CONFIG ===========================================================
-    $Version      = '1.0'
-    $DataDir      = Join-Path $env:LOCALAPPDATA 'EdgeTools\bootfix'
-    $DiskClass    = '{4d36e967-e325-11ce-bfc1-08002be10318}'
-    $ClassRoot    = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class'
-    $SvcRoot      = 'HKLM:\SYSTEM\CurrentControlSet\Services'
-    $SvcPatterns  = @('mfe*', 'McAfee*')
-    $FilterMatch  = 'mfe*'
-    $DriverGlob   = Join-Path $env:SystemRoot 'System32\drivers\mfe*.sys'
-    $ProviderRx   = 'McAfee'
-    $Folders      = @(
+    # ---- CONFIG --------------------------------------------------
+    $ScriptVersion = '1.1'
+    $DataDir       = Join-Path $env:LOCALAPPDATA 'EdgeTools\bootfix'
+    $DiskClass     = '{4d36e967-e325-11ce-bfc1-08002be10318}'
+    $ClassRoot     = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class'
+    $SvcRoot       = 'HKLM:\SYSTEM\CurrentControlSet\Services'
+    $SvcPatterns   = @('mfe*', 'McAfee*')
+    $FilterMatch   = 'mfe*'
+    $DriverGlob    = Join-Path $env:SystemRoot 'System32\drivers\mfe*.sys'
+    $ProviderRx    = 'McAfee'
+    $Folders       = @(
         "$env:ProgramFiles\McAfee",
         "${env:ProgramFiles(x86)}\McAfee",
         "$env:CommonProgramFiles\McAfee",
         "$env:ProgramData\McAfee"
     )
-    # =======================================================================
+    # --------------------------------------------------------------
 
     function Write-Ok   ($m) { Write-Host "[+] $m" -ForegroundColor Green }
     function Write-Info ($m) { Write-Host "[*] $m" -ForegroundColor Cyan }
@@ -45,10 +57,10 @@ function Invoke-BootFix {
     $bar = '=' * 60
     Write-Host ""
     Write-Host $bar -ForegroundColor DarkCyan
-    Write-Host "  EDGE BOOTFIX - MCAFEE BOOT DRIVER CLEANUP  v$Version" -ForegroundColor Cyan
+    Write-Host "MCAFEE BOOT DRIVER CLEANUP V$ScriptVersion" -ForegroundColor Cyan
     Write-Host $bar -ForegroundColor DarkCyan
 
-    # ---- Admin check ------------------------------------------------------
+    # ---- Admin check ---------------------------------------------
     $id = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
     if (-not $id.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
         Write-Err "Not running as Administrator."
@@ -59,7 +71,7 @@ function Invoke-BootFix {
     if ($env:SAFEBOOT_OPTION) { Write-Info "Safe Mode detected ($env:SAFEBOOT_OPTION)." }
     else                      { Write-Warn "Not in Safe Mode. Continuing, but some files may be locked." }
 
-    # ---- Logging / backups ------------------------------------------------
+    # ---- Logging / backups ---------------------------------------
     New-Item -ItemType Directory -Path $DataDir -Force | Out-Null
     $stamp     = Get-Date -Format 'yyyyMMdd_HHmmss'
     $BackupDir = Join-Path $DataDir "backup_$stamp"
@@ -75,7 +87,7 @@ function Invoke-BootFix {
         $exported[$regName] = $true
     }
 
-    # ---- 1. Device class filters -----------------------------------------
+    # ---- 1. Device class filters ---------------------------------
     Write-Step "Device class filters"
     $found = $false
     foreach ($key in Get-ChildItem $ClassRoot -ErrorAction SilentlyContinue) {
@@ -111,7 +123,7 @@ function Invoke-BootFix {
     }
     if (-not $found) { Write-Info "No McAfee filters found." }
 
-    # ---- 2. Services ------------------------------------------------------
+    # ---- 2. Services ---------------------------------------------
     Write-Step "McAfee services"
     $svcs = @(Get-ChildItem $SvcRoot -ErrorAction SilentlyContinue | Where-Object {
         $n = $_.PSChildName; ($SvcPatterns | Where-Object { $n -like $_ }).Count -gt 0
@@ -128,7 +140,7 @@ function Invoke-BootFix {
         $changes++
     }
 
-    # ---- 3. Driver files --------------------------------------------------
+    # ---- 3. Driver files -----------------------------------------
     Write-Step "McAfee driver files"
     $files = @(Get-ChildItem $DriverGlob -ErrorAction SilentlyContinue)
     if (-not $files.Count) { Write-Info "No mfe*.sys files found." }
@@ -140,7 +152,7 @@ function Invoke-BootFix {
         else                       { Write-Ok   "$($f.Name) : deleted."; $changes++ }
     }
 
-    # ---- 4. Driver Store --------------------------------------------------
+    # ---- 4. Driver Store -----------------------------------------
     Write-Step "Driver Store"
     try {
         $pkgs = @(Get-WindowsDriver -Online -ErrorAction Stop | Where-Object { $_.ProviderName -match $ProviderRx })
@@ -154,7 +166,7 @@ function Invoke-BootFix {
         Write-Warn "Could not query the Driver Store: $($_.Exception.Message)"
     }
 
-    # ---- 5. Leftover folders ---------------------------------------------
+    # ---- 5. Leftover folders -------------------------------------
     Write-Step "Leftover folders"
     $any = $false
     foreach ($d in $Folders | Where-Object { $_ -and (Test-Path $_) }) {
@@ -165,7 +177,7 @@ function Invoke-BootFix {
     }
     if (-not $any) { Write-Info "No McAfee folders found." }
 
-    # ---- 6. Safe boot flag -----------------------------------------------
+    # ---- 6. Safe boot flag ---------------------------------------
     Write-Step "Boot configuration"
     $bcd = bcdedit.exe /enum "{current}" 2>$null
     $cleared = $false
@@ -178,7 +190,7 @@ function Invoke-BootFix {
     }
     if (-not $cleared) { Write-Info "No safe boot flag set. Next boot will be normal." }
 
-    # ---- Verify -----------------------------------------------------------
+    # ---- Verify --------------------------------------------------
     Write-Step "Verification"
     $disk  = @((Get-ItemProperty (Join-Path $ClassRoot $DiskClass) -ErrorAction SilentlyContinue).UpperFilters)
     $left  = @(Get-ChildItem $SvcRoot -ErrorAction SilentlyContinue | Where-Object {

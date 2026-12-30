@@ -1,37 +1,47 @@
-# ============================================================================
-# win-features.ps1
-# ----------------------------------------------------------------------------
-# Interactive menu for common Windows feature toggles and reports. Each item
-# shows its current status on the main menu; nothing is changed until you
-# pick an action and (where it matters) confirm it.
-#
-#   REMOTE ACCESS  Remote Desktop, RDP logon report, OpenSSH Server
-#   NETWORK        L2TP NAT-T fix, Wi-Fi profiles
-#   POWER          Hibernate / Fast Startup
+# ==============================================================
+# win-features.ps1 - Windows feature toggles and reports
+# Edge Integrated - Edge Tools
 #
 # Usage:
 #   irm features.vcc.net | iex
 #
-# Requires: Administrator privileges
+# Notes:
+#   Interactive menu for common Windows feature toggles and
+#   reports. Each item shows its current status on the main menu;
+#   nothing is changed until you pick an action and (where it
+#   matters) confirm it.
+#
+#     REMOTE ACCESS  Remote Desktop, RDP logon report, OpenSSH Server
+#     NETWORK        L2TP NAT-T fix, Wi-Fi profiles
+#     POWER          Hibernate / Fast Startup
+#
+#   Requires Administrator privileges.
 #
 # Changelog:
-#   1.5 - Removed self-elevation (Defender flags elevated irm | iex relaunch);
-#         now shows a short Run as Administrator message instead. URL is
-#         features.vcc.net.
-#   1.4 - Fixed hiberfil.sys always showing as missing (locked file; now found
-#         via a directory listing instead of Get-Item).
-#   1.3 - Main menu status details changed from DarkYellow to DarkCyan.
-#   1.2 - Menu options shown as 1) / R) / Q) / B) like the other tools;
-#         R/Q/B in white with a separator line above Select.
-#   1.1 - Main menu: status details shown in DarkYellow for easier scanning
-#         (submenus unchanged). RDP logon report gets a preview line on the
-#         main menu (default days), read at launch and on R Refresh.
-#   1.0 - Initial release. Merges rdp-report.vcc.net, ssh.vcc.net and
-#         wifipass.vcc.net; adds Remote Desktop, L2TP NAT-T and Hibernate.
-#         RDP report now catches NLA failures (RdpCoreTS 140) and sorts by
-#         real time; Wi-Fi passwords read from exported XML (no colon or
-#         language issues).
-# ============================================================================
+#   1.6 - House style: standard header, DarkCyan bars with a Cyan
+#         title on every screen, DarkCyan separator lines. No
+#         change to what it does
+#   1.5 - Removed self-elevation (Defender flags elevated irm |
+#         iex relaunch); now shows a short Run as Administrator
+#         message instead. URL is features.vcc.net.
+#   1.4 - Fixed hiberfil.sys always showing as missing (locked
+#         file; now found via a directory listing instead of
+#         Get-Item).
+#   1.3 - Main menu status details changed from DarkYellow to
+#         DarkCyan.
+#   1.2 - Menu options shown as 1) / R) / Q) / B) like the other
+#         tools; R/Q/B in white with a separator line above
+#         Select.
+#   1.1 - Main menu: status details shown in DarkYellow for easier
+#         scanning (submenus unchanged). RDP logon report gets a
+#         preview line on the main menu (default days), read at
+#         launch and on R Refresh.
+#   1.0 - Initial release. Merges rdp-report.vcc.net, ssh.vcc.net
+#         and wifipass.vcc.net; adds Remote Desktop, L2TP NAT-T
+#         and Hibernate. RDP report now catches NLA failures
+#         (RdpCoreTS 140) and sorts by real time; Wi-Fi passwords
+#         read from exported XML (no colon or language issues).
+# ==============================================================
 
 # Everything runs inside a script block so variables and
 # $ErrorActionPreference don't leak into the console session under irm | iex.
@@ -39,8 +49,8 @@
 
 $ErrorActionPreference = 'Stop'
 
-# --- CONFIG ------------------------------------------------------------------
-$ScriptVersion  = '1.5'
+# ---- CONFIG --------------------------------------------------
+$ScriptVersion  = '1.6'
 
 $RdpDaysDefault = 30                              # RDP report: default days to scan
 $RdpMaxEvents   = 5000                            # RDP report: cap per log query
@@ -48,7 +58,7 @@ $RdpShowRows    = 100                             # RDP report: rows shown in de
 
 $WifiExportDir  = Join-Path $env:LOCALAPPDATA 'EdgeTools\win-features\wifi'
 
-# --- Constants ---------------------------------------------------------------
+# ---- Constants -----------------------------------------------
 $RdpKey         = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server'
 $RdpTcpKey      = "$RdpKey\WinStations\RDP-Tcp"
 $RdpFwGroup     = '@FirewallAPI.dll,-28752'       # "Remote Desktop" rule group (language-neutral)
@@ -73,7 +83,7 @@ $RebootReasons  = New-Object System.Collections.Generic.List[string]
 # Values cached between menu redraws (RDP preview is only re-read on Refresh).
 $Cache          = @{ RdpPreview = $null }
 
-# --- Output helpers ----------------------------------------------------------
+# ---- Output helpers ------------------------------------------
 function Write-Status {
     param(
         [Parameter(Mandatory)][string]$Message,
@@ -91,7 +101,16 @@ function Write-Status {
 }
 
 function Write-Separator {
-    Write-Host ('-' * 60) -ForegroundColor DarkGray
+    Write-Host ('-' * 60) -ForegroundColor DarkCyan
+}
+
+function Write-Title {
+    param([string]$Title, [string]$Detail)
+    $bar = '=' * 60
+    Write-Host $bar -ForegroundColor DarkCyan
+    Write-Host " $($Title.ToUpper())" -ForegroundColor Cyan -NoNewline
+    Write-Host "$Detail" -ForegroundColor DarkGray
+    Write-Host $bar -ForegroundColor DarkCyan
 }
 
 function New-Status {
@@ -146,7 +165,7 @@ function Add-RebootReason {
     if (-not $RebootReasons.Contains($Reason)) { $RebootReasons.Add($Reason) }
 }
 
-# --- General helpers ---------------------------------------------------------
+# ---- General helpers -----------------------------------------
 function Test-IsAdmin {
     ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
     ).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -174,10 +193,11 @@ function Invoke-Submenu {
     )
     while ($true) {
         Clear-Host
-        Write-Separator
-        Write-Host " $Title" -ForegroundColor White
-        if ($Check) { Write-ItemStatus (Get-SafeStatus $Check) -Indent 1 }
-        Write-Separator
+        Write-Title $Title
+        if ($Check) {
+            Write-ItemStatus (Get-SafeStatus $Check) -Indent 1
+            Write-Separator
+        }
         for ($i = 0; $i -lt $Actions.Count; $i++) {
             Write-Host ("  {0}) {1}" -f ($i + 1), $Actions[$i].Label)
         }
@@ -197,9 +217,7 @@ function Invoke-Submenu {
     }
 }
 
-# ============================================================================
-# REMOTE DESKTOP
-# ============================================================================
+# ---- Remote Desktop ------------------------------------------
 function Get-RdpStatus {
     $edition = Get-RegValue 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' 'EditionID'
     if ($edition -like 'Core*') { return New-Status 'OFF' 'not available on Home edition' }
@@ -253,9 +271,7 @@ function Invoke-RdpMenu {
     )
 }
 
-# ============================================================================
-# RDP LOGON REPORT
-# ============================================================================
+# ---- RDP logon report ----------------------------------------
 function Get-EventDataMap {
     param([xml]$Xml)
     $map = @{}
@@ -346,9 +362,7 @@ function Write-RdpPreview {
 
 function Invoke-RdpReport {
     Clear-Host
-    Write-Separator
-    Write-Host ' RDP Logon Report' -ForegroundColor White
-    Write-Separator
+    Write-Title 'RDP Logon Report'
 
     $in   = (Read-Host " Days to scan [$RdpDaysDefault]").Trim()
     $days = $RdpDaysDefault
@@ -418,9 +432,7 @@ function Invoke-RdpReport {
     Write-Separator
 }
 
-# ============================================================================
-# OPENSSH SERVER
-# ============================================================================
+# ---- OpenSSH Server ------------------------------------------
 function Get-SshShellLabel {
     $sh = Get-RegValue $SshKeyPath 'DefaultShell'
     if (-not $sh)                    { 'cmd' }
@@ -623,9 +635,7 @@ function Invoke-SshMenu {
     )
 }
 
-# ============================================================================
-# L2TP NAT-T FIX
-# ============================================================================
+# ---- L2TP NAT-T fix ------------------------------------------
 function Get-VpnList {
     $list = New-Object System.Collections.Generic.List[object]
     foreach ($v in @(Get-VpnConnection -ErrorAction SilentlyContinue)) {
@@ -692,9 +702,7 @@ function Invoke-L2tpMenu {
     )
 }
 
-# ============================================================================
-# WI-FI PROFILES
-# ============================================================================
+# ---- Wi-Fi profiles ------------------------------------------
 function Test-Wlan {
     [bool](Get-Service -Name WlanSvc -ErrorAction SilentlyContinue)
 }
@@ -799,9 +807,7 @@ function Invoke-WifiMenu {
     )
 }
 
-# ============================================================================
-# HIBERNATE / FAST STARTUP
-# ============================================================================
+# ---- Hibernate / Fast Startup --------------------------------
 function Get-HiberFile {
     # Get-Item/Test-Path report locked system files (hiberfil.sys, pagefile.sys)
     # as missing; listing the drive root finds them.
@@ -859,9 +865,7 @@ function Invoke-HibernateMenu {
     )
 }
 
-# ============================================================================
-# MAIN
-# ============================================================================
+# ---- Main ----------------------------------------------------
 if (-not (Test-IsAdmin)) {
     Write-Status 'Administrator privileges required.' -Type Error
     Write-Status 'Launch PowerShell as Administrator and try again.' -Type Warn
@@ -874,10 +878,7 @@ $OsLabel = ($os.Caption -replace '^Microsoft\s+', '') + $(if ($displayVersion) {
 
 function Show-MainMenu {
     Clear-Host
-    Write-Separator
-    Write-Host " Win Features v$ScriptVersion" -ForegroundColor White -NoNewline
-    Write-Host "   $env:COMPUTERNAME | $OsLabel" -ForegroundColor DarkGray
-    Write-Separator
+    Write-Title "Win Features v$ScriptVersion" "   $env:COMPUTERNAME | $OsLabel"
 
     Write-Host ' REMOTE ACCESS' -ForegroundColor Cyan
     Write-MenuItem '1' 'Remote Desktop'   { Get-RdpStatus }

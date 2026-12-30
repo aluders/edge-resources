@@ -1,64 +1,121 @@
-# =====================================================================
-# Edge Tools Context Menu Installer
-# Builds a cascading "Edge Tools" right-click menu in Windows Explorer.
-# The tool list lives right in this script (see CONFIG below), which
-# you host on GitHub - so "refresh" just means re-pulling this file.
+# ==============================================================
+# menu.ps1 - Edge Tools right-click menu installer
+# Edge Integrated - Edge Tools
 #
-# Adds entries to:
-#   - Directory\Background\shell   (right-click empty space in a folder)
-#   - Directory\shell               (right-click a folder itself)
-#   - Drive\Background\shell        (right-click empty space at a drive root)
+# Usage:
+#   irm menu.vcc.net | iex               install or refresh
+#   & ([scriptblock]::Create((irm menu.vcc.net))) -Uninstall
 #
-# Each tool runs with its working directory set to whichever folder you
-# right-clicked from - so a tool that acts on files in the current
-# folder (e.g. PDFs) will operate on that folder, not wherever the
-# script itself lives.
+# Notes:
+#   Builds a cascading "Edge Tools" right-click menu in Windows
+#   Explorer. Per-user, no admin required.
 #
-# Install / refresh (per-user, no admin required):
-#   irm https://menu.vcc.net | iex
+#   The tool list lives right in this script (see CONFIG below),
+#   which you host on GitHub - so "refresh" just means re-pulling
+#   this file.
 #
-# Uninstall:
-#   .\install-edge-tools-context-menu.ps1 -Uninstall
-# =====================================================================
+#   Adds entries to:
 #
-# CHANGELOG (newest first)
-#   3.9  - PowerShell and PowerShell (Admin) now block system sleep while the window is open (process-scoped power request, released on close)
-#   3.8  - Sub-menu (group) option removed: Explorer's 16-entry limit covers the whole Edge Tools cascade, nested items and sub-menu headers included, so groups added no room
-#   3.7  - Sub-menus: optional group = 'Name' on a tool nests it in a cascading sub-menu (first: Software); gets past Explorer's 16-entry-per-menu limit
-#   3.6  - Admin entries go through a local Start-EdgeElevated.ps1: elevated Windows Terminal if wt.exe exists, otherwise the same elevated powershell.exe handoff as before
-#   3.5  - Classic right-click toggle moved out of the installer into its own tool (https://right-click.vcc.net)
-#   3.4  - Classic right-click toggle uses only {86ca1aa0-34aa-4e8b-a509-50c905bae2a2}
-#   3.3  - Added "Toggle Classic Right-Click" above Refresh: per-user enable/disable of the Win11 compact menu (both known CLSIDs), local script via -File, Explorer restarted only if it stays down
-#   3.2  - Refresh and Remove windows now auto-close 5 seconds after completion instead of staying open (dropped -NoExit, added a closing pause)
-#   3.1  - Refresh and Remove no longer use "irm ... | iex" / [ScriptBlock]::Create((irm ...)) - that shape (fetch-and-evaluate with explorer.exe as parent) triggered a Defender ML false positive (Trojan:Win32/Commando.A!ml). Both now download/deploy to a local file first and run via -File.
-#   3.0  - Separators reattempted: CommandFlags=0x40 (ECF_SEPARATORAFTER) forced as true DWORD on the last item of each group, instead of dummy *_Sep keys with 0x20 (which is documented as top-level-only and was likely written as REG_SZ, not DWORD)
-#   2.9  - Removed separators for good; two different write mechanisms (PS provider, raw .NET registry API) both confirm this Explorer build doesn't render CommandFlags separators for static cascading subcommands - COM-based menus only
-#   2.8  - Separators rebuilt using .NET registry APIs directly - Set-Item wasn't reliably writing a truly empty default value, which is why "02_Sep" text kept showing through
-#   2.7  - Removed separator entries entirely - CommandFlags separators aren't honored for static cascading subcommands on this Explorer build, confirmed by testing two variations
-#   2.6  - Separator keys now show as actual dividers instead of literal "02_Sep"-style text (missing empty default value)
-#   2.5  - Reordered to PowerShell entries, tools, then Refresh/Remove at the bottom; added separators between each group
-#   2.4  - Ordering now forced via zero-padded numeric key-name prefixes; MenuIndex wasn't actually respected for cascading subcommands
-#   2.3  - Added explicit MenuIndex to every entry so PowerShell/PowerShell (Admin) actually display at the top (key-name sort order was putting them last)
-#   2.2  - Versioning scheme changed to major.minor, minor rolling to next major after .9
-#   2.1  - Added plain PowerShell / PowerShell (Admin) entries at the top; dropped the "Run " prefix from tool labels
-#   2.0  - Removed the "existing Explorer windows need a refresh" note; testing shows every right-click re-queries the registry
-#   1.9  - Tools array reordered alphabetically by name
-#   1.8  - Header now notes tools run in the right-clicked folder, not the script's own location
-#   1.7  - Added a "Remove Edge Tools" self-uninstall menu entry
-#   1.6  - Launcher invocations now use -ExecutionPolicy Bypass (fixes "running scripts is disabled" on default-policy machines)
-#   1.5  - Populated with the actual tool list (8 tools)
-#   1.4  - Launcher's status output no longer implies the tool acts "against" the folder
-#   1.3  - admin=true now replaces the entry (elevated) instead of adding a second one
-#   1.2  - Tool list folded back into the script (no separate manifest)
-#   1.1  - Tools pulled from a JSON manifest
-#   1.0  - Initial release (static tool list)
+#     Directory\Background\shell   right-click empty space in a folder
+#     Directory\shell              right-click a folder itself
+#     Drive\Background\shell       right-click empty space at a drive root
+#
+#   Each tool runs with its working directory set to whichever
+#   folder you right-clicked from - so a tool that acts on files
+#   in the current folder (e.g. PDFs) will operate on that folder,
+#   not wherever the script itself lives.
+#
+# Changelog:
+#   4.0 - House style: standard header, DarkCyan bars with a Cyan
+#         title. No change to the menu it installs
+#   3.9 - PowerShell and PowerShell (Admin) now block system sleep
+#         while the window is open (process-scoped power request,
+#         released on close)
+#   3.8 - Sub-menu (group) option removed: Explorer's 16-entry
+#         limit covers the whole Edge Tools cascade, nested items
+#         and sub-menu headers included, so groups added no room
+#   3.7 - Sub-menus: optional group = 'Name' on a tool nests it in
+#         a cascading sub-menu (first: Software); gets past
+#         Explorer's 16-entry-per-menu limit
+#   3.6 - Admin entries go through a local Start-EdgeElevated.ps1:
+#         elevated Windows Terminal if wt.exe exists, otherwise
+#         the same elevated powershell.exe handoff as before
+#   3.5 - Classic right-click toggle moved out of the installer
+#         into its own tool (https://right-click.vcc.net)
+#   3.4 - Classic right-click toggle uses only
+#         {86ca1aa0-34aa-4e8b-a509-50c905bae2a2}
+#   3.3 - Added "Toggle Classic Right-Click" above Refresh:
+#         per-user enable/disable of the Win11 compact menu (both
+#         known CLSIDs), local script via -File, Explorer
+#         restarted only if it stays down
+#   3.2 - Refresh and Remove windows now auto-close 5 seconds
+#         after completion instead of staying open (dropped
+#         -NoExit, added a closing pause)
+#   3.1 - Refresh and Remove no longer use "irm ... | iex" /
+#         [ScriptBlock]::Create((irm ...)) - that shape
+#         (fetch-and-evaluate with explorer.exe as parent)
+#         triggered a Defender ML false positive
+#         (Trojan:Win32/Commando.A!ml). Both now download/deploy
+#         to a local file first and run via -File.
+#   3.0 - Separators reattempted: CommandFlags=0x40
+#         (ECF_SEPARATORAFTER) forced as true DWORD on the last
+#         item of each group, instead of dummy *_Sep keys with
+#         0x20 (which is documented as top-level-only and was
+#         likely written as REG_SZ, not DWORD)
+#   2.9 - Removed separators for good; two different write
+#         mechanisms (PS provider, raw .NET registry API) both
+#         confirm this Explorer build doesn't render CommandFlags
+#         separators for static cascading subcommands - COM-based
+#         menus only
+#   2.8 - Separators rebuilt using .NET registry APIs directly -
+#         Set-Item wasn't reliably writing a truly empty default
+#         value, which is why "02_Sep" text kept showing through
+#   2.7 - Removed separator entries entirely - CommandFlags
+#         separators aren't honored for static cascading
+#         subcommands on this Explorer build, confirmed by testing
+#         two variations
+#   2.6 - Separator keys now show as actual dividers instead of
+#         literal "02_Sep"-style text (missing empty default
+#         value)
+#   2.5 - Reordered to PowerShell entries, tools, then
+#         Refresh/Remove at the bottom; added separators between
+#         each group
+#   2.4 - Ordering now forced via zero-padded numeric key-name
+#         prefixes; MenuIndex wasn't actually respected for
+#         cascading subcommands
+#   2.3 - Added explicit MenuIndex to every entry so
+#         PowerShell/PowerShell (Admin) actually display at the
+#         top (key-name sort order was putting them last)
+#   2.2 - Versioning scheme changed to major.minor, minor rolling
+#         to next major after .9
+#   2.1 - Added plain PowerShell / PowerShell (Admin) entries at
+#         the top; dropped the "Run " prefix from tool labels
+#   2.0 - Removed the "existing Explorer windows need a refresh"
+#         note; testing shows every right-click re-queries the
+#         registry
+#   1.9 - Tools array reordered alphabetically by name
+#   1.8 - Header now notes tools run in the right-clicked folder,
+#         not the script's own location
+#   1.7 - Added a "Remove Edge Tools" self-uninstall menu entry
+#   1.6 - Launcher invocations now use -ExecutionPolicy Bypass
+#         (fixes "running scripts is disabled" on default-policy
+#         machines)
+#   1.5 - Populated with the actual tool list (8 tools)
+#   1.4 - Launcher's status output no longer implies the tool acts
+#         "against" the folder
+#   1.3 - admin=true now replaces the entry (elevated) instead of
+#         adding a second one
+#   1.2 - Tool list folded back into the script (no separate
+#         manifest)
+#   1.1 - Tools pulled from a JSON manifest
+#   1.0 - Initial release (static tool list)
+# ==============================================================
 param(
     [switch]$Uninstall
 )
-$ScriptVersion = "3.9"
-# ---------------------------------------------------------------------
-# CONFIG
-# ---------------------------------------------------------------------
+
+# ---- CONFIG --------------------------------------------------
+$ScriptVersion = "4.0"
 $Config = @{
     InstallerUrl      = 'https://menu.vcc.net'   # used by the self-refresh menu entry
     LauncherPath      = Join-Path $env:LOCALAPPDATA 'EdgeTools\Invoke-EdgeTool.ps1'
@@ -95,9 +152,9 @@ $Config = @{
         # leaves room for 12 tools; anything past that is silently dropped.
     )
 }
-# ---------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------
+# --------------------------------------------------------------
+
+# ---- Helpers -------------------------------------------------
 function Write-Status {
     param(
         [string]$Message,
@@ -106,6 +163,15 @@ function Write-Status {
     $color = switch ($Type) { '+' {'Green'} '*' {'Cyan'} '!' {'Yellow'} 'x' {'Red'} }
     Write-Host "[$Type] $Message" -ForegroundColor $color
 }
+function Write-Section {
+    param([string]$Label)
+    $bar = '=' * 60
+    Write-Host ''
+    Write-Host $bar -ForegroundColor DarkCyan
+    Write-Host $Label.ToUpper() -ForegroundColor Cyan
+    Write-Host $bar -ForegroundColor DarkCyan
+}
+
 function Deploy-Launcher {
     $dir = Split-Path $Config.LauncherPath -Parent
     if (-not (Test-Path $dir)) {
@@ -346,10 +412,9 @@ function Install-EdgeToolsMenu {
         Write-Status "Installed $($Tools.Count) tool(s) under $root" '+'
     }
 }
-# ---------------------------------------------------------------------
-# Main
-# ---------------------------------------------------------------------
-Write-Status "Edge Tools Context Menu Installer v$ScriptVersion" '*'
+
+# ---- Main ----------------------------------------------------
+Write-Section "Edge Tools Menu Installer v$ScriptVersion"
 if ($Uninstall) {
     Remove-EdgeToolsMenu
     $dir = Split-Path $Config.LauncherPath -Parent

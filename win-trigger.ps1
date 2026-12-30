@@ -1,62 +1,87 @@
-# ==============================================================================
-# trigger.ps1 - Edge Trigger
-# ------------------------------------------------------------------------------
-# Waits for a global hotkey, then sends a configurable key sequence to the
-# foreground window at a fixed interval until toggled off.
+# ==============================================================
+# trigger.ps1 - Hotkey-started key and mouse sender
+# Edge Integrated - Edge Tools
 #
-# Usage:   irm trigger.vcc.net | iex
-#
-# Local / scheduled task (save this file locally first):
-#   Trigger:  At log on (your account)
-#   Security: "Run only when user is logged on" - required, a background
-#             session can't see the desktop, hotkeys, or send input
-#   Action (no window - recommended on Windows 11):
-#     Program:   conhost.exe
-#     Arguments: --headless powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\path\trigger.ps1"
-#   Action (classic - Windows Terminal as default terminal only minimizes, brief flash otherwise):
-#     Program:   powershell.exe
-#     Arguments: -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "C:\path\trigger.ps1"
-#   Hidden window means no status output. Set $QuitHotkey = '' / $ToggleHotkey = ''
-#   as needed; with no quit key, stop it in Task Manager or with Stop-ScheduledTask.
-#   $PreventSleep blocks sleep for as long as the task runs, unless
-#   $PreventSleepActiveOnly = $true (then only while started, not idle/paused).
-#
-# Hotkeys (defaults, see CONFIG):
-#   F9    Start / pause sending
-#   F10   Quit
-#   (Taken from other apps while running - F10 normally opens menu bars)
+# Usage:
+#   irm trigger.vcc.net | iex
 #
 # Notes:
-#   - Keys go to whatever window has focus when each send fires.
-#   - Mouse hold clicks wherever the cursor is.
-#   - Run non-elevated as usual. Windows blocks input from a non-elevated
-#     process into an elevated window (UIPI) - run elevated only if the
-#     target app is elevated.
-#   - Key names: A-Z, 0-9, F1-F24, SPACE, ENTER, TAB, ESC, UP, DOWN, LEFT,
-#     RIGHT, HOME, END, PGUP, PGDN, INS, DEL, BACKSPACE, CAPSLOCK.
-#     Combine with + and CTRL/ALT/SHIFT/WIN (e.g. CTRL+SHIFT+S).
+#   Waits for a global hotkey, then sends a configurable key
+#   sequence to the foreground window at a fixed interval until
+#   toggled off.
+#
+#   Hotkeys (see CONFIG; taken from other apps while running):
+#
+#     $ToggleHotkey   Start / pause sending
+#     $QuitHotkey     Quit
+#
+#   Keys go to whatever window has focus when each send fires.
+#   Mouse hold clicks wherever the cursor is.
+#
+#   Run non-elevated as usual. Windows blocks input from a
+#   non-elevated process into an elevated window (UIPI) - run
+#   elevated only if the target app is elevated.
+#
+#   Key names: A-Z, 0-9, F1-F24, SPACE, ENTER, TAB, ESC, UP, DOWN,
+#   LEFT, RIGHT, HOME, END, PGUP, PGDN, INS, DEL, BACKSPACE,
+#   CAPSLOCK. Combine with + and CTRL/ALT/SHIFT/WIN (e.g.
+#   CTRL+SHIFT+S).
+#
+#   Local / scheduled task (save this file locally first):
+#
+#     Trigger:  At log on (your account)
+#     Security: "Run only when user is logged on" - required, a
+#               background session can't see the desktop, hotkeys,
+#               or send input
+#     Action (no window - recommended on Windows 11):
+#       Program:   conhost.exe
+#       Arguments: --headless powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\path\trigger.ps1"
+#     Action (classic - Windows Terminal as default terminal only
+#     minimizes, brief flash otherwise):
+#       Program:   powershell.exe
+#       Arguments: -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "C:\path\trigger.ps1"
+#
+#   Hidden window means no status output. Set $QuitHotkey = '' /
+#   $ToggleHotkey = '' as needed; with no quit key, stop it in
+#   Task Manager or with Stop-ScheduledTask.
+#
+#   $PreventSleep blocks sleep for as long as the task runs,
+#   unless $PreventSleepActiveOnly = $true (then only while
+#   started, not idle/paused).
 #
 # Changelog:
-#   2.1 - $AimMode: 'Move' sends relative mouse movement for games that ignore cursor position
-#   2.0 - Randomizer: interval, release gap and optional aim jitter around a start/resume anchor;
-#         start delay now $StartDelayMs (default 500 ms), 1 second minimum removed;
-#         $PreventSleepActiveOnly to block sleep only while started;
-#         $PauseOnMouseRelease pauses when the held button is released by a physical click
-#   1.9 - Event log (start/pause/resume/stop) with one live status line instead of a line per cycle
-#   1.8 - Blank $ToggleHotkey (auto-start, no pause) or $QuitHotkey (no quit key) allowed
-#   1.7 - Fix sleep prevention on PowerShell 5.1 (0x8... flags read as negative Int32)
-#   1.6 - Prevents sleep and display off from launch until quit ($PreventSleep)
-#   1.5 - Keyboard send now optional ($SendKeys, default off); interval default 2 minutes
-#   1.4 - Built-in key name table (fixes 'Unknown key' under irm | iex)
+#   2.2 - House style: standard header, DarkCyan bars with a Cyan
+#         title. No change to what it does
+#   2.1 - $AimMode: 'Move' sends relative mouse movement for games
+#         that ignore cursor position
+#   2.0 - Randomizer: interval, release gap and optional aim
+#         jitter around a start/resume anchor; start delay now
+#         $StartDelayMs (default 500 ms), 1 second minimum
+#         removed; $PreventSleepActiveOnly to block sleep only
+#         while started; $PauseOnMouseRelease pauses when the held
+#         button is released by a physical click
+#   1.9 - Event log (start/pause/resume/stop) with one live status
+#         line instead of a line per cycle
+#   1.8 - Blank $ToggleHotkey (auto-start, no pause) or
+#         $QuitHotkey (no quit key) allowed
+#   1.7 - Fix sleep prevention on PowerShell 5.1 (0x8... flags
+#         read as negative Int32)
+#   1.6 - Prevents sleep and display off from launch until quit
+#         ($PreventSleep)
+#   1.5 - Keyboard send now optional ($SendKeys, default off);
+#         interval default 2 minutes
+#   1.4 - Built-in key name table (fixes 'Unknown key' under irm |
+#         iex)
 #   1.3 - Defaults: SPACE sequence, mouse hold on, F9/F10 hotkeys
-#   1.2 - Optional left mouse hold ($HoldLeftMouse), released each interval while keys send
-#   1.1 - Configurable start delay ($StartDelaySeconds), minimum 1 second
+#   1.2 - Optional left mouse hold ($HoldLeftMouse), released each
+#         interval while keys send
+#   1.1 - Configurable start delay ($StartDelaySeconds), minimum 1
+#         second
 #   1.0 - Initial release
-# ==============================================================================
+# ==============================================================
 
-$ScriptVersion = '2.1'
-
-# ---------------------------------- CONFIG ------------------------------------
+# ---- CONFIG --------------------------------------------------
+$ScriptVersion          = '2.2'
 $SendKeys               = $true           # Send $Sequence each interval
 $Sequence               = @('SPACE')      # Keys/chords sent each interval, in order (e.g. @('CTRL+S'), @('SPACE','W'))
 $IntervalSeconds        = 120             # Time between cycles (decimals OK, e.g. 2.5)
@@ -75,12 +100,22 @@ $PreventSleep           = $true           # Keep system and display awake (see n
 $PreventSleepActiveOnly = $true           # $true = only while started; $false = from launch until quit
 $ToggleHotkey           = 'F9'            # Start / pause ('' = start automatically, no pause)
 $QuitHotkey             = ''              # Quit ('' = none; close window or end task to stop)
-# ------------------------------------------------------------------------------
+# --------------------------------------------------------------
 
+# ---- Output --------------------------------------------------
 function Write-Ok   ($m) { Write-Host "[+] $m" -ForegroundColor Green }
 function Write-Info ($m) { Write-Host "[*] $m" -ForegroundColor Cyan }
 function Write-Warn ($m) { Write-Host "[!] $m" -ForegroundColor Yellow }
 function Write-Err  ($m) { Write-Host "[x] $m" -ForegroundColor Red }
+
+function Write-Section {
+    param([string]$Label)
+    $bar = '=' * 60
+    Write-Host ''
+    Write-Host $bar -ForegroundColor DarkCyan
+    Write-Host $Label.ToUpper() -ForegroundColor Cyan
+    Write-Host $bar -ForegroundColor DarkCyan
+}
 
 # Event log above a single status line that is rewritten in place
 $statusLen = 0
@@ -107,6 +142,7 @@ function Format-Span([TimeSpan]$T) {
     else                     { '{0}m {1:00}s' -f $T.Minutes, $T.Seconds }
 }
 
+# ---- Native input --------------------------------------------
 $NativeName = 'EdgeTrigger' + ($ScriptVersion -replace '\.')
 if (-not ($NativeName -as [type])) {
     Add-Type -TypeDefinition (@'
@@ -166,6 +202,7 @@ public static class __NAME__ {
 }
 $Native = $NativeName -as [type]
 
+# ---- Keys and mouse ------------------------------------------
 $KeyMap = @{
     CTRL = 0x11; CONTROL = 0x11; ALT = 0x12; SHIFT = 0x10; WIN = 0x5B
     SPACE = 0x20; ENTER = 0x0D; RETURN = 0x0D; TAB = 0x09; ESC = 0x1B; ESCAPE = 0x1B
@@ -259,10 +296,8 @@ function Send-Sequence {
     }
 }
 
-# ---------------------------------- MAIN --------------------------------------
-Write-Host ''
-Write-Host "Edge Trigger v$ScriptVersion" -ForegroundColor White
-Write-Host ('-' * 40)
+# ---- Main ----------------------------------------------------
+Write-Section "Edge Trigger v$ScriptVersion"
 
 try {
     $Chords = if ($SendKeys) { @($Sequence | ForEach-Object { ConvertTo-Chord $_ }) } else { @() }
