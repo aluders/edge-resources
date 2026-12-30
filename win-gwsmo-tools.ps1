@@ -1,56 +1,76 @@
-# ==============================================================================
-# gwsmo-tools.ps1
-# Google Workspace Sync for Microsoft Outlook (GWSMO) maintenance tools.
+# ==============================================================
+# gwsmo-tools.ps1 - GWSMO maintenance tools
+# Edge Integrated - Edge Tools
 #
 # Usage:
 #   irm gwsmo.vcc.net | iex
 #
-# Tools:
+# Notes:
+#   Menu of maintenance tools for Google Workspace Sync for
+#   Microsoft Outlook (GWSMO).
+#
 #   1) Set local mailbox size limit
-#      Writes MaxStorePstSizeMegaBytes (DWORD, MB) to
-#      HKCU:\Software\Google\Google Apps Sync\EmailSync. Applies to the
-#      primary mailbox and any delegated mailboxes the user opens. While the
-#      value is set, GWSMO hides "Set mailbox size limit" in its tray menu;
-#      [R] removes the value and hands control back to the tray. Mail beyond
-#      the limit stays in Gmail; it just isn't kept in the local PST. For
-#      32-bit Outlook on 64-bit Windows, the value is also written to the
-#      Wow6432Node path, as Google's documentation describes.
+#
+#     Writes MaxStorePstSizeMegaBytes (DWORD, MB) to
+#     HKCU:\Software\Google\Google Apps Sync\EmailSync. Applies to
+#     the primary mailbox and any delegated mailboxes the user
+#     opens. While the value is set, GWSMO hides "Set mailbox size
+#     limit" in its tray menu; R removes the value and hands
+#     control back to the tray. Mail beyond the limit stays in
+#     Gmail; it just isn't kept in the local PST. For 32-bit
+#     Outlook on 64-bit Windows, the value is also written to the
+#     Wow6432Node path, as Google's documentation describes.
 #
 #   2) Disable Outlook roaming signatures
-#      Outlook's roaming signatures store signatures in the Exchange mailbox.
-#      GWSMO doesn't implement this, so signatures fail to save or get
-#      overwritten. Writes both value names (current and legacy, same setting)
-#      as DWORD 1 to HKCU:\Software\Microsoft\Office\<ver>\Outlook\Setup:
-#        DisableRoamingSignatures
-#        DisableRoamingSignaturesTemporaryToggle
-#      Warns if a GPO/Intune policy value under HKCU:\SOFTWARE\Policies\...
-#      sets roaming signatures on, since policy takes precedence. Policy keys
-#      are never modified.
 #
-# Notes:
-#   - Run as the logged-in user, non-elevated. Both tools write to HKCU, so
-#     running as SYSTEM or another admin account would change the wrong user.
-#   - GWSMO only works with classic Outlook, so that's all this targets.
-#   - Outlook is closed gracefully (never force-killed) to protect the PST.
+#     Outlook's roaming signatures store signatures in the Exchange
+#     mailbox. GWSMO doesn't implement this, so signatures fail to
+#     save or get overwritten. Writes both value names (current and
+#     legacy, same setting) as DWORD 1 to
+#     HKCU:\Software\Microsoft\Office\<ver>\Outlook\Setup:
+#       DisableRoamingSignatures
+#       DisableRoamingSignaturesTemporaryToggle
+#     Warns if a GPO/Intune policy value under
+#     HKCU:\SOFTWARE\Policies\... sets roaming signatures on, since
+#     policy takes precedence. Policy keys are never modified.
+#
+#   Run as the logged-in user, non-elevated. Both tools write to
+#   HKCU, so running as SYSTEM or another admin account would
+#   change the wrong user.
+#
+#   GWSMO only works with classic Outlook, so that's all this
+#   targets.
+#
+#   Outlook is closed gracefully (never force-killed) to protect
+#   the PST.
 #
 # Changelog:
-#   1.3 - Added Outlook install check at startup (App Paths registry entry).
-#         GWSMO check now reports "installed" / "not found" to match.
-#   1.2 - Removed Outlook bitness output. Detection still runs silently so
-#         32-bit Outlook gets the Wow6432Node mailbox size value.
-#   1.1 - Header and menu styled to match WU Toolkit: blue rule bars, cyan
-#         title, bright white menu items, blank line above the Select prompt.
-#   1.0 - Combined Set-GwsmoMailboxSize.ps1 (1.0) and the roaming signatures
-#         script (1.3) behind a menu. Signatures: graceful Outlook restart
-#         instead of Stop-Process -Force, skips values already set, policy
-#         warning only when a policy value actually enables roaming, no
-#         'exit' that would close an irm|iex session.
-# ==============================================================================
+#   1.4 - House style: standard header, DarkCyan bars, each tool
+#         opens with a title bar, separator line above Select. No
+#         change to what it does
+#   1.3 - Added Outlook install check at startup (App Paths
+#         registry entry). GWSMO check now reports "installed" /
+#         "not found" to match.
+#   1.2 - Removed Outlook bitness output. Detection still runs
+#         silently so 32-bit Outlook gets the Wow6432Node mailbox
+#         size value.
+#   1.1 - Header and menu styled to match WU Toolkit: blue rule
+#         bars, cyan title, bright white menu items, blank line
+#         above the Select prompt.
+#   1.0 - Combined Set-GwsmoMailboxSize.ps1 (1.0) and the roaming
+#         signatures script (1.3) behind a menu. Signatures:
+#         graceful Outlook restart instead of Stop-Process -Force,
+#         skips values already set, policy warning only when a
+#         policy value actually enables roaming, no 'exit' that
+#         would close an irm|iex session.
+# ==============================================================
 
+# Child scope: keeps functions out of the caller's session, and lets
+# 'return' end the script without closing the window.
 & {
 
-# ---- CONFIG ------------------------------------------------------------------
-$Version       = '1.3'
+# ---- CONFIG --------------------------------------------------
+$ScriptVersion = '1.4'
 $MinGB         = 1
 $MaxGB         = 49    # Outlook's default PST cap is 50 GB; stay under it
 $RegPath       = 'HKCU:\Software\Google\Google Apps Sync\EmailSync'
@@ -59,13 +79,24 @@ $ValueName     = 'MaxStorePstSizeMegaBytes'
 $PstRoot       = Join-Path $env:LOCALAPPDATA 'Google\Google Apps Sync'
 $SigValueNames = @('DisableRoamingSignatures', 'DisableRoamingSignaturesTemporaryToggle')
 $CloseWait     = 30    # seconds to wait for Outlook to close
-# ------------------------------------------------------------------------------
+# --------------------------------------------------------------
 
+# ---- Output --------------------------------------------------
 function Write-Ok   ($m) { Write-Host "[+] $m" -ForegroundColor Green }
 function Write-Info ($m) { Write-Host "[*] $m" -ForegroundColor Cyan }
 function Write-Warn ($m) { Write-Host "[!] $m" -ForegroundColor Yellow }
 function Write-Err  ($m) { Write-Host "[x] $m" -ForegroundColor Red }
 
+function Write-Section {
+    param([string]$Label)
+    $bar = '=' * 60
+    Write-Host ''
+    Write-Host $bar -ForegroundColor DarkCyan
+    Write-Host $Label.ToUpper() -ForegroundColor Cyan
+    Write-Host $bar -ForegroundColor DarkCyan
+}
+
+# ---- Helpers -------------------------------------------------
 function Get-OutlookBitness {
     # Click-to-Run first, then MSI installs
     $c2r = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Office\ClickToRun\Configuration' -ErrorAction SilentlyContinue
@@ -103,10 +134,9 @@ function Start-Outlook {
     Write-Ok "Outlook started."
 }
 
-# ---- Tool 1: Mailbox size limit ----------------------------------------------
+# ---- Tool 1: Mailbox size limit ------------------------------
 function Invoke-MailboxSize {
-    Write-Host ""
-    Write-Host "Local Mailbox Size Limit" -ForegroundColor White
+    Write-Section "Local Mailbox Size Limit"
 
     $targets = @($RegPath)
     if ($UseWow) { $targets += $RegPathWow }
@@ -183,10 +213,9 @@ function Invoke-MailboxSize {
     }
 }
 
-# ---- Tool 2: Roaming signatures ----------------------------------------------
+# ---- Tool 2: Roaming signatures ------------------------------
 function Invoke-RoamingSignatures {
-    Write-Host ""
-    Write-Host "Disable Roaming Signatures" -ForegroundColor White
+    Write-Section "Disable Roaming Signatures"
 
     $versions = Get-ChildItem 'HKCU:\Software\Microsoft\Office' -ErrorAction SilentlyContinue |
         Where-Object { $_.PSChildName -match '^\d+\.\d+$' } |
@@ -239,12 +268,8 @@ function Invoke-RoamingSignatures {
     }
 }
 
-# ---- Preflight ---------------------------------------------------------------
-Write-Host ""
-Write-Host ('=' * 60) -ForegroundColor Blue
-Write-Host "GWSMO TOOLS V$Version" -ForegroundColor Cyan
-Write-Host ('=' * 60) -ForegroundColor Blue
-Write-Host ""
+# ---- Preflight -----------------------------------------------
+Write-Section "GWSMO Tools v$ScriptVersion"
 
 $id = [Security.Principal.WindowsIdentity]::GetCurrent()
 if ($id.IsSystem) {
@@ -264,13 +289,13 @@ if ($gwsmoInstalled) { Write-Info "GWSMO: installed" } else { Write-Warn "GWSMO:
 $bitness = Get-OutlookBitness
 $UseWow = ($bitness -eq 'x86') -and [Environment]::Is64BitOperatingSystem
 
-# ---- Menu --------------------------------------------------------------------
+# ---- Menu ----------------------------------------------------
 while ($true) {
     Write-Host ""
-    Write-Host "  1) Set local mailbox size limit" -ForegroundColor White
-    Write-Host "  2) Disable Outlook roaming signatures" -ForegroundColor White
-    Write-Host "  Q) Quit" -ForegroundColor White
-    Write-Host ""
+    Write-Host "1) Set local mailbox size limit" -ForegroundColor White
+    Write-Host "2) Disable Outlook roaming signatures" -ForegroundColor White
+    Write-Host "Q) Quit" -ForegroundColor White
+    Write-Host ('-' * 60) -ForegroundColor DarkCyan
     $choice = Read-Host "Select"
     switch -Regex ($choice) {
         '^1$'     { Invoke-MailboxSize }

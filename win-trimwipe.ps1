@@ -1,66 +1,90 @@
-# Invoke-TrimWipe.ps1
-# Interactive whole-disk TRIM for non-system drives
+# ==============================================================
+# trimwipe.ps1 - Whole-disk TRIM wipe for non-system drives
+# Edge Integrated - Edge Tools
 #
 # Usage:
 #   irm trim.vcc.net | iex
 #
 # Notes:
-#   - TRIMs through a temporary NTFS volume using Windows' own ReTrim
-#     (Optimize-Volume), the path proven to pass through UASP docks;
-#     raw-disk TRIM IOCTLs are rejected by some USB bridges
-#   - Flow per disk: write test pattern at 75% of the disk (raw), create one
-#     full-size partition, quick format NTFS, ReTrim, clear back to RAW, then
-#     read the test sector back; Verified means the pattern is gone
-#   - Uses MBR (<= 2 TB) so there's no 16 MB MSR partition; only the first
-#     1 MB and the new NTFS metadata (~130 MB of fresh structures, not old
-#     data) aren't trimmed
-#   - DESTROYS ALL DATA on the selected disks
-#   - System and boot disks are never listed; HDDs are hidden (no TRIM)
-#   - TRIM makes data read back as zeros but is not a NIST 800-88 purge;
-#     use crypto erase (Parted Magic) for drives leaving your hands
-#   - Relaunches itself elevated if not already running as admin
-#   - Disks that accept TRIM but still return old data (older controllers
-#     without deterministic read-after-trim) are offered a zero-fill at the
-#     end: one full write, same readable end result, still not a purge
-#   - Verified / zeroed USB disks can be safely removed at the end
-#     ($EjectUsb); a dock is skipped if it also holds a disk that wasn't
-#     wiped
+#   DESTROYS ALL DATA on the selected disks. System and boot disks
+#   are never listed; HDDs are hidden (no TRIM).
+#
+#   TRIMs through a temporary NTFS volume using Windows' own
+#   ReTrim (Optimize-Volume), the path proven to pass through UASP
+#   docks; raw-disk TRIM IOCTLs are rejected by some USB bridges.
+#
+#   Flow per disk: write test pattern at 75% of the disk (raw),
+#   create one full-size partition, quick format NTFS, ReTrim,
+#   clear back to RAW, then read the test sector back; Verified
+#   means the pattern is gone.
+#
+#   Uses MBR (<= 2 TB) so there's no 16 MB MSR partition; only the
+#   first 1 MB and the new NTFS metadata (~130 MB of fresh
+#   structures, not old data) aren't trimmed.
+#
+#   TRIM makes data read back as zeros but is not a NIST 800-88
+#   purge; use crypto erase (Parted Magic) for drives leaving your
+#   hands.
+#
+#   Relaunches itself elevated if not already running as admin.
+#
+#   Disks that accept TRIM but still return old data (older
+#   controllers without deterministic read-after-trim) are offered
+#   a zero-fill at the end: one full write, same readable end
+#   result, still not a purge.
+#
+#   Verified / zeroed USB disks can be safely removed at the end
+#   ($EjectUsb); a dock is skipped if it also holds a disk that
+#   wasn't wiped.
 #
 # Changelog:
+#   2.6 - House style: standard header, DarkCyan bars with a Cyan
+#         title, A) / Q) options in white with a separator line
+#         above the prompt. No change to the wipe itself
 #   2.5 - Zero-fill success reads "zeroed and verified"
-#   2.4 - Offer zero-fill for disks whose test pattern survives TRIM; ejects
-#         zeroed disks too
+#   2.4 - Offer zero-fill for disks whose test pattern survives
+#         TRIM; ejects zeroed disks too
 #   2.3 - Renamed from Invoke-DiskTrim.ps1 to Invoke-TrimWipe.ps1
-#   2.2 - Safe-remove verified USB disks at the end; $EjectUsb = Auto / On / Off
-#   2.1 - TRIM via temporary volume + Optimize-Volume -ReTrim (raw-disk TRIM
-#         IOCTL rejected by UASP docks); test pattern moved to 75% of disk
-#   2.0 - Replaced DiskTrim with native Windows TRIM IOCTL (inline C#);
-#         works through UASP docks, no exe download, progress and timing
-#   1.1 - Run DiskTrim on the console directly so its error text is shown
-#         (redirected output was lost on failure); pass/fail by exit code
+#   2.2 - Safe-remove verified USB disks at the end; $EjectUsb =
+#         Auto / On / Off
+#   2.1 - TRIM via temporary volume + Optimize-Volume -ReTrim
+#         (raw-disk TRIM IOCTL rejected by UASP docks); test
+#         pattern moved to 75% of disk
+#   2.0 - Replaced DiskTrim with native Windows TRIM IOCTL (inline
+#         C#); works through UASP docks, no exe download, progress
+#         and timing
+#   1.1 - Run DiskTrim on the console directly so its error text
+#         is shown (redirected output was lost on failure);
+#         pass/fail by exit code
 #   1.0 - Initial release
+# ==============================================================
 
-# ---------------------------------------------------------------------------
-# CONFIG
-# ---------------------------------------------------------------------------
-$ScriptVersion = "2.5"
+# ---- CONFIG --------------------------------------------------
+$ScriptVersion = "2.6"
 $LaunchUrl     = "trim.vcc.net"
 $EjectUsb      = "Auto"                           # Auto = eject, no prompt / On = prompt / Off = never
 $TestTag       = "====[EdgeTools*TRIM*Test]===="  # raw test sector content
 $TestPosition  = 0.75                             # test sector, fraction of disk
 $ZeroChunk     = 16MB                             # zero-fill write size
+# --------------------------------------------------------------
 
-# ---------------------------------------------------------------------------
-# Output helpers
-# ---------------------------------------------------------------------------
+# ---- Output --------------------------------------------------
 function Write-Ok   { param([string]$Msg) Write-Host "[+] $Msg" -ForegroundColor Green }
 function Write-Info { param([string]$Msg) Write-Host "[*] $Msg" -ForegroundColor Cyan }
 function Write-Warn { param([string]$Msg) Write-Host "[!] $Msg" -ForegroundColor Yellow }
 function Write-Fail { param([string]$Msg) Write-Host "[x] $Msg" -ForegroundColor Red }
 
-# ---------------------------------------------------------------------------
-# Native raw sector access (test pattern only)
-# ---------------------------------------------------------------------------
+function Write-Section {
+    param([string]$Label)
+    $bar = '=' * 60
+    Write-Host ''
+    Write-Host $bar -ForegroundColor DarkCyan
+    Write-Host $Label.ToUpper() -ForegroundColor Cyan
+    Write-Host $bar -ForegroundColor DarkCyan
+}
+
+# ---- Raw sector access ---------------------------------------
+# Native, used for the test pattern only.
 $EdgeDiskIoSource = @'
 using System;
 using System.ComponentModel;
@@ -161,9 +185,8 @@ public static class EdgeDiskIo
 }
 '@
 
-# ---------------------------------------------------------------------------
-# Native zero-fill writer (reuses one aligned zero buffer)
-# ---------------------------------------------------------------------------
+# ---- Zero-fill writer ----------------------------------------
+# Native; reuses one aligned zero buffer.
 $EdgeDiskZeroSource = @'
 using System;
 using System.ComponentModel;
@@ -201,9 +224,8 @@ public static class EdgeDiskZero
 }
 '@
 
-# ---------------------------------------------------------------------------
-# Zero-fill a RAW disk, then confirm the test sector reads back zeros
-# ---------------------------------------------------------------------------
+# ---- Zero-fill -----------------------------------------------
+# Zero-fills a RAW disk, then confirms the test sector reads back zeros.
 function Invoke-ZeroFill {
     param([int]$Number)
 
@@ -244,9 +266,8 @@ function Invoke-ZeroFill {
     return ("Zero-filled {0:N0} GB, test sector reads back zeros" -f ($size / 1GB))
 }
 
-# ---------------------------------------------------------------------------
-# Native safe removal (same as "Safely Remove Hardware")
-# ---------------------------------------------------------------------------
+# ---- Safe removal --------------------------------------------
+# Native; same as "Safely Remove Hardware".
 $EdgeDeviceEjectSource = @'
 using System;
 using System.Runtime.InteropServices;
@@ -311,9 +332,8 @@ public static class EdgeDeviceEject
 }
 '@
 
-# ---------------------------------------------------------------------------
-# Safe-remove USB disks, one eject per dock
-# ---------------------------------------------------------------------------
+# ---- Eject ---------------------------------------------------
+# Safe-removes USB disks, one eject per dock.
 function Invoke-UsbEject {
     param([object[]]$Disks)
 
@@ -346,9 +366,8 @@ function Invoke-UsbEject {
     }
 }
 
-# ---------------------------------------------------------------------------
-# Per-disk TRIM (disk must be RAW on entry; left RAW on exit)
-# ---------------------------------------------------------------------------
+# ---- TRIM one disk -------------------------------------------
+# The disk must be RAW on entry and is left RAW on exit.
 function Invoke-WholeDiskTrim {
     param([int]$Number)
 
@@ -404,13 +423,9 @@ function Invoke-WholeDiskTrim {
     return "$trimmed trimmed, test sector reads back $reads"
 }
 
-# ---------------------------------------------------------------------------
-# Main
-# ---------------------------------------------------------------------------
+# ---- Main ----------------------------------------------------
 function Start-TrimWipe {
-    Write-Host ""
-    Write-Host "Trim Wipe v$ScriptVersion" -ForegroundColor White
-    Write-Host ""
+    Write-Section "Trim Wipe v$ScriptVersion"
 
     # Elevation
     $principal = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
@@ -456,16 +471,17 @@ function Start-TrimWipe {
         $color = if ($d.BusType -eq 'USB') { 'Yellow' } else { 'Gray' }
         Write-Host ("  {0,-5} {1,-10} {2,-8} {3,-12} {4,-6} {5}" -f $d.Number, ("{0:N0} GB" -f ($d.Size / 1GB)), $d.BusType, $media, $d.PartitionStyle, $d.FriendlyName) -ForegroundColor $color
     }
-    Write-Host "  A     All of the above"
-    Write-Host "  Q     Quit"
     Write-Host ""
+    Write-Host "A) All of the above" -ForegroundColor White
+    Write-Host "Q) Quit" -ForegroundColor White
 
     if ($disks | Where-Object { $_.BusType -eq 'USB' }) {
-        Write-Warn "USB disks shown in yellow; TRIM only works through UASP bridges that support UNMAP"
         Write-Host ""
+        Write-Warn "USB disks shown in yellow; TRIM only works through UASP bridges that support UNMAP"
     }
 
     # Selection
+    Write-Host ('-' * 60) -ForegroundColor DarkCyan
     $choice = (Read-Host "Select disk number(s), comma separated, or A / Q").Trim()
 
     if (-not $choice -or $choice -match '^[Qq]$') {
@@ -565,7 +581,7 @@ function Start-TrimWipe {
         Write-Info "Zero-fill overwrites every sector (one full write, not a purge)"
         foreach ($r in $zeroable) {
             Write-Host ""
-            if ((Read-Host "Zero-fill Disk $($r.Disk) - $($r.Model) ($($r.Size))? (y/N)") -notmatch '^[Yy]') {
+            if ((Read-Host "Zero-fill Disk $($r.Disk) - $($r.Model) ($($r.Size))? [y/N]") -notmatch '^[Yy]') {
                 Write-Info "Disk $($r.Disk): skipped"
                 continue
             }
@@ -591,7 +607,7 @@ function Start-TrimWipe {
             }
             'On' {
                 Write-Host ""
-                if ((Read-Host "Eject $($usb.Count) wiped USB disk(s)? (Y/n)") -notmatch '^[Nn]') {
+                if ((Read-Host "Eject $($usb.Count) wiped USB disk(s)? [Y/n]") -notmatch '^[Nn]') {
                     Invoke-UsbEject -Disks $usb
                 }
             }
