@@ -1,58 +1,93 @@
 #!/bin/bash
-# chmod +x ollama-bench.sh
-# ./ollama-bench.sh llama3.2 "Explain WireGuard." 5 500
+# ==============================================================
+# ollama-bench.sh - Ollama speed benchmark (macOS)
+# Edge Integrated - Edge Tools
+#
+# Usage:
+#   ./ollama-bench.sh                          Offers a suggested test
+#   ./ollama-bench.sh <model> <prompt> [trials] [tokens]
+#   ./ollama-bench.sh llama3.2 "Explain WireGuard." 5 500
+#
+# Arguments:
+#   model   Ollama model name
+#   prompt  Prompt to benchmark
+#   trials  Number of runs (default 5)
+#   tokens  Max tokens to generate (default 300)
+#
+# Notes:
+#   Runs a prompt several times and reports the first-token
+#   latency and the average, lowest and highest speed. Speed is
+#   counted in words, not real tokens.
+#
+#   Needs gdate for millisecond times; installs coreutils with
+#   Homebrew if it is missing.
+#
+# Changelog:
+#   1.0 - First numbered version. House-style header, title and
+#         colors. The Max tokens/sec line shows again (a typo
+#         stopped the script there). Words at line breaks are
+#         counted separately. Stops with a message if ollama gives
+#         no answer
+# ==============================================================
 
-# --- Color Codes ---
-CYAN='\033[0;36m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-PURPLE='\033[0;35m'
-RED='\033[0;31m'
-BOLD='\033[1m'
-DIM='\033[2m'
-RESET='\033[0m'
-
-# --- Suggested Defaults ---
+# ---- CONFIG --------------------------------------------------
+SCRIPT_VERSION="1.0"
 SUGGESTED_MODEL="llama3.2"
 SUGGESTED_PROMPT="Explain how WireGuard works."
 SUGGESTED_TRIALS=5
 SUGGESTED_TOKENS=300
+# --------------------------------------------------------------
 
-# ----------------------------------------------------------
-# Usage / Help
-# ----------------------------------------------------------
+# ---- Output --------------------------------------------------
+RESET=$'\033[0m'; BOLD=$'\033[1m'; DIM=$'\033[2m'
+CYAN=$'\033[0;96m'; GREEN=$'\033[0;32m'; YELLOW=$'\033[1;33m'; RED=$'\033[0;31m'
+DARKCYAN=$'\033[38;5;32m'   # fixed color; some themes make cyan and bright cyan identical
+
+ok()   { echo "${GREEN}[+]${RESET} $*"; }
+info() { echo "${CYAN}[*]${RESET} $*"; }
+warn() { echo "${YELLOW}[!]${RESET} $*"; }
+err()  { echo "${RED}[x]${RESET} $*" >&2; }
+die()  { err "$*"; exit 1; }
+
+rule() { echo "${DARKCYAN}------------------------------------------------------------${RESET}"; }
+section() {
+  local BAR="============================================================"
+  echo
+  echo "${DARKCYAN}${BAR}${RESET}"
+  echo "${CYAN}$1${RESET}"
+  echo "${DARKCYAN}${BAR}${RESET}"
+}
+
+# ---- Usage / Help --------------------------------------------
 usage() {
+  section "OLLAMA BENCHMARK V${SCRIPT_VERSION}"
+  echo "${BOLD}Usage:${RESET}   ./ollama-bench.sh ${CYAN}<model>${RESET} ${CYAN}<prompt>${RESET} ${DIM}[trials] [tokens]${RESET}"
   echo ""
-  echo -e "${BOLD}${YELLOW}━━━  OLLAMA BENCHMARK  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${RESET}"
-  echo -e "  ${BOLD}Usage:${RESET}   ./ollama-bench.sh ${CYAN}<model>${RESET} ${CYAN}<prompt>${RESET} ${DIM}[trials] [tokens]${RESET}"
-  echo ""
-  echo -e "  ${BOLD}model${RESET}    Ollama model name                  ${DIM}(required)${RESET}"
-  echo -e "  ${BOLD}prompt${RESET}   Prompt string to benchmark         ${DIM}(required)${RESET}"
-  echo -e "  ${BOLD}trials${RESET}   Number of runs                     ${DIM}(default: $SUGGESTED_TRIALS)${RESET}"
-  echo -e "  ${BOLD}tokens${RESET}   Max tokens to generate             ${DIM}(default: $SUGGESTED_TOKENS)${RESET}"
+  echo "${BOLD}model${RESET}    Ollama model name                  ${DIM}(required)${RESET}"
+  echo "${BOLD}prompt${RESET}   Prompt string to benchmark         ${DIM}(required)${RESET}"
+  echo "${BOLD}trials${RESET}   Number of runs                     ${DIM}(default: $SUGGESTED_TRIALS)${RESET}"
+  echo "${BOLD}tokens${RESET}   Max tokens to generate             ${DIM}(default: $SUGGESTED_TOKENS)${RESET}"
   echo ""
 
   if command -v ollama >/dev/null 2>&1; then
-    echo -e "  ${BOLD}${CYAN}Models available on this machine:${RESET}"
+    echo "${BOLD}${CYAN}Models available on this machine:${RESET}"
     ollama list 2>/dev/null | tail -n +2 | awk '{print $1}' | while read -r m; do
-      echo -e "    ${GREEN}•${RESET} $m"
+      echo "    ${GREEN}-${RESET} $m"
     done
     echo ""
   fi
 
-  echo -e "  ${BOLD}Suggested test:${RESET}"
-  echo -e "    ${DIM}./ollama-bench.sh $SUGGESTED_MODEL \"$SUGGESTED_PROMPT\" $SUGGESTED_TRIALS $SUGGESTED_TOKENS${RESET}"
-  echo -e "${YELLOW}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${RESET}"
+  echo "${BOLD}Suggested test:${RESET}"
+  echo "    ${DIM}./ollama-bench.sh $SUGGESTED_MODEL \"$SUGGESTED_PROMPT\" $SUGGESTED_TRIALS $SUGGESTED_TOKENS${RESET}"
+  rule
   echo ""
 }
 
-# ----------------------------------------------------------
-# Interactive Mode
-# ----------------------------------------------------------
+# ---- Interactive Mode ----------------------------------------
 interactive_mode() {
   usage
 
-  printf "  Run the suggested test now? [Y/n]: "
+  printf "Run the suggested test now? [Y/n]: "
   read -r run_suggested
   run_suggested="${run_suggested:-Y}"
 
@@ -66,9 +101,7 @@ interactive_mode() {
   fi
 }
 
-# ----------------------------------------------------------
-# Entry point
-# ----------------------------------------------------------
+# ---- Entry point ---------------------------------------------
 if [ -z "$1" ]; then
   interactive_mode
 else
@@ -83,53 +116,48 @@ else
   fi
 fi
 
-# ----------------------------------------------------------
-# Ensure coreutils (gdate) is installed
-# ----------------------------------------------------------
+# ---- Ensure coreutils (gdate) is installed -------------------
 if ! command -v gdate >/dev/null 2>&1; then
-  echo -e "\n  ${PURPLE}coreutils is required. Installing with Homebrew...${RESET}"
+  info "coreutils is required. Installing with Homebrew..."
   brew install coreutils || {
-    echo -e "  ${RED}Error: Homebrew installation of coreutils failed.${RESET}"
-    exit 1
+    die "Homebrew installation of coreutils failed."
   }
 fi
 
 DATE_CMD="gdate"
 
-# ----------------------------------------------------------
-# Benchmark header
-# ----------------------------------------------------------
-echo ""
-echo -e "${BOLD}${YELLOW}━━━  OLLAMA BENCHMARK  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${RESET}"
-echo -e "  ${BOLD}Model:${RESET}       ${CYAN}$MODEL${RESET}"
-echo -e "  ${BOLD}Prompt:${RESET}      ${YELLOW}\"$PROMPT\"${RESET}"
-echo -e "  ${BOLD}Trials:${RESET}      $TRIALS"
-echo -e "  ${BOLD}Max tokens:${RESET}  $TOKENS"
-echo -e "  ${BOLD}Timer:${RESET}       ${DIM}$DATE_CMD (ms resolution)${RESET}"
-echo -e "${YELLOW}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${RESET}"
+# ---- Benchmark header ----------------------------------------
+section "OLLAMA BENCHMARK V${SCRIPT_VERSION}"
+echo "${BOLD}Model:${RESET}       ${CYAN}$MODEL${RESET}"
+echo "${BOLD}Prompt:${RESET}      ${YELLOW}\"$PROMPT\"${RESET}"
+echo "${BOLD}Trials:${RESET}      $TRIALS"
+echo "${BOLD}Max tokens:${RESET}  $TOKENS"
+echo "${BOLD}Timer:${RESET}       ${DIM}$DATE_CMD (ms resolution)${RESET}"
+rule
 
 total_tps=0
 total_latency=0
 min_tps=""
 max_tps=""
 
-# ----------------------------------------------------------
-# Trial loop
-# ----------------------------------------------------------
+# ---- Trial loop ----------------------------------------------
 for i in $(seq 1 $TRIALS); do
   echo ""
-  echo -e "${BOLD}${CYAN}── Trial $i / $TRIALS ──────────────────────────────────────────────────${RESET}"
+  echo "${CYAN}Trial $i / $TRIALS${RESET}"
+  rule
 
   START=$($DATE_CMD +%s%3N)
   FIRST_BYTE_TIME=""
   OUTPUT=""
 
   while IFS= read -r -n1 char; do
-    OUTPUT+="$char"
+    OUTPUT+="${char:-$'\n'}"     # read gives nothing for a line break
     if [ -z "$FIRST_BYTE_TIME" ]; then
       FIRST_BYTE_TIME=$($DATE_CMD +%s%3N)
     fi
   done < <(OLLAMA_NUM_PREDICT="$TOKENS" ollama run "$MODEL" "$PROMPT")
+
+  [ -n "$FIRST_BYTE_TIME" ] || die "No answer from ollama. Is it running, and is '$MODEL' installed?"
 
   END_TIME=$($DATE_CMD +%s%3N)
 
@@ -143,11 +171,10 @@ for i in $(seq 1 $TRIALS); do
     TPS=0
   fi
 
-  echo -e "  ${BOLD}First-token latency:${RESET}  ${GREEN}${LATENCY} ms${RESET}"
-  echo -e "  ${BOLD}Total time:${RESET}           ${TOTAL_TIME} ms"
-  echo -e "  ${BOLD}Tokens (words):${RESET}       $TOKEN_COUNT"
-  echo -e "  ${BOLD}Tokens/sec:${RESET}           ${YELLOW}${TPS} tok/s${RESET}"
-  echo -e "${CYAN}$(printf '─%.0s' {1..65})${RESET}"
+  echo "${BOLD}First-token latency:${RESET}  ${GREEN}${LATENCY} ms${RESET}"
+  echo "${BOLD}Total time:${RESET}           ${TOTAL_TIME} ms"
+  echo "${BOLD}Tokens (words):${RESET}       $TOKEN_COUNT"
+  echo "${BOLD}Tokens/sec:${RESET}           ${YELLOW}${TPS} tok/s${RESET}"
 
   total_latency=$(echo "$total_latency + $LATENCY" | bc)
   total_tps=$(echo "$total_tps + $TPS" | bc)
@@ -160,18 +187,15 @@ for i in $(seq 1 $TRIALS); do
   fi
 done
 
-# ----------------------------------------------------------
-# Summary
-# ----------------------------------------------------------
+# ---- Summary -------------------------------------------------
 avg_latency=$(echo "scale=2; $total_latency / $TRIALS" | bc)
 avg_tps=$(echo "scale=2; $total_tps / $TRIALS" | bc)
 
-echo ""
-echo -e "${BOLD}${YELLOW}━━━  RESULTS  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${RESET}"
-echo -e "  ${BOLD}Trials run:${RESET}           $TRIALS"
-echo -e "  ${BOLD}Avg first-token lag:${RESET}  ${GREEN}${avg_latency} ms${RESET}"
-echo -e "  ${BOLD}Avg tokens/sec:${RESET}       ${YELLOW}${avg_tps} tok/s${RESET}"
-echo -e "  ${BOLD}Min tokens/sec:${RESET}       ${PURPLE}${min_tps} tok/s${RESET}"
-echo -e "  ${BOLD}Max tokens/sec:${RESET>       ${CYAN}${max_tps} tok/s${RESET}"
-echo -e "${YELLOW}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${RESET}"
+section "RESULTS"
+echo "${BOLD}Trials run:${RESET}           $TRIALS"
+echo "${BOLD}Avg first-token lag:${RESET}  ${GREEN}${avg_latency} ms${RESET}"
+echo "${BOLD}Avg tokens/sec:${RESET}       ${YELLOW}${avg_tps} tok/s${RESET}"
+echo "${BOLD}Min tokens/sec:${RESET}       ${CYAN}${min_tps} tok/s${RESET}"
+echo "${BOLD}Max tokens/sec:${RESET}       ${CYAN}${max_tps} tok/s${RESET}"
+rule
 echo ""

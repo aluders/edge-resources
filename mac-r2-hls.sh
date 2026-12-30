@@ -1,70 +1,76 @@
 #!/usr/bin/env bash
-# =============================================================================
-# upload-r2-hls.sh — Cloudflare R2 HLS Uploader
-# =============================================================================
-# Version:      1.2
-# Last Updated: 2026-09-08
-# Description:  Interactively uploads an HLS output folder (master/variant
-#               .m3u8 playlists + .ts segments) to a Cloudflare R2 bucket,
-#               setting the correct Content-Type header on each file type so
-#               Safari's native HLS player and hls.js will play it back.
-#
-#               Prompts for Cloudflare account ID, R2 API credentials, bucket
-#               name, and the local folder to upload. Credentials live only in
-#               this process's environment for the duration of the run —
-#               nothing is written to disk.
-#
-# Requirements:
-#   - rclone (installed automatically via Homebrew if missing)
-#   - Bash
-#   - Homebrew (only needed if rclone is not already installed)
+# ==============================================================
+# r2-hls.sh - Upload an HLS folder to Cloudflare R2
+# Edge Integrated - Edge Tools
 #
 # Usage:
-#   ./upload-r2-hls.sh
-#   ./upload-r2-hls.sh -h | --help
-#   ./upload-r2-hls.sh -V | --version
+#   ./r2-hls.sh
 #
-#   The script will interactively prompt for:
-#     - Cloudflare Account ID
-#     - R2 Access Key ID
-#     - R2 Secret Access Key (hidden input)
-#     - Bucket name
-#     - Local HLS output folder
-#     - Optional destination path inside the bucket
-#
-# Options:
-#   -h, --help      Show this help and exit
-#   -V, --version   Print version and exit
+# Options (all optional):
+#   -h, --help     Show help and exit
+#   -V, --version  Print version and exit
 #
 # Notes:
-#   - Uses an in-memory rclone remote (no config file written)
-#   - Sets Content-Type: application/vnd.apple.mpegurl for .m3u8
-#   - Sets Content-Type: video/mp2t for .ts segments
-#   - Remaining files are uploaded without special headers
-#   - Credentials are unset from the environment after the upload finishes
+#   Uploads an HLS output folder (master/variant .m3u8 playlists +
+#   .ts segments) to a Cloudflare R2 bucket, setting the correct
+#   Content-Type on each file type so Safari's native HLS player
+#   and hls.js will play it back:
 #
-# Changelog (newest first):
+#     - .m3u8: application/vnd.apple.mpegurl
+#     - .ts: video/mp2t
+#     - Remaining files are uploaded without special headers
+#
+#   Asks for the Cloudflare account ID, R2 access key ID and
+#   secret (hidden), bucket name, local folder, and an optional
+#   path inside the bucket.
+#
+#   Credentials live only in this process's environment for the
+#   duration of the run. It uses an in-memory rclone remote, so
+#   nothing is written to disk.
+#
+#   Needs rclone; offers to install it with Homebrew if it is
+#   missing.
+#
+# Changelog:
+#   1.3 - House style: standard header, DarkCyan bars with a Cyan
+#         title. No change to what it does
 #   1.2 - Added --help / --version; two-digit versioning
 #   1.1 - Added formal header, versioning, and usage documentation
 #   1.0 - Initial version
-# =============================================================================
+# ==============================================================
 
 set -euo pipefail
 
-# ---- CONFIG ----
-VERSION="1.2"
+# ---- CONFIG --------------------------------------------------
+SCRIPT_VERSION="1.3"
 REMOTE_NAME="r2upload"
 SCRIPT_NAME="$(basename "$0")"
-# ----------------
+# --------------------------------------------------------------
 
-info() { echo -e "\033[36m[*]\033[0m $1"; }
-ok()   { echo -e "\033[32m[+]\033[0m $1"; }
-warn() { echo -e "\033[33m[!]\033[0m $1"; }
-err()  { echo -e "\033[31m[x]\033[0m $1" >&2; }
+# ---- Output --------------------------------------------------
+RESET=$'\033[0m'; BOLD=$'\033[1m'; DIM=$'\033[2m'
+CYAN=$'\033[0;96m'; GREEN=$'\033[0;32m'; YELLOW=$'\033[1;33m'; RED=$'\033[0;31m'
+DARKCYAN=$'\033[38;5;32m'   # fixed color; some themes make cyan and bright cyan identical
 
+ok()   { echo "${GREEN}[+]${RESET} $*"; }
+info() { echo "${CYAN}[*]${RESET} $*"; }
+warn() { echo "${YELLOW}[!]${RESET} $*"; }
+err()  { echo "${RED}[x]${RESET} $*" >&2; }
+die()  { err "$*"; exit 1; }
+
+rule() { echo "${DARKCYAN}------------------------------------------------------------${RESET}"; }
+section() {
+  local BAR="============================================================"
+  echo
+  echo "${DARKCYAN}${BAR}${RESET}"
+  echo "${CYAN}$1${RESET}"
+  echo "${DARKCYAN}${BAR}${RESET}"
+}
+
+# ---- Help ----------------------------------------------------
 usage() {
     cat <<EOF
-${SCRIPT_NAME} v${VERSION} — Cloudflare R2 HLS Uploader
+Cloudflare R2 HLS uploader v${SCRIPT_VERSION}
 
 Usage:
   ${SCRIPT_NAME}
@@ -99,7 +105,7 @@ Requirements:
 EOF
 }
 
-# --- Args ---
+# ---- Options -------------------------------------------------
 while [[ $# -gt 0 ]]; do
     case "$1" in
         -h|--help)
@@ -107,7 +113,7 @@ while [[ $# -gt 0 ]]; do
             exit 0
             ;;
         -V|--version)
-            echo "${SCRIPT_NAME} v${VERSION}"
+            echo "${SCRIPT_NAME} v${SCRIPT_VERSION}"
             exit 0
             ;;
         -*)
@@ -123,17 +129,16 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-echo "${SCRIPT_NAME} v${VERSION}"
-echo
+section "R2 HLS UPLOAD V${SCRIPT_VERSION}"
 
-# --- Make sure rclone is available ---
+# ---- rclone --------------------------------------------------
 if ! command -v rclone >/dev/null 2>&1; then
     warn "rclone not found."
     if command -v brew >/dev/null 2>&1; then
-        read -rp "Install rclone via Homebrew now? [Y/n] " INSTALL_CONFIRM
+        read -rp "Install rclone via Homebrew now? [Y/n]: " INSTALL_CONFIRM
         INSTALL_CONFIRM=${INSTALL_CONFIRM:-Y}
         if [[ "$INSTALL_CONFIRM" =~ ^[Yy]$ ]]; then
-            brew install rclone || { err "Homebrew install failed."; exit 1; }
+            brew install rclone || die "Homebrew install failed."
         else
             err "rclone is required. Exiting."
             exit 1
@@ -146,7 +151,7 @@ fi
 ok "rclone is available."
 echo
 
-# --- Prompt for R2 details ---
+# ---- R2 details ----------------------------------------------
 read -rp "Cloudflare Account ID: " ACCOUNT_ID
 read -rp "R2 Access Key ID: " ACCESS_KEY_ID
 read -rsp "R2 Secret Access Key: " SECRET_ACCESS_KEY
@@ -156,7 +161,7 @@ read -rp "Local folder to upload (HLS output folder): " LOCAL_DIR
 read -rp "Destination path inside bucket (optional, Enter for bucket root): " DEST_PREFIX
 echo
 
-# --- Validate ---
+# ---- Validate ------------------------------------------------
 if [[ -z "${ACCOUNT_ID}" || -z "${ACCESS_KEY_ID}" || -z "${SECRET_ACCESS_KEY}" || -z "${BUCKET_NAME}" || -z "${LOCAL_DIR}" ]]; then
     err "Account ID, access key, secret, bucket, and local folder are required."
     exit 1
@@ -179,7 +184,7 @@ else
     TARGET="${REMOTE_NAME}:${BUCKET_NAME}"
 fi
 
-# --- Configure an in-memory rclone remote (nothing saved to disk) ---
+# ---- In-memory rclone remote ---------------------------------
 export RCLONE_CONFIG_R2UPLOAD_TYPE="s3"
 export RCLONE_CONFIG_R2UPLOAD_PROVIDER="Cloudflare"
 export RCLONE_CONFIG_R2UPLOAD_ACCESS_KEY_ID="$ACCESS_KEY_ID"
@@ -193,7 +198,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# --- Upload, passing correct Content-Type per file type ---
+# ---- Upload --------------------------------------------------
 info "Uploading playlists (.m3u8)..."
 rclone copy "$LOCAL_DIR" "$TARGET" \
     --include "*.m3u8" \
