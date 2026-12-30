@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================
-# netscan.sh - Network scanner (macOS)
+# netscan.sh - Network scanner (macOS and Linux)
 # Edge Integrated - Edge Tools
 #
 # Usage:
@@ -25,18 +25,23 @@
 #   lookup, /dev/tcp port scan, mDNS, SSDP, and HTTP title
 #   scraping.
 #
-#   netscan.vcc.net serves this macOS script or the Windows one
+#   netscan.vcc.net serves this script or the Windows one
 #   automatically depending on how it's invoked (curl/bash vs.
 #   PowerShell irm). Windows source:
 #   https://github.com/aluders/edge-resources/blob/main/network-scan.ps1
 #
-#   No elevated privileges required; uses stock macOS tools and
-#   the stock bash 3.2. GNU `timeout` is used if installed,
-#   otherwise perl is used.
+#   mDNS, SSDP and HTTP-title detection need a working python3.
+#   Without it, those phases are skipped, not failed.
 #
-#   mDNS, SSDP and HTTP-title detection need a working python3
-#   (Xcode Command Line Tools). Without it, those phases are
-#   skipped, not failed.
+#   macOS: no elevated privileges required; uses stock tools and
+#   the stock bash 3.2, so keep this script compatible with it.
+#   python3 comes with the Xcode Command Line Tools. GNU `timeout`
+#   is used if installed, otherwise perl.
+#
+#   Linux (Raspberry Pi OS, Debian, Ubuntu): curl, python3 and
+#   avahi-utils (for mDNS) are installed with apt-get if they are
+#   missing, which may ask for the sudo password. The scan itself
+#   needs no elevated privileges.
 #
 #   Vendor cache lives at ~/.cache/netscan/ - delete to force
 #   fresh lookups. Only successful API results are cached;
@@ -56,6 +61,9 @@
 #   on first run, then instant from cache on every subsequent run.
 #
 # Changelog:
+#   2.1 - Runs on Linux too (Raspberry Pi OS, Debian, Ubuntu) and
+#         replaces network-scan-pi.sh. The system is detected at
+#         the start; macOS uses the same commands as before
 #   2.0 - House style: standard header, DarkCyan bars with a Cyan
 #         title and version, [+]/[!]/[x] messages, settings in one
 #         CONFIG block, IP column Cyan to match Windows. Rows
@@ -104,7 +112,7 @@
 # ==============================================================
 
 # ---- CONFIG --------------------------------------------------
-SCRIPT_VERSION="2.0"
+SCRIPT_VERSION="2.1"
 SCAN_PORTS=(21 22 80 443 8080 8443)
 TIMEOUT=1           # default ping timeout per host (seconds)
 PING_BATCH=256      # hosts pinged at once
@@ -135,6 +143,7 @@ BAR="============================================================"
 RULE="------------------------------------------------------------"
 
 ok()   { echo -e "${GREEN}[+]${RESET} $*"; }
+info() { echo -e "${CYAN}[*]${RESET} $*"; }
 warn() { echo -e "${YELLOW}[!]${RESET} $*"; }
 err()  { echo -e "${RED}[x]${RESET} $*" >&2; }
 die()  { err "$*"; exit 1; }
@@ -207,6 +216,34 @@ if [[ -n "$PORTS_ARG" ]]; then
 fi
 
 # ---- Capability checks ---------------------------------------
+IS_LINUX=false
+[[ "$(uname -s)" == "Linux" ]] && IS_LINUX=true
+
+# Installs a missing package on Debian-based systems
+apt_install() {
+  local PKG="$1" REASON="$2" AS_ROOT=""
+  command -v apt-get >/dev/null 2>&1 || return 1
+  if [[ $EUID -ne 0 ]]; then
+    command -v sudo >/dev/null 2>&1 || return 1
+    AS_ROOT="sudo"
+  fi
+  info "Installing ${PKG} (${REASON})..."
+  # No stdin: with "curl ... | bash" it is this script, and apt-get would eat it
+  $AS_ROOT apt-get install -y "$PKG" </dev/null >/dev/null 2>&1 \
+    || { $AS_ROOT apt-get update </dev/null >/dev/null 2>&1
+         $AS_ROOT apt-get install -y "$PKG" </dev/null >/dev/null 2>&1; }
+}
+
+if $IS_LINUX; then
+  command -v ip >/dev/null 2>&1 || die "The 'ip' command was not found (package iproute2)."
+  command -v curl >/dev/null 2>&1 || apt_install curl "vendor lookups" \
+    || warn "curl not available - vendors and HTTP titles skipped."
+  command -v python3 >/dev/null 2>&1 || apt_install python3 "mDNS, SSDP and HTTP titles"
+  command -v avahi-browse >/dev/null 2>&1 || apt_install avahi-utils "mDNS device names" \
+    || warn "avahi-utils not available - mDNS skipped."
+  hash -r
+fi
+
 # Stock macOS has no GNU `timeout`; fall back to perl's alarm (SIGALRM survives exec).
 if command -v timeout >/dev/null 2>&1; then TIMEOUT_BIN="timeout"
 elif command -v gtimeout >/dev/null 2>&1; then TIMEOUT_BIN="gtimeout"
@@ -228,9 +265,37 @@ with_timeout() {
 HAVE_PY=false
 PY_PATH=$(command -v python3 2>/dev/null)
 if [[ -n "$PY_PATH" ]]; then
-  if [[ "$PY_PATH" != "/usr/bin/python3" ]] || xcode-select -p >/dev/null 2>&1; then
+  if $IS_LINUX || [[ "$PY_PATH" != "/usr/bin/python3" ]] || xcode-select -p >/dev/null 2>&1; then
     HAVE_PY=true
   fi
+fi
+
+# ---- System commands -----------------------------------------
+# Everything that differs between macOS and Linux, apart from mDNS and the
+# ARP table (Phase 2)
+TUNNEL_RE='^(utun|tun|tap|ppp|ipsec)'
+if $IS_LINUX; then
+  PING_WAIT="-W"     # -t is the TTL here, not the timeout
+  PY_HINT="apt install python3"
+  route_field() { ip route show default 2>/dev/null | awk -v k="$1" '{for(i=1;i<NF;i++) if($i==k) {print $(i+1); exit}}' | head -1; }
+  default_iface()   { route_field dev; }
+  default_gateway() { route_field via; }
+  list_ifaces()     { ls /sys/class/net 2>/dev/null; }
+  iface_cidr()      { ip -4 addr show dev "$1" 2>/dev/null | awk '/inet / {print $2; exit}'; }
+  iface_ip()        { local C; C=$(iface_cidr "$1"); echo "${C%/*}"; }
+  iface_mask()      { local C; C=$(iface_cidr "$1"); [[ "$C" == */* ]] && int_to_ip "$(prefix_to_mask "${C#*/}")"; }
+  iface_mac()       { ip link show dev "$1" 2>/dev/null | awk '/link\/ether/ {print $2; exit}'; }
+  host_name()       { with_timeout 3 getent hosts "$1" 2>/dev/null | awk '{print $2; exit}'; }
+else
+  PING_WAIT="-t"
+  PY_HINT="xcode-select --install"
+  default_iface()   { route -n get default 2>/dev/null | awk '/interface:/ {print $2}' | head -1; }
+  default_gateway() { route -n get default 2>/dev/null | awk '/gateway:/ {print $2}'; }
+  list_ifaces()     { ifconfig -l 2>/dev/null; }
+  iface_ip()        { ifconfig "$1" 2>/dev/null | awk '/inet / {print $2}' | head -1; }
+  iface_mask()      { ifconfig "$1" 2>/dev/null | awk '/inet / {for(i=1;i<NF;i++) if($i=="netmask") {print $(i+1); exit}}'; }
+  iface_mac()       { ifconfig "$1" 2>/dev/null | awk '/ether / {print $2; exit}'; }
+  host_name()       { with_timeout 3 dscacheutil -q host -a ip_address "$1" 2>/dev/null | awk '/^name:/ {print $2; exit}'; }
 fi
 
 # ---- Helpers -------------------------------------------------
@@ -294,8 +359,47 @@ scan_ports() {
 }
 
 # ---- mDNS device info ----------------------------------------
-# Via dns-sd -Z (dumps mDNSResponder cache).
+# Linux: avahi-browse. Lines look like
+#   =;eth0;IPv4;name;type;domain;hostname;address;port;"txt" "txt"
+query_mdns_linux() {
+  local OUTDIR="$1" MDNS_TMP="$1/.mdns_raw"
+  command -v avahi-browse >/dev/null 2>&1 || return
+  with_timeout 6 avahi-browse -a -p -t -r 2>/dev/null > "$MDNS_TMP"
+  python3 - "$OUTDIR" "$MDNS_TMP" << 'AVAHI_PYEOF' 2>/dev/null
+import sys, re, os
+outdir = sys.argv[1]
+results = {}
+for line in open(sys.argv[2], errors='ignore').read().split('\n'):
+    parts = line.strip().split(';')
+    if parts[0] != '=' or len(parts) < 10: continue
+    name, addr, txt = parts[3], parts[7], ';'.join(parts[9:])
+    if not re.match(r'^\d+\.\d+\.\d+\.\d+$', addr): continue
+    if addr.startswith('127.') or addr.startswith('169.254.'): continue
+    label = ''
+    for key in ('ty=', 'md=', 'fn=', 'am=', 'model='):
+        qm = re.search('(?:^|[" ])' + key + r'([^;"\x00]{3,60})', txt, re.I)
+        if qm:
+            val = qm.group(1).strip().replace('+', ' ')
+            junk = ('0','1','2','true','false','T','F','none','null','unknown')
+            if val and val not in junk and not re.match(r'^[0-9,]+$', val):
+                label = val[:50]; break
+    if not label and name:
+        # No model in the TXT record: use the service's own name
+        n = re.sub(r'\\(\d{3})', lambda m: chr(int(m.group(1))), name)
+        n = n.split(' on ')[0].strip()
+        if len(n) >= 3 and not re.match(r'^[0-9a-f]{12}$', n, re.I):
+            label = n[:50]
+    if label and addr not in results:
+        results[addr] = label
+for ip, label in results.items():
+    open(os.path.join(outdir, 'mdns_' + ip), 'w').write(label)
+AVAHI_PYEOF
+  rm -f "$MDNS_TMP"
+}
+
+# macOS: dns-sd -Z (dumps mDNSResponder cache).
 query_mdns() {
+  if $IS_LINUX; then query_mdns_linux "$1"; return; fi
   local OUTDIR="$1"
   local SERVICES=(
     _googlecast._tcp _amzn-wplay._tcp _airplay._tcp _raop._tcp
@@ -522,16 +626,16 @@ scrape_title() {
 section "NETWORK SCANNER V${SCRIPT_VERSION}"
 
 # ---- Interface detection -------------------------------------
-[[ -z "$INTERFACE" ]] && INTERFACE=$(route -n get default 2>/dev/null | awk '/interface:/ {print $2}' | head -1)
+[[ -z "$INTERFACE" ]] && INTERFACE=$(default_iface)
 
 build_candidates() {
   CANDIDATES=()
   local IFACE IFACE_IP
-  for IFACE in $(ifconfig -l 2>/dev/null); do
+  for IFACE in $(list_ifaces); do
     [[ "$IFACE" =~ ^lo ]] && continue
-    IFACE_IP=$(ifconfig "$IFACE" 2>/dev/null | awk '/inet / {print $2}' | head -1)
+    IFACE_IP=$(iface_ip "$IFACE")
     [[ -z "$IFACE_IP" ]] && continue
-    if [[ "$IFACE" =~ ^(utun|tun|ppp|ipsec) ]]; then
+    if [[ "$IFACE" =~ $TUNNEL_RE ]]; then
       CANDIDATES+=("$IFACE ($IFACE_IP) [VPN tunnel]")
     else
       CANDIDATES+=("$IFACE ($IFACE_IP)")
@@ -566,7 +670,7 @@ prompt_interface() {
 TUNNEL_SELECTED=false
 if [[ -z "$INTERFACE" ]]; then
   warn "Could not auto-detect an interface."; echo; prompt_interface
-elif [[ "$INTERFACE" =~ ^(utun|tun|ppp|ipsec) ]]; then
+elif [[ "$INTERFACE" =~ $TUNNEL_RE ]]; then
   if [[ -n "$MANUAL_SUBNET" ]]; then
     TUNNEL_SELECTED=true   # -n given: scan it over the tunnel, no prompt needed
   else
@@ -574,7 +678,7 @@ elif [[ "$INTERFACE" =~ ^(utun|tun|ppp|ipsec) ]]; then
   fi
 fi
 
-LOCAL_IP=$(ifconfig "$INTERFACE" 2>/dev/null | awk '/inet / {print $2}' | head -1)
+LOCAL_IP=$(iface_ip "$INTERFACE")
 if [[ -z "$LOCAL_IP" ]]; then
   err "Interface ${BOLD}$INTERFACE${RESET} has no IPv4 address."
   divider; echo; exit 1
@@ -597,7 +701,7 @@ if [[ -n "$MANUAL_SUBNET" ]]; then
   MASK_INT=$(prefix_to_mask "$PREFIX")
   NET_INT=$(( $(ip_to_int "${MANUAL_SUBNET%/*}") & MASK_INT ))   # 10.1.0.5/24 -> 10.1.0.0
 else
-  NETMASK=$(ifconfig "$INTERFACE" 2>/dev/null | awk '/inet / {for(i=1;i<NF;i++) if($i=="netmask") {print $(i+1); exit}}')
+  NETMASK=$(iface_mask "$INTERFACE")
   if [[ "$NETMASK" =~ ^0x[0-9a-fA-F]{8}$ ]]; then
     MASK_INT=$(( 16#${NETMASK#0x} ))
   elif [[ "$NETMASK" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
@@ -635,7 +739,7 @@ in_subnet() {
   (( (N & MASK_INT) == NET_INT && N > NET_INT && N < BCAST_INT ))
 }
 
-GW=$(route -n get default 2>/dev/null | awk '/gateway:/ {print $2}')
+GW=$(default_gateway)
 in_subnet "${GW:-0.0.0.0}" 2>/dev/null || GW=""
 
 echo -e "${BOLD}Interface:${RESET}  ${CYAN}${INTERFACE}${RESET}"
@@ -645,7 +749,7 @@ echo -e "${BOLD}Scanning:${RESET}   ${CYAN}${SUBNET}${RESET}  ${DIM}(${TOTAL} ad
 echo -e "${BOLD}Ports:${RESET}      ${CYAN}${SCAN_PORTS[*]}${RESET}"
 echo -e "${BOLD}Engine:${RESET}     ${CYAN}ping + ARP + /dev/tcp${RESET}"
 echo -e "${BOLD}Timeout:${RESET}    ${CYAN}${TIMEOUT}s per host${RESET}"
-$HAVE_PY || warn "python3 not available - mDNS, SSDP and HTTP titles skipped ${DIM}(xcode-select --install)${RESET}"
+$HAVE_PY || warn "python3 not available - mDNS, SSDP and HTTP titles skipped ${DIM}(${PY_HINT})${RESET}"
 divider
 
 mkdir -p "$CACHE_DIR" "$DEVICE_CACHE_DIR"
@@ -667,7 +771,7 @@ ping_progress() {
 IDX=0
 for IP in "${ALL_IPS[@]}"; do
   (( IDX++ ))
-  ( ping -c 1 -t "$TIMEOUT" "$IP" &>/dev/null && echo "$IP" > "${TMPDIR_SCAN}/${IDX}.hit"
+  ( ping -c 1 "$PING_WAIT" "$TIMEOUT" "$IP" &>/dev/null && echo "$IP" > "${TMPDIR_SCAN}/${IDX}.hit"
     touch "${TMPDIR_SCAN}/${IDX}.done" ) &
   if (( IDX % PING_BATCH == 0 || IDX == TOTAL )); then
     while true; do
@@ -689,6 +793,7 @@ for HIT in "${TMPDIR_SCAN}"/*.hit; do [[ -f "$HIT" ]] && ALIVE_IPS+=("$(cat "$HI
 echo -ne "${DIM}Phase 2/7 - ARP cache:${RESET}    reading...\r"
 ARP_RE='\(([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)\)[[:space:]]+at[[:space:]]+([0-9a-fA-F]{1,2}(:[0-9a-fA-F]{1,2}){5})'
 NS_RE='^([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)[[:space:]]+([0-9a-fA-F]{1,2}(:[0-9a-fA-F]{1,2}){5})[[:space:]]'
+NEIGH_RE='^([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)[[:space:]].*lladdr[[:space:]]+([0-9a-fA-F]{1,2}(:[0-9a-fA-F]{1,2}){5})'
 ARP_COUNT=0
 
 store_arp() {   # store_arp IP RAWMAC
@@ -703,8 +808,13 @@ store_arp() {   # store_arp IP RAWMAC
   (( ARP_COUNT++ ))
 }
 
-parse_arp() { local LINE; while IFS= read -r LINE; do
-  [[ "$LINE" =~ $ARP_RE ]] && store_arp "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"; done; }
+parse_arp() { local LINE RE="${1:-$ARP_RE}"; while IFS= read -r LINE; do
+  [[ "$LINE" =~ $RE ]] && store_arp "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"; done; }
+
+ARP_SOURCE="arp"
+
+# Linux: dead addresses have no lladdr, so they don't match
+$IS_LINUX && parse_arp "$NEIGH_RE" < <(ip neigh show 2>/dev/null)
 
 # macOS 27 hides the IPv4 ARP table from commands launched by third-party apps
 # (Alacritty, iTerm, VS Code...): arp succeeds but returns nothing. Methods in order:
@@ -712,10 +822,9 @@ parse_arp() { local LINE; while IFS= read -r LINE; do
 #   2. arp as a launchd job     - launchd has no "parent app", so it isn't filtered
 #   3. sudo -n arp              - only if sudo credentials are already cached (no prompt)
 #   4. netstat link-layer routes
-ARP_SOURCE="arp"
-parse_arp < <(arp -an 2>/dev/null)
+$IS_LINUX || parse_arp < <(arp -an 2>/dev/null)
 
-if (( ARP_COUNT == 0 )) && command -v launchctl >/dev/null 2>&1; then
+if ! $IS_LINUX && (( ARP_COUNT == 0 )) && command -v launchctl >/dev/null 2>&1; then
   echo -ne "${DIM}Phase 2/7 - ARP cache:${RESET}    reading via launchd...\r"
   ARP_LABEL="net.vcc.netscan.arp.$$"
   ARP_OUT="${TMPDIR_SCAN}/.launchd_arp_table"
@@ -727,12 +836,12 @@ if (( ARP_COUNT == 0 )) && command -v launchctl >/dev/null 2>&1; then
   (( ARP_COUNT > 0 )) && ARP_SOURCE="launchd"
 fi
 
-if (( ARP_COUNT == 0 )) && sudo -n true 2>/dev/null; then
+if ! $IS_LINUX && (( ARP_COUNT == 0 )) && sudo -n true 2>/dev/null; then
   parse_arp < <(sudo -n arp -an 2>/dev/null)
   (( ARP_COUNT > 0 )) && ARP_SOURCE="sudo"
 fi
 
-if (( ARP_COUNT == 0 )); then
+if ! $IS_LINUX && (( ARP_COUNT == 0 )); then
   while IFS= read -r LINE; do
     [[ "$LINE" =~ $NS_RE ]] && store_arp "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
   done < <(netstat -rn -f inet 2>/dev/null)
@@ -740,7 +849,7 @@ if (( ARP_COUNT == 0 )); then
 fi
 
 # Our own MAC never appears in the ARP table
-SELF_MAC=$(ifconfig "$INTERFACE" 2>/dev/null | awk '/ether / {print $2; exit}')
+SELF_MAC=$(iface_mac "$INTERFACE")
 [[ -n "$SELF_MAC" ]] && store_arp "$LOCAL_IP" "$SELF_MAC"
 
 ARP_NEW=0
@@ -754,7 +863,7 @@ ARP_VIA=""; [[ "$ARP_SOURCE" != "arp" ]] && (( ARP_COUNT > 1 )) && ARP_VIA=" ${D
 echo -e "${DIM}Phase 2/7 - ARP cache:${RESET}    ${ARP_COUNT} MAC(s)${ARP_VIA} · ${GREEN}+${ARP_NEW}${RESET} additional device(s) ✓   "
 if (( ARP_COUNT <= 1 )) && ! $TUNNEL_SELECTED && [[ ${#ALIVE_IPS[@]} -gt 1 ]]; then
   warn "No ARP entries could be read - MAC and vendor columns will be empty."
-  echo -e "${DIM}    Try running from Terminal.app, or run 'sudo -v' first and re-run.${RESET}"
+  $IS_LINUX || echo -e "${DIM}    Try running from Terminal.app, or run 'sudo -v' first and re-run.${RESET}"
 fi
 
 IFS=$'\n' ALIVE_IPS=($(printf '%s\n' "${ALIVE_IPS[@]}" | sort -u -t. -k1,1n -k2,2n -k3,3n -k4,4n)); unset IFS
@@ -763,7 +872,7 @@ TOTAL_FOUND=${#ALIVE_IPS[@]}
 # ---- Phase 3: Hostnames --------------------------------------
 echo -ne "${DIM}Phase 3/7 - Hostnames:${RESET}    resolving ${TOTAL_FOUND} host(s)...\r"
 for IP in "${ALIVE_IPS[@]}"; do
-  ( NAME=$(with_timeout 3 dscacheutil -q host -a ip_address "$IP" 2>/dev/null | awk '/^name:/ {print $2; exit}')
+  ( NAME=$(host_name "$IP")
     if [[ -z "$NAME" ]] && $HAVE_PY; then
       NAME=$(python3 -c 'import socket,sys
 socket.setdefaulttimeout(2)
