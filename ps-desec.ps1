@@ -32,6 +32,8 @@
 #     - Deletes those tokens and the A and AAAA records
 #
 # Changelog:
+#   1.1 - Bars and menus keep their colors on Mac and Linux terminals
+#         whose theme remaps DarkCyan or White
 #   1.0 - Initial PowerShell port of desec-generator.sh v1.3.
 #         Remove checks each token's policies, since test.a.com and
 #         test.b.com share a token name. A new token is deleted if
@@ -50,7 +52,7 @@ param(
 & {
 
 # ---- CONFIG --------------------------------------------------
-$ScriptVersion = '1.0'
+$ScriptVersion = '1.1'
 $ApiUrl        = 'https://desec.io/api/v1'
 $PlaceholderIP = '1.1.1.1'          # Initial A record until the router updates it
 $RecordTtl     = 3600
@@ -63,6 +65,19 @@ $ProgressPreference    = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 # ---- Output --------------------------------------------------
+# Terminal themes on Mac and Linux can remap DarkCyan and White, so
+# those get fixed 256-color codes there. Windows uses them as is.
+function Write-Color {
+    param([string]$Text, [string]$Color)
+    $code = @{ DarkCyan = 32; White = 255 }[$Color]
+    if ($code -and $env:OS -ne 'Windows_NT') {
+        $esc = [char]27
+        Write-Host "$esc[38;5;${code}m$Text$esc[0m"
+    } else {
+        Write-Host $Text -ForegroundColor $Color
+    }
+}
+
 function Write-Status {
     param([string]$Type, [string]$Message)
     switch ($Type) {
@@ -77,13 +92,13 @@ function Write-Section {
     param([string]$Label)
     $bar = '=' * 60
     Write-Host ''
-    Write-Host $bar -ForegroundColor DarkCyan
+    Write-Color $bar DarkCyan
     Write-Host $Label.ToUpper() -ForegroundColor Cyan
-    Write-Host $bar -ForegroundColor DarkCyan
+    Write-Color $bar DarkCyan
 }
 
 function Read-Choice {
-    Write-Host ('-' * 60) -ForegroundColor DarkCyan
+    Write-Color ('-' * 60) DarkCyan
     return "$(Read-Host 'Select')".Trim().ToUpper()
 }
 
@@ -141,9 +156,9 @@ function Get-AuthToken {
     $pass = $Password
     if (-not ($mail -and $pass)) {
         Write-Host ''
-        Write-Host '1) Email + password (no 2FA)' -ForegroundColor White
-        Write-Host '2) API token (needed if 2FA is enabled)' -ForegroundColor White
-        Write-Host 'Q) Quit' -ForegroundColor White
+        Write-Color '1) Email + password (no 2FA)' White
+        Write-Color '2) API token (needed if 2FA is enabled)' White
+        Write-Color 'Q) Quit' White
         switch (Read-Choice) {
             '1' {
                 $mail = "$(Read-Host 'Email')".Trim()
@@ -247,7 +262,7 @@ function New-DdnsEntry {
         'Protocol:     dyndns2'
     )
     Write-Section 'DDNS settings'
-    $summary | ForEach-Object { Write-Host $_ -ForegroundColor White }
+    $summary | ForEach-Object { Write-Color $_ White }
     Write-Host ''
     try {
         # On Linux, Set-Clipboard needs xclip and doesn't fail without it
@@ -288,7 +303,7 @@ function Remove-DdnsEntry {
     }
 
     Write-Status 'info' "Found $($found.Count) token(s):"
-    foreach ($t in $found) { Write-Host "    $($t.name)  $($t.id)" -ForegroundColor White }
+    foreach ($t in $found) { Write-Color "    $($t.name)  $($t.id)" White }
     $answer = Read-Host "Delete these and the A/AAAA records for $($Entry.Fqdn)? [y/N]"
     if ("$answer".Trim() -notmatch '^(y|yes)$') { Write-Status 'info' 'Cancelled'; return }
 
@@ -329,9 +344,9 @@ if ($Domain -or $Remove) {
 
 while ($true) {
     Write-Host ''
-    Write-Host '1) Create a DDNS entry' -ForegroundColor White
-    Write-Host '2) Remove a DDNS entry' -ForegroundColor White
-    Write-Host 'Q) Quit' -ForegroundColor White
+    Write-Color '1) Create a DDNS entry' White
+    Write-Color '2) Remove a DDNS entry' White
+    Write-Color 'Q) Quit' White
     switch (Read-Choice) {
         '1'     { $entry = Resolve-Entry; if ($entry) { New-DdnsEntry $entry } }
         '2'     { $entry = Resolve-Entry; if ($entry) { Remove-DdnsEntry $entry } }

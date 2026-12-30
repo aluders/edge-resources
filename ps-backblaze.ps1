@@ -42,6 +42,8 @@
 #   ASCII only, so it survives irm | iex without charset issues.
 #
 # Changelog:
+#   1.4 - Bars and menus keep their colors on Mac and Linux terminals
+#         whose theme remaps DarkCyan or White
 #   1.3 - Runs on macOS and Linux, replacing mac-upload-b2.sh. Added
 #         its command-line options, and exit codes when run as a file.
 #         Native: an unreadable file no longer stops the whole upload
@@ -74,7 +76,7 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference    = 'SilentlyContinue'
 
 # ---- CONFIG -----------------------------------------------------------------
-$Version          = '1.3'
+$Version          = '1.4'
 $DefaultMode      = 'auto'
 $DefaultCutoff    = 209715200          # 200 MiB: auto mode warns above this on native
 $DefaultChunk     = '96M'
@@ -101,6 +103,19 @@ $Http  = New-Object System.Net.Http.HttpClient
 $Http.Timeout = [Threading.Timeout]::InfiniteTimeSpan
 
 # ---- output helpers ----------------------------------------------------------
+# Terminal themes on Mac and Linux can remap DarkCyan and White, so
+# those get fixed 256-color codes there. Windows uses them as is.
+function Write-Color {
+    param([string]$Text, [string]$Color)
+    $code = @{ DarkCyan = 32; White = 255 }[$Color]
+    if ($code -and $env:OS -ne 'Windows_NT') {
+        $esc = [char]27
+        Write-Host "$esc[38;5;${code}m$Text$esc[0m"
+    } else {
+        Write-Host $Text -ForegroundColor $Color
+    }
+}
+
 function Write-Ok   ([string]$m) { Write-Host "[+] $m" -ForegroundColor Green }
 function Write-Info ([string]$m) { Write-Host "[*] $m" -ForegroundColor Cyan }
 function Write-Warn ([string]$m) { Write-Host "[!] $m" -ForegroundColor Yellow }
@@ -504,9 +519,9 @@ function Invoke-RcloneBackend {
 try {
     $bar = '=' * 60
     Write-Host ''
-    Write-Host $bar -ForegroundColor DarkCyan
+    Write-Color $bar DarkCyan
     Write-Host "B2 UPLOAD V$Version" -ForegroundColor Cyan
-    Write-Host $bar -ForegroundColor DarkCyan
+    Write-Color $bar DarkCyan
     Write-Host ''
 
     # Check what was passed in before asking for anything
@@ -557,7 +572,7 @@ try {
     $Cutoff = [int64]$Cutoff
     if ($BucketName) { $B2.BucketName = $BucketName }
 
-    Write-Host ('-' * 60) -ForegroundColor DarkCyan
+    Write-Color ('-' * 60) DarkCyan
 
     # ---- decide backend ----
     $Largest = [int64]((@(Get-SourceFiles) | Measure-Object -Property Length -Maximum).Maximum)

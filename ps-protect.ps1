@@ -28,6 +28,8 @@
 #   Run as a file, the exit code is 0 on success and 1 on failure.
 #
 # Changelog:
+#   1.1 - Bars and menus keep their colors on Mac and Linux terminals
+#         whose theme remaps DarkCyan or White
 #   1.0 - Initial version. Merges protectdownloads.py, protectlinks.py
 #         and protectlinks.sh. Downloads go to a .part file until they
 #         verify, so an interrupted one never looks finished. Results
@@ -49,7 +51,7 @@ $Outcome     = @{ Ok = $true }
 & {
 
 # ---- CONFIG --------------------------------------------------
-$ScriptVersion   = '1.0'
+$ScriptVersion   = '1.1'
 $DefaultPlatform = 'sav530q'
 $TimeoutSec      = 15
 $ApiUrl          = 'https://fw-update.ui.com/api'
@@ -77,6 +79,19 @@ $ProgressPreference    = 'SilentlyContinue'     # The progress bar makes PS 5.1 
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 # ---- Output --------------------------------------------------
+# Terminal themes on Mac and Linux can remap DarkCyan and White, so
+# those get fixed 256-color codes there. Windows uses them as is.
+function Write-Color {
+    param([string]$Text, [string]$Color)
+    $code = @{ DarkCyan = 32; White = 255 }[$Color]
+    if ($code -and $env:OS -ne 'Windows_NT') {
+        $esc = [char]27
+        Write-Host "$esc[38;5;${code}m$Text$esc[0m"
+    } else {
+        Write-Host $Text -ForegroundColor $Color
+    }
+}
+
 function Write-Status {
     param([string]$Type, [string]$Message)
     switch ($Type) {
@@ -91,9 +106,9 @@ function Write-Section {
     param([string]$Label)
     $bar = '=' * 60
     Write-Host ''
-    Write-Host $bar -ForegroundColor DarkCyan
+    Write-Color $bar DarkCyan
     Write-Host $Label.ToUpper() -ForegroundColor Cyan
-    Write-Host $bar -ForegroundColor DarkCyan
+    Write-Color $bar DarkCyan
 }
 
 function Read-Default {
@@ -153,7 +168,7 @@ function Show-Platforms {
     Write-Host ('{0,-12} {1,-12} {2}' -f 'PLATFORM', 'LATEST', 'CAMERAS') -ForegroundColor Gray
     foreach ($fw in $items) {
         $desc = if ($KnownPlatforms.ContainsKey($fw.platform)) { $KnownPlatforms[$fw.platform] } else { '-' }
-        Write-Host ('{0,-12} {1,-12} {2}' -f $fw.platform, $fw.version, $desc) -ForegroundColor White
+        Write-Color ('{0,-12} {1,-12} {2}' -f $fw.platform, $fw.version, $desc) White
     }
 }
 
@@ -256,12 +271,12 @@ if ($Platform) { Invoke-Download $Platform $Count $Output; return }
 
 while ($true) {
     Write-Host ''
-    Write-Host '1) List camera platforms' -ForegroundColor White
-    Write-Host '2) Show links: latest for every platform' -ForegroundColor White
-    Write-Host '3) Show links: every version for one platform' -ForegroundColor White
-    Write-Host '4) Download firmware for one platform' -ForegroundColor White
-    Write-Host 'Q) Quit' -ForegroundColor White
-    Write-Host ('-' * 60) -ForegroundColor DarkCyan
+    Write-Color '1) List camera platforms' White
+    Write-Color '2) Show links: latest for every platform' White
+    Write-Color '3) Show links: every version for one platform' White
+    Write-Color '4) Download firmware for one platform' White
+    Write-Color 'Q) Quit' White
+    Write-Color ('-' * 60) DarkCyan
     switch ("$(Read-Host 'Select')".Trim().ToUpper()) {
         '1' { Show-Platforms }
         '2' { Show-Links }

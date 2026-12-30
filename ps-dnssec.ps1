@@ -28,6 +28,8 @@
 #   Subdomains are walked up to their zone apex automatically.
 #
 # Changelog:
+#   1.5 - Bars and menus keep their colors on Mac and Linux terminals
+#         whose theme remaps DarkCyan or White
 #   1.4 - RDAP: .com/.net query Verisign directly, 5s timeout with
 #         one retry, failure reason shown
 #   1.3 - Headers match netscan/wu-toolkit: DarkCyan bars, Cyan title
@@ -38,7 +40,7 @@
 # ==============================================================
 
 # ---- CONFIG --------------------------------------------------
-$ScriptVersion  = '1.4'
+$ScriptVersion  = '1.5'
 $DohUrl         = 'https://cloudflare-dns.com/dns-query'  # Validating DoH JSON resolver
 $ResolverName   = '1.1.1.1'                               # Label shown in output
 $RdapUrl        = 'https://rdap.org/domain/'              # Registrar lookup (RDAP bootstrap)
@@ -62,6 +64,19 @@ $DnssecAlg = @{
 
 $DigestType = @{ 1 = 'SHA-1'; 2 = 'SHA-256'; 4 = 'SHA-384' }
 
+# Terminal themes on Mac and Linux can remap DarkCyan and White, so
+# those get fixed 256-color codes there. Windows uses them as is.
+function Write-Color {
+    param([string]$Text, [string]$Color)
+    $code = @{ DarkCyan = 32; White = 255 }[$Color]
+    if ($code -and $env:OS -ne 'Windows_NT') {
+        $esc = [char]27
+        Write-Host "$esc[38;5;${code}m$Text$esc[0m"
+    } else {
+        Write-Host $Text -ForegroundColor $Color
+    }
+}
+
 function Write-Status {
     param([string]$Type, [string]$Message)
     switch ($Type) {
@@ -77,9 +92,9 @@ function Write-Section {
     $bar = '=' * 60
     Write-Host ''
     # Same pairing as netscan: DarkCyan rules, Cyan title.
-    Write-Host $bar -ForegroundColor DarkCyan
+    Write-Color $bar DarkCyan
     Write-Host $Label.ToUpper() -ForegroundColor Cyan
-    Write-Host $bar -ForegroundColor DarkCyan
+    Write-Color $bar DarkCyan
 }
 
 function Get-AlgName {
@@ -304,8 +319,8 @@ Write-Section "DNSSEC Report v$ScriptVersion"
 while ($true) {
     Write-Host ''
     Write-Host 'Enter one or more domains (space or comma separated)'
-    Write-Host 'Q) Quit' -ForegroundColor White
-    Write-Host ('-' * 60) -ForegroundColor DarkCyan
+    Write-Color 'Q) Quit' White
+    Write-Color ('-' * 60) DarkCyan
     $input_ = Read-Host 'Domain(s)'
 
     if ($input_ -match '^\s*q\s*$') { break }
