@@ -1,47 +1,60 @@
 #!/bin/bash
+# ==============================================================
+# kuma-push-site.sh - Uptime Kuma push probe for public sites (Oracle VPS)
+# Edge Integrated - Edge Tools
+#
+# Usage:
+#   ./kuma-push-site.sh             Interactive install
+#   ./kuma-push-site.sh --status
+#
+# Options (all optional):
+#   --add        Add a site and push URL
+#   --remove     Remove a site
+#   --run        Run one probe pass now
+#   --status     Sites, timer, last results
+#   --logs       Recent journal for the probe
+#   --restart    Restart the timer and run now
+#   --uninstall  Remove timer, script, config
+#   --version    Print script version
+#   --help       Show help
+#
+# Notes:
+#   Checks public sites from this Oracle VPS (no hairpin back
+#   through the Contabo box) and pushes the result to Uptime Kuma.
+#   One check and one push per minute. A failed check pushes
+#   nothing, so retry and notification timing stay on the Kuma
+#   Push monitor.
+#
+#   Kuma Push monitor: Heartbeat Interval 90 seconds, Retries 1,
+#   Retry Interval 90 seconds.
+#
+# Changelog:
+#   1.6 - House style: standard header, DarkCyan bars with a Cyan
+#         title. --status and --remove work without running the
+#         whole script as root. --add shows why an address was
+#         refused. The installed probe is unchanged
+#   1.5 - Never push status=down. Kuma skips retries for an
+#         explicit down, and its watchdog turns the next beat to
+#         PENDING, so recoveries were never logged or emailed. A
+#         failed check now skips the push and Kuma's Retries
+#         decide. Fixed the "000000" code (curl -w printed 000 and
+#         the || echo 000 fallback added another).
+#   1.4 - Notes: Kuma heartbeat 90s and retries 1. A 60s heartbeat
+#         races the systemd timer and shows pending beats.
+#   1.3 - One check and one push per minute. Retries belong in
+#         Kuma.
+#   1.2 - Send a single ?status= query. Kuma's displayed push URL
+#         already includes ?status=up, and a duplicated status is
+#         recorded as down.
+#   1.1 - Drop the short name. Sites are keyed by the public URL.
+#   1.0 - Initial: interactive install, add/remove, probe with
+#         retries, systemd timer, status/logs/uninstall.
+# ==============================================================
+
 set -euo pipefail
-############################################
-# Oracle Uptime Kuma Push Probe
-#
-# Checks public sites from this Oracle VPS (no hairpin back through
-# the Contabo box) and pushes the result to Uptime Kuma.
-#
-# One check and one push per minute. Retry and notification timing
-# stay on the Kuma Push monitor (Heartbeat Interval 60, Retries 1).
-#
-# USAGE
-#   ./oracle-kuma-probe.sh              # Interactive install
-#   ./oracle-kuma-probe.sh --add        # Add a site and push URL
-#   ./oracle-kuma-probe.sh --remove     # Remove a site
-#   ./oracle-kuma-probe.sh --run        # Run one probe pass now
-#   ./oracle-kuma-probe.sh --status     # Sites, timer, last results
-#   ./oracle-kuma-probe.sh --logs       # Recent journal for the probe
-#   ./oracle-kuma-probe.sh --restart    # Restart the timer and run now
-#   ./oracle-kuma-probe.sh --uninstall  # Remove timer, script, config
-#   ./oracle-kuma-probe.sh --version    # Print script version
-#   ./oracle-kuma-probe.sh --help       # Show help
-#
-# VERSION 1.5
-#
-# CHANGELOG (newest first):
-#   1.5  - Never push status=down. Kuma skips retries for an explicit down,
-#          and its watchdog turns the next beat to PENDING, so recoveries
-#          were never logged or emailed. A failed check now skips the push
-#          and Kuma's Retries decide. Fixed the "000000" code (curl -w
-#          printed 000 and the || echo 000 fallback added another).
-#   1.4  - Notes: Kuma heartbeat 90s and retries 1. A 60s heartbeat
-#          races the systemd timer and shows pending beats.
-#   1.3  - One check and one push per minute. Retries belong in Kuma.
-#   1.2  - Send a single ?status= query. Kuma's displayed push URL already
-#          includes ?status=up, and a duplicated status is recorded as down.
-#   1.1  - Drop the short name. Sites are keyed by the public URL.
-#   1.0  - Initial: interactive install, add/remove, probe with
-#          retries, systemd timer, status/logs/uninstall.
-############################################
-VERSION="1.5"
-############################################
-# CONFIGURATION
-############################################
+
+# ---- CONFIG --------------------------------------------------
+SCRIPT_VERSION="1.6"
 PROBE_BIN="/usr/local/sbin/kuma-probe"
 MAP_FILE="/etc/kuma-probe/sites.tsv"
 STATE_DIR="/var/lib/kuma-probe"
@@ -54,18 +67,32 @@ TIMER_INTERVAL="1min"
 # so Kuma's heartbeat window and Retries decide when it goes down.
 # Heartbeat 90 seconds, Retries 1, Retry Interval 90 seconds.
 KUMA_HEARTBEAT_SEC=90
-############################################
-# STATUS OUTPUT HELPERS
-############################################
-COLOR_GREEN='\033[0;32m'
-COLOR_CYAN='\033[0;36m'
-COLOR_YELLOW='\033[1;33m'
-COLOR_RED='\033[0;31m'
-COLOR_RESET='\033[0m'
-info()    { echo -e "${COLOR_CYAN}[*]${COLOR_RESET} $1"; }
-success() { echo -e "${COLOR_GREEN}[+]${COLOR_RESET} $1"; }
-warn()    { echo -e "${COLOR_YELLOW}[!]${COLOR_RESET} $1"; }
-error()   { echo -e "${COLOR_RED}[x]${COLOR_RESET} $1"; }
+# --------------------------------------------------------------
+
+# ---- Output --------------------------------------------------
+RESET=$'\033[0m'; BOLD=$'\033[1m'; DIM=$'\033[2m'
+CYAN=$'\033[0;96m'; GREEN=$'\033[0;32m'; YELLOW=$'\033[1;33m'; RED=$'\033[0;31m'
+DARKCYAN=$'\033[38;5;32m'   # fixed color; some themes make cyan and bright cyan identical
+
+ok()   { echo "${GREEN}[+]${RESET} $*"; }
+info() { echo "${CYAN}[*]${RESET} $*"; }
+warn() { echo "${YELLOW}[!]${RESET} $*"; }
+err()  { echo "${RED}[x]${RESET} $*" >&2; }
+die()  { err "$*"; exit 1; }
+
+rule() { echo "${DARKCYAN}------------------------------------------------------------${RESET}"; }
+section() {
+  local BAR="============================================================"
+  echo
+  echo "${DARKCYAN}${BAR}${RESET}"
+  echo "${CYAN}$1${RESET}"
+  echo "${DARKCYAN}${BAR}${RESET}"
+}
+
+# Heading for a step or a block of output
+header() { echo; echo "${CYAN}$*${RESET}"; rule; }
+
+# ---- Helpers -------------------------------------------------
 need_root_write() {
     if [[ "$(id -u)" -ne 0 ]]; then
         sudo -v
@@ -165,12 +192,12 @@ prompt_site() {
     local url push
     read -r -p "Public URL to check (e.g. https://edgeintegrated.com/): " url
     if ! valid_url "$url"; then
-        error "URL must start with http:// or https://"
+        err "URL must start with http:// or https://"
         return 1
     fi
     read -r -p "Kuma push URL (paste exactly as shown, including ?status=up&msg=OK&ping=): " push
     if ! valid_url "$push"; then
-        error "Push URL must start with http:// or https://"
+        err "Push URL must start with http:// or https://"
         return 1
     fi
     printf '%s\t%s\n' "$url" "$push"
@@ -182,16 +209,15 @@ append_site_line() {
     sudo chmod 600 "$MAP_FILE"
     printf '%s\n' "$line" | sudo tee -a "$MAP_FILE" >/dev/null
 }
-############################################
-# VERSION / HELP MODE
-############################################
+
+# ---- Version / help mode -------------------------------------
 if [[ "${1:-}" == "--version" ]]; then
-    echo "oracle-kuma-probe.sh v$VERSION"
+    echo "kuma-push-site.sh v$SCRIPT_VERSION"
     exit 0
 fi
 if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
     cat <<EOF
-Oracle Uptime Kuma Push Probe (v$VERSION)
+Oracle Uptime Kuma Push Probe (v$SCRIPT_VERSION)
 
 Checks public sites from this VPS and pushes up/down to Uptime Kuma.
 Only successful checks are pushed. A failed check pushes nothing and
@@ -214,66 +240,54 @@ Modes:
 EOF
     exit 0
 fi
-############################################
-# STATUS MODE
-############################################
+
+# ---- Status mode ---------------------------------------------
 if [[ "${1:-}" == "--status" ]]; then
-    echo "=========================================="
-    echo " Uptime Kuma Push Probe Status"
-    echo "=========================================="
-    echo
-    info "probe binary"
+    section "KUMA SITE PROBE STATUS V${SCRIPT_VERSION}"
+    header "Probe binary"
     if [[ -x "$PROBE_BIN" ]]; then
-        success "$PROBE_BIN"
+        ok "$PROBE_BIN"
     else
-        error "Missing: $PROBE_BIN"
+        err "Missing: $PROBE_BIN"
     fi
-    echo
-    info "sites"
+    header "Sites"
     if [[ -f "$MAP_FILE" ]]; then
         n=0
         while IFS=$'\t' read -r url push; do
             [[ -z "${url:-}" || "${url:0:1}" == "#" ]] && continue
             n=$((n + 1))
-            success "$url"
-        done < "$MAP_FILE"
+            ok "$url"
+        done < <(sudo cat "$MAP_FILE")     # only root can read the push URLs
         if [[ "$n" -eq 0 ]]; then
             warn "Map exists but has no sites: $MAP_FILE"
         fi
     else
-        error "Missing: $MAP_FILE"
+        err "Missing: $MAP_FILE"
     fi
-    echo
-    info "timer"
+    header "Timer"
     systemctl status kuma-probe.timer --no-pager || true
-    echo
-    info "last results"
+    header "Last results"
     if [[ -f "$LAST_FILE" ]]; then
         while IFS=$'\t' read -r when url state code ms; do
             case "$state" in
-                up) success "$when  $url  $state  HTTP $code  ${ms}ms" ;;
-                *)  error   "$when  $url  $state  HTTP $code  ${ms}ms" ;;
+                up) ok "$when  $url  $state  HTTP $code  ${ms}ms" ;;
+                *)  err   "$when  $url  $state  HTTP $code  ${ms}ms" ;;
             esac
         done < "$LAST_FILE"
     else
         warn "No probe has completed yet."
     fi
     echo
-    echo "=========================================="
-    echo " STATUS COMPLETE"
-    echo "=========================================="
     exit 0
 fi
-############################################
-# LOGS MODE
-############################################
+
+# ---- Logs mode -----------------------------------------------
 if [[ "${1:-}" == "--logs" ]]; then
     journalctl -u kuma-probe.service -n 80 --no-pager || true
     exit 0
 fi
-############################################
-# RUN / RESTART
-############################################
+
+# ---- Run / restart -------------------------------------------
 if [[ "${1:-}" == "--run" || "${1:-}" == "--restart" ]]; then
     need_root_write
     if [[ "${1:-}" == "--restart" ]]; then
@@ -282,73 +296,67 @@ if [[ "${1:-}" == "--run" || "${1:-}" == "--restart" ]]; then
     fi
     info "Running one probe pass..."
     sudo systemctl start kuma-probe.service
-    success "Pass finished."
+    ok "Pass finished."
     echo
     if [[ -f "$LAST_FILE" ]]; then
         while IFS=$'\t' read -r when url state code ms; do
             case "$state" in
-                up) success "$url  $state  HTTP $code  ${ms}ms" ;;
-                *)  error   "$url  $state  HTTP $code  ${ms}ms" ;;
+                up) ok "$url  $state  HTTP $code  ${ms}ms" ;;
+                *)  err   "$url  $state  HTTP $code  ${ms}ms" ;;
             esac
         done < "$LAST_FILE"
     fi
     exit 0
 fi
-############################################
-# ADD MODE
-############################################
+
+# ---- Add mode ------------------------------------------------
 if [[ "${1:-}" == "--add" ]]; then
     need_root_write
     if [[ ! -x "$PROBE_BIN" ]]; then
-        error "Probe is not installed. Run $0 first."
+        err "Probe is not installed. Run $0 first."
         exit 1
     fi
     info "Add a site. Push URL is the full URL Kuma shows for the monitor."
     if line=$(prompt_site); then
         append_site_line "$line"
-        success "Added: ${line%%$'\t'*}"
+        ok "Added: ${line%%$'\t'*}"
         info "Running one pass so the new monitor flips..."
         sudo systemctl start kuma-probe.service || true
     fi
     exit 0
 fi
-############################################
-# REMOVE MODE
-############################################
+
+# ---- Remove mode ---------------------------------------------
 if [[ "${1:-}" == "--remove" ]]; then
     need_root_write
     if [[ ! -f "$MAP_FILE" ]]; then
-        error "No site map at $MAP_FILE"
+        err "No site map at $MAP_FILE"
         exit 1
     fi
     info "Configured sites:"
-    awk -F '\t' 'NF && $1 !~ /^#/ {print "  - " $1}' "$MAP_FILE"
+    awk -F '\t' 'NF && $1 !~ /^#/ {print "  - " $1}' < <(sudo cat "$MAP_FILE")
     read -r -p "URL to remove: " url
     if [[ -z "$url" ]]; then
-        error "URL is required."
+        err "URL is required."
         exit 1
     fi
     tmp=$(mktemp)
-    if awk -F '\t' -v u="$url" '$1 != u {print}' "$MAP_FILE" > "$tmp"; then
+    if awk -F '\t' -v u="$url" '$1 != u {print}' < <(sudo cat "$MAP_FILE") > "$tmp"; then
         sudo cp "$tmp" "$MAP_FILE"
         sudo chmod 600 "$MAP_FILE"
         rm -f "$tmp"
-        success "Removed $url (Kuma monitor itself was left in place)."
+        ok "Removed $url (Kuma monitor itself was left in place)."
     else
         rm -f "$tmp"
-        error "Failed to rewrite $MAP_FILE"
+        err "Failed to rewrite $MAP_FILE"
         exit 1
     fi
     exit 0
 fi
-############################################
-# UNINSTALL MODE
-############################################
+
+# ---- Uninstall mode ------------------------------------------
 if [[ "${1:-}" == "--uninstall" ]]; then
-    echo "=========================================="
-    echo " UNINSTALL Uptime Kuma Push Probe"
-    echo "=========================================="
-    echo
+    section "KUMA SITE PROBE UNINSTALL V${SCRIPT_VERSION}"
     need_root_write
     info "[1/4] Stopping timer..."
     sudo systemctl disable --now kuma-probe.timer 2>/dev/null || true
@@ -365,35 +373,28 @@ if [[ "${1:-}" == "--uninstall" ]]; then
     read -r -p "Delete site map and last results ($MAP_FILE, $STATE_DIR)? [y/N]: " ans
     if [[ "$ans" == "y" || "$ans" == "Y" ]]; then
         sudo rm -rf "$(dirname "$MAP_FILE")" "$STATE_DIR"
-        success "Removed config and state."
+        ok "Removed config and state."
     else
         warn "Kept $MAP_FILE and $STATE_DIR."
     fi
     echo
-    echo "=========================================="
-    success "UNINSTALL COMPLETE"
-    echo "=========================================="
+    ok "Uninstall complete"
     exit 0
 fi
 if [[ -n "${1:-}" ]]; then
-    error "Unknown mode: $1"
+    err "Unknown mode: $1"
     echo "Try $0 --help"
     exit 1
 fi
-############################################
-# INSTALL MODE (DEFAULT)
-############################################
-echo "=========================================="
-echo " Uptime Kuma Push Probe Installer"
-echo " Oracle VPS -- v$VERSION"
-echo "=========================================="
-echo
+
+# ---- Install mode (default) ----------------------------------
+section "KUMA SITE PROBE INSTALLER V${SCRIPT_VERSION}"
 need_root_write
 info "[1/5] Checking curl..."
 if ! command -v curl >/dev/null 2>&1; then
     sudo dnf install -y curl
 fi
-success "curl present."
+ok "curl present."
 info "[2/5] Sites to monitor"
 echo "    For each site, create a Push monitor in Kuma first."
 echo "    Heartbeat Interval: ${KUMA_HEARTBEAT_SEC} seconds. Retries: 1. Retry Interval: 90."
@@ -412,46 +413,43 @@ else
         read -r -p "Public URL (blank to finish): " url
         [[ -z "$url" ]] && break
         if ! valid_url "$url"; then
-            error "URL must start with http:// or https:// -- skipped."
+            err "URL must start with http:// or https:// -- skipped."
             continue
         fi
         read -r -p "Kuma push URL (paste exactly as shown): " push
         if ! valid_url "$push"; then
-            error "Push URL must start with http:// or https:// -- skipped."
+            err "Push URL must start with http:// or https:// -- skipped."
             continue
         fi
         printf '%s\t%s\n' "$url" "$push" | sudo tee -a "$MAP_FILE" >/dev/null
-        success "Queued $url"
+        ok "Queued $url"
         added=$((added + 1))
     done
     if [[ "$added" -eq 0 ]]; then
-        error "No sites entered. Nothing installed."
+        err "No sites entered. Nothing installed."
         exit 1
     fi
 fi
 info "[3/5] Installing probe..."
 write_probe_bin
-success "Installed $PROBE_BIN (one check per minute, no local retries)."
+ok "Installed $PROBE_BIN (one check per minute, no local retries)."
 info "[4/5] Installing systemd timer ($TIMER_INTERVAL)..."
 install_unit_files
 sudo systemctl enable --now kuma-probe.timer
-success "Timer enabled."
+ok "Timer enabled."
 info "[5/5] First probe pass..."
 sudo systemctl start kuma-probe.service
 echo
-echo "=========================================="
-success "INSTALLATION COMPLETE"
-echo " Map:      $MAP_FILE"
-echo " Timer:    every $TIMER_INTERVAL"
-echo " Kuma:     heartbeat ${KUMA_HEARTBEAT_SEC}s, retries 1, retry interval 90s"
-echo " Status:   $0 --status"
-echo "=========================================="
+ok "Installation complete"
+echo "Map:      $MAP_FILE"
+echo "Timer:    every $TIMER_INTERVAL"
+echo "Kuma:     heartbeat ${KUMA_HEARTBEAT_SEC}s, retries 1, retry interval 90s"
+echo "Status:   $0 --status"
 if [[ -f "$LAST_FILE" ]]; then
     while IFS=$'\t' read -r when url state code ms; do
         case "$state" in
-            up) success "$url  $state  HTTP $code  ${ms}ms" ;;
-            *)  error   "$url  $state  HTTP $code  ${ms}ms" ;;
+            up) ok "$url  $state  HTTP $code  ${ms}ms" ;;
+            *)  err   "$url  $state  HTTP $code  ${ms}ms" ;;
         esac
     done < "$LAST_FILE"
 fi
-echo "=========================================="

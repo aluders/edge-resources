@@ -1,50 +1,62 @@
 #!/bin/bash
-# EdgeRouter Uptime Kuma Push
+# ==============================================================
+# kuma-push-er.sh - Uptime Kuma heartbeat for EdgeRouter
+# Edge Integrated - Edge Tools
 #
-# Installs one persistent heartbeat under /config/scripts and commits a
-# 1-minute task-scheduler job. Each run pings 1.1.1.1. A successful ping
-# is pushed as status=up with the ICMP RTT. A failed ping is not pushed.
-# Kuma marks the monitor down when the heartbeat window passes, and the
-# next successful push is the up transition. An explicit status=down
-# skips recovery notifications on Push monitors.
+# Usage:
+#   ./kuma-push-er.sh               Interactive install
+#   ./kuma-push-er.sh --status
 #
-# No local log. The record that matters is the Kuma monitor. last.tsv is
-# one overwritten line for --status.
+# Options (all optional):
+#   --run        Run one push now
+#   --status     Task, config, last result
+#   --restart    Re-commit the task and run now
+#   --uninstall  Remove task, probe, and config
+#   --version    Print script version
+#   --help       Show help
 #
-# Kuma Push monitor: Heartbeat Interval 90 seconds, Retries 1.
-# A 60-second heartbeat races the EdgeOS interval and shows pending beats.
-# Paste the push URL Kuma displays. The probe strips any existing query
-# and sends status once. A duplicated ?status= is recorded as down.
+# Notes:
+#   Installs one persistent heartbeat under /config/scripts and
+#   commits a 1-minute task-scheduler job. Each run pings 1.1.1.1.
+#   A successful ping is pushed as status=up with the ICMP RTT. A
+#   failed ping is not pushed. Kuma marks the monitor down when
+#   the heartbeat window passes, and the next successful push is
+#   the up transition. An explicit status=down skips recovery
+#   notifications on Push monitors.
 #
-# USAGE
-#   ./edgerouter-kuma-push.sh              # Interactive install
-#   ./edgerouter-kuma-push.sh --run        # Run one push now
-#   ./edgerouter-kuma-push.sh --status     # Task, config, last result
-#   ./edgerouter-kuma-push.sh --restart    # Re-commit the task and run now
-#   ./edgerouter-kuma-push.sh --uninstall  # Remove task, probe, and config
-#   ./edgerouter-kuma-push.sh --version    # Print script version
-#   ./edgerouter-kuma-push.sh --help       # Show help
+#   No local log. The record that matters is the Kuma monitor.
+#   last.tsv is one overwritten line for --status.
 #
-# VERSION 1.5
+#   Kuma Push monitor: Heartbeat Interval 90 seconds, Retries 1. A
+#   60-second heartbeat races the EdgeOS interval and shows
+#   pending beats. Paste the push URL Kuma displays. The probe
+#   strips any existing query and sends status once. A duplicated
+#   ?status= is recorded as down.
 #
-# CHANGELOG (newest first):
-#   1.5  - Push only on a successful ping. Do not send status=down.
-#          No local log. A missed heartbeat is the down signal so Kuma
-#          sends both the down and the recovery.
-#   1.4  - Cap /var/log/kuma-push.log at 200 lines. last.tsv stays one line.
-#   1.3  - Latency is one ICMP ping to 1.1.1.1, not an HTTPS curl.
-#          An http(s) check value already in config is stripped to a host.
-#   1.2  - Status reads config.boot. show task-scheduler is configure-mode
-#          only, so the op wrapper printed "Invalid command".
-#   1.1  - Single heartbeat. No site list. Check 1.1.1.1, push one URL.
-#   1.0  - Initial installer with EdgeOS task-scheduler.
+# Changelog:
+#   1.6 - House style: standard header, DarkCyan bars with a Cyan
+#         title. --run says so when the push fails instead of just
+#         stopping. The installed probe is unchanged
+#   1.5 - Push only on a successful ping. Do not send status=down.
+#         No local log. A missed heartbeat is the down signal so
+#         Kuma sends both the down and the recovery.
+#   1.4 - Cap /var/log/kuma-push.log at 200 lines. last.tsv stays
+#         one line.
+#   1.3 - Latency is one ICMP ping to 1.1.1.1, not an HTTPS curl.
+#         An http(s) check value already in config is stripped to
+#         a host.
+#   1.2 - Status reads config.boot. show task-scheduler is
+#         configure-mode only, so the op wrapper printed "Invalid
+#         command".
+#   1.1 - Single heartbeat. No site list. Check 1.1.1.1, push one
+#         URL.
+#   1.0 - Initial installer with EdgeOS task-scheduler.
+# ==============================================================
+
 set -euo pipefail
 
-VERSION="1.5"
-
-############################################
-# CONFIGURATION
-############################################
+# ---- CONFIG --------------------------------------------------
+SCRIPT_VERSION="1.6"
 PROBE_BIN="/config/scripts/kuma-push.sh"
 STATE_DIR="/config/scripts/kuma-push"
 CONF_FILE="$STATE_DIR/config"
@@ -57,23 +69,35 @@ PUSH_MAX=15
 # EdgeOS interval 1m is not exact. Kuma heartbeat must be longer
 # or the beat shows pending. 90 seconds, retries 1.
 KUMA_HEARTBEAT_SEC=90
+# --------------------------------------------------------------
 
-############################################
-# STATUS OUTPUT HELPERS
-############################################
-COLOR_GREEN='\033[0;32m'
-COLOR_CYAN='\033[0;36m'
-COLOR_YELLOW='\033[1;33m'
-COLOR_RED='\033[0;31m'
-COLOR_RESET='\033[0m'
-info()    { echo -e "${COLOR_CYAN}[*]${COLOR_RESET} $1"; }
-success() { echo -e "${COLOR_GREEN}[+]${COLOR_RESET} $1"; }
-warn()    { echo -e "${COLOR_YELLOW}[!]${COLOR_RESET} $1"; }
-error()   { echo -e "${COLOR_RED}[x]${COLOR_RESET} $1"; }
+# ---- Output --------------------------------------------------
+RESET=$'\033[0m'; BOLD=$'\033[1m'; DIM=$'\033[2m'
+CYAN=$'\033[0;96m'; GREEN=$'\033[0;32m'; YELLOW=$'\033[1;33m'; RED=$'\033[0;31m'
+DARKCYAN=$'\033[38;5;32m'   # fixed color; some themes make cyan and bright cyan identical
 
+ok()   { echo "${GREEN}[+]${RESET} $*"; }
+info() { echo "${CYAN}[*]${RESET} $*"; }
+warn() { echo "${YELLOW}[!]${RESET} $*"; }
+err()  { echo "${RED}[x]${RESET} $*" >&2; }
+die()  { err "$*"; exit 1; }
+
+rule() { echo "${DARKCYAN}------------------------------------------------------------${RESET}"; }
+section() {
+  local BAR="============================================================"
+  echo
+  echo "${DARKCYAN}${BAR}${RESET}"
+  echo "${CYAN}$1${RESET}"
+  echo "${DARKCYAN}${BAR}${RESET}"
+}
+
+# Heading for a step or a block of output
+header() { echo; echo "${CYAN}$*${RESET}"; rule; }
+
+# ---- Helpers -------------------------------------------------
 need_root() {
     if [[ "$(id -u)" -ne 0 ]]; then
-        error "Run as root (sudo -i, then re-run)."
+        err "Run as root (sudo -i, then re-run)."
         exit 1
     fi
 }
@@ -116,11 +140,9 @@ show_task() {
     ' "$boot"
 }
 
-############################################
-# EDGEOS CONFIG SESSION
+# ---- EdgeOS config session -----------------------------------
 # task-scheduler changes must run in the vyattacfg group or the
 # commit leaves the config locked.
-############################################
 vyatta_apply() {
     local mode="$1"
     local helper
@@ -145,7 +167,7 @@ EOF
     chmod 755 "$helper"
     if ! /bin/vbash "$helper"; then
         rm -f "$helper"
-        error "EdgeOS commit failed. Check 'show system task-scheduler' and commit state."
+        err "EdgeOS commit failed. Check 'show system task-scheduler' and commit state."
         return 1
     fi
     rm -f "$helper"
@@ -155,7 +177,7 @@ write_probe_bin() {
     mkdir -p "$(dirname "$PROBE_BIN")" "$STATE_DIR"
     cat > "$PROBE_BIN" <<'EOF'
 #!/bin/bash
-# Installed by edgerouter-kuma-push.sh.
+# Installed by kuma-push-er.sh.
 # One ICMP echo. Push only when it succeeds. A missed push is the down.
 set -u
 CONF_FILE="/config/scripts/kuma-push/config"
@@ -204,24 +226,22 @@ EOF
 write_conf() {
     mkdir -p "$STATE_DIR"
     cat > "$CONF_FILE" <<EOF
-# Written by edgerouter-kuma-push.sh. Do not put spaces around =.
+# Written by kuma-push-er.sh. Do not put spaces around =.
 CHECK_URL='$1'
 PUSH_URL='$2'
 EOF
     chmod 600 "$CONF_FILE"
 }
 
-############################################
-# VERSION / HELP
-############################################
+# ---- Version / help ------------------------------------------
 if [[ "${1:-}" == "--version" ]]; then
-    echo "edgerouter-kuma-push.sh v$VERSION"
+    echo "kuma-push-er.sh v$SCRIPT_VERSION"
     exit 0
 fi
 
 if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
     cat <<EOF
-EdgeRouter Uptime Kuma Push (v$VERSION)
+EdgeRouter Uptime Kuma Push (v$SCRIPT_VERSION)
 
 Pings ${DEFAULT_CHECK} once. A successful ping is pushed as up. A failed
 ping is not pushed, so Kuma marks the monitor down when the heartbeat
@@ -248,93 +268,74 @@ EOF
     exit 0
 fi
 
-############################################
-# STATUS
-############################################
+# ---- Status --------------------------------------------------
 if [[ "${1:-}" == "--status" ]]; then
-    echo "=========================================="
-    echo " EdgeRouter Uptime Kuma Push"
-    echo "=========================================="
-    echo
+    section "KUMA PUSH STATUS (EDGEROUTER) V${SCRIPT_VERSION}"
     load_conf
-    info "probe"
+    header "Probe"
     if [[ -x "$PROBE_BIN" ]]; then
-        success "$PROBE_BIN"
+        ok "$PROBE_BIN"
     else
-        error "Missing: $PROBE_BIN"
+        err "Missing: $PROBE_BIN"
     fi
-    echo
-    info "config"
+    header "Config"
     if [[ -n "${PUSH_URL:-}" ]]; then
-        success "check  $CHECK_URL"
-        success "push   ${PUSH_URL%%\?*}"
+        ok "check  $CHECK_URL"
+        ok "push   ${PUSH_URL%%\?*}"
     else
-        error "Missing push URL ($CONF_FILE)"
+        err "Missing push URL ($CONF_FILE)"
     fi
-    echo
-    info "task-scheduler"
+    header "Task-scheduler"
     stanza=$(show_task || true)
     if [[ -n "$stanza" ]]; then
         echo "$stanza"
     else
-        error "Task $TASK_NAME is not in /config/config.boot"
+        err "Task $TASK_NAME is not in /config/config.boot"
         warn "From configure mode: show system task-scheduler task $TASK_NAME"
     fi
-    echo
-    info "last result"
+    header "Last result"
     if [[ -f "$LAST_FILE" ]]; then
         IFS=$'\t' read -r when state msg ms < "$LAST_FILE" || true
         case "${state:-}" in
-            up) success "$when  $state  $msg  ${ms}ms" ;;
-            *)  error   "$when  ${state:-unknown}  ${msg:-}  ${ms:-}ms" ;;
+            up) ok "$when  $state  $msg  ${ms}ms" ;;
+            *)  err   "$when  ${state:-unknown}  ${msg:-}  ${ms:-}ms" ;;
         esac
     else
         warn "No push has completed yet."
     fi
     echo
-    echo "=========================================="
-    echo " STATUS COMPLETE"
-    echo "=========================================="
     exit 0
 fi
 
-############################################
-# RUN / RESTART
-############################################
+# ---- Run / restart -------------------------------------------
 if [[ "${1:-}" == "--run" || "${1:-}" == "--restart" ]]; then
     need_root
     if [[ ! -x "$PROBE_BIN" ]]; then
-        error "Probe is not installed. Run $0 first."
+        err "Probe is not installed. Run $0 first."
         exit 1
     fi
     if [[ "${1:-}" == "--restart" ]]; then
         info "Reinstalling probe and re-committing task..."
         write_probe_bin
         vyatta_apply set
-        success "Task $TASK_NAME interval $TASK_INTERVAL."
+        ok "Task $TASK_NAME interval $TASK_INTERVAL."
     fi
     info "Running one push..."
-    "$PROBE_BIN"
-    success "Pass finished."
+    if "$PROBE_BIN"; then ok "Pass finished."; else warn "The push failed. Result below, details with --status."; fi
     echo
     if [[ -f "$LAST_FILE" ]]; then
         IFS=$'\t' read -r when state msg ms < "$LAST_FILE" || true
         case "${state:-}" in
-            up) success "$state  $msg  ${ms}ms" ;;
-            *)  error   "${state:-unknown}  ${msg:-}  ${ms:-}ms" ;;
+            up) ok "$state  $msg  ${ms}ms" ;;
+            *)  err   "${state:-unknown}  ${msg:-}  ${ms:-}ms" ;;
         esac
     fi
     exit 0
 fi
 
-############################################
-# UNINSTALL
-############################################
+# ---- Uninstall -----------------------------------------------
 if [[ "${1:-}" == "--uninstall" ]]; then
-    echo "=========================================="
-    echo " UNINSTALL EdgeRouter Kuma Push"
-    echo "=========================================="
-    echo
+    section "KUMA PUSH UNINSTALL V${SCRIPT_VERSION}"
     need_root
     info "[1/3] Removing task-scheduler job..."
     vyatta_apply delete || warn "Task delete failed. Remove it by hand if it is still present."
@@ -344,49 +345,41 @@ if [[ "${1:-}" == "--uninstall" ]]; then
     read -r -p "Delete config and last result ($STATE_DIR)? [y/N]: " ans
     if [[ "$ans" == "y" || "$ans" == "Y" ]]; then
         rm -rf "$STATE_DIR"
-        success "Removed config and state."
+        ok "Removed config and state."
     else
         warn "Kept $STATE_DIR."
     fi
     rm -f /var/log/kuma-push.log
     echo
-    echo "=========================================="
-    success "UNINSTALL COMPLETE"
-    echo "=========================================="
+    ok "Uninstall complete"
     exit 0
 fi
 
 if [[ -n "${1:-}" ]]; then
-    error "Unknown mode: $1"
+    err "Unknown mode: $1"
     echo "Try $0 --help"
     exit 1
 fi
 
-############################################
-# INSTALL (DEFAULT)
-############################################
-echo "=========================================="
-echo " EdgeRouter Uptime Kuma Push Installer"
-echo " v$VERSION"
-echo "=========================================="
-echo
+# ---- Install (default) ---------------------------------------
+section "KUMA PUSH INSTALLER (EDGEROUTER) V${SCRIPT_VERSION}"
 need_root
 
 if [[ ! -d /opt/vyatta/etc/functions ]]; then
-    error "This does not look like EdgeOS (/opt/vyatta missing)."
+    err "This does not look like EdgeOS (/opt/vyatta missing)."
     exit 1
 fi
 
 info "[1/5] Checking curl and ping..."
 if ! command -v curl >/dev/null 2>&1; then
-    error "curl is not installed. EdgeOS normally ships it."
+    err "curl is not installed. EdgeOS normally ships it."
     exit 1
 fi
 if ! command -v ping >/dev/null 2>&1; then
-    error "ping is not installed."
+    err "ping is not installed."
     exit 1
 fi
-success "curl and ping present."
+ok "curl and ping present."
 
 info "[2/5] Push monitor"
 echo "    Create one Push monitor in Kuma first."
@@ -404,42 +397,39 @@ else
     read -r -p "Host to ping [${DEFAULT_CHECK}]: " check
     check="${check:-$DEFAULT_CHECK}"
     if ! valid_target "$check"; then
-        error "Need a host or IP, not a blank value."
+        err "Need a host or IP, not a blank value."
         exit 1
     fi
     read -r -p "Kuma push URL (paste exactly as shown): " push
     if ! valid_url "$push"; then
-        error "Push URL must start with http:// or https://"
+        err "Push URL must start with http:// or https://"
         exit 1
     fi
     write_conf "$check" "$push"
-    success "Saved $CONF_FILE"
+    ok "Saved $CONF_FILE"
 fi
 
 info "[3/5] Installing probe..."
 write_probe_bin
-success "Installed $PROBE_BIN"
+ok "Installed $PROBE_BIN"
 
 info "[4/5] Committing task-scheduler job ($TASK_INTERVAL)..."
 vyatta_apply set
-success "Task $TASK_NAME committed and saved."
+ok "Task $TASK_NAME committed and saved."
 
 info "[5/5] First push..."
 "$PROBE_BIN" || warn "First push failed. See --status."
 echo
-echo "=========================================="
-success "INSTALLATION COMPLETE"
-echo " Probe:    $PROBE_BIN"
-echo " Config:   $CONF_FILE"
-echo " Task:     system task-scheduler task $TASK_NAME interval $TASK_INTERVAL"
-echo " Kuma:     heartbeat ${KUMA_HEARTBEAT_SEC}s, retries 1"
-echo " Status:   $0 --status"
-echo "=========================================="
+ok "Installation complete"
+echo "Probe:    $PROBE_BIN"
+echo "Config:   $CONF_FILE"
+echo "Task:     system task-scheduler task $TASK_NAME interval $TASK_INTERVAL"
+echo "Kuma:     heartbeat ${KUMA_HEARTBEAT_SEC}s, retries 1"
+echo "Status:   $0 --status"
 if [[ -f "$LAST_FILE" ]]; then
     IFS=$'\t' read -r when state msg ms < "$LAST_FILE" || true
     case "${state:-}" in
-        up) success "$state  $msg  ${ms}ms" ;;
-        *)  error   "${state:-unknown}  ${msg:-}  ${ms:-}ms" ;;
+        up) ok "$state  $msg  ${ms}ms" ;;
+        *)  err   "${state:-unknown}  ${msg:-}  ${ms:-}ms" ;;
     esac
 fi
-echo "=========================================="

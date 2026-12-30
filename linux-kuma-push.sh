@@ -1,51 +1,63 @@
 #!/usr/bin/env bash
-# =============================================================================
-#  kuma-push.sh  —  Uptime Kuma heartbeat  v1.2
-# =============================================================================
-#  Installs a ping-based push probe and schedules it on Ubuntu via cron or a
-#  systemd timer. Each run sends one ICMP echo, then pushes status, msg, and
-#  the RTT to a single Uptime Kuma Push monitor.
+# ==============================================================
+# kuma-push.sh - Uptime Kuma heartbeat (Ubuntu)
+# Edge Integrated - Edge Tools
 #
-#  Missed pushes mark the monitor down. A failed ping is also pushed as
-#  status=down so a path failure is visible before the heartbeat expires.
+# Usage:
+#   sudo ./kuma-push.sh              First-time install
+#   sudo ./kuma-push.sh --status
 #
-#  Recommended Kuma Push monitor for a 1-minute job:
-#    Heartbeat Interval 90 seconds, Retries 1.
-#  A heartbeat equal to the job interval races the scheduler and shows
-#  pending beats. Paste the push URL Kuma displays. The probe strips any
-#  existing query and sends status once. A duplicated ?status= is recorded
-#  as down.
+# Options (all optional):
+#   --install    Same as no option: first-time install
+#   --config     Re-run configuration wizard
+#   --status     Show scheduler status and last run
+#   --logs       Show the recent probe log
+#   --test       Send one push now
+#   --start      Enable/start the systemd timer
+#   --stop       Stop the systemd timer
+#   --restart    Restart the systemd timer
+#   --uninstall  Remove script, cron, and timer
+#   --version    Print version
+#   --help       Show help
 #
-#  Usage:
-#    sudo ./kuma-push.sh                   First-time install
-#    sudo ./kuma-push.sh --install         Same as above
-#    sudo ./kuma-push.sh --config          Re-run configuration wizard
-#    sudo ./kuma-push.sh --status          Show scheduler status and last run
-#    sudo ./kuma-push.sh --logs            Show the recent probe log
-#    sudo ./kuma-push.sh --test            Send one push now
-#    sudo ./kuma-push.sh --start           Enable/start the systemd timer
-#    sudo ./kuma-push.sh --stop            Stop the systemd timer
-#    sudo ./kuma-push.sh --restart         Restart the systemd timer
-#         ./kuma-push.sh --help            Show this help
-#    sudo ./kuma-push.sh --uninstall       Remove script, cron, and timer
-# =============================================================================
-#  Version history:
-#    1.2  — ICMP RTT push (status/msg/ping). Runtime config. Log and last
-#           result. Query string stripped so status is not duplicated.
-#    1.1  — Wizard accepts the full Kuma push URL as shown in the UI
-#    1.0  — Initial Ubuntu installer (interactive wizard, cron or systemd)
-# =============================================================================
-#  Dependencies (auto-installed if missing):
-#    - curl            HTTPS push to Uptime Kuma
-#    - iputils-ping    ICMP RTT used as the ping field
+# Notes:
+#   Installs a ping-based push probe and schedules it on Ubuntu
+#   via cron or a systemd timer. Each run sends one ICMP echo,
+#   then pushes status, msg, and the RTT to a single Uptime Kuma
+#   Push monitor.
 #
-#  Pre-requisites (manual setup required):
-#    - An Uptime Kuma Push monitor and its push URL
-#    - Outbound ICMP to the check host and HTTPS to the Kuma instance
-# =============================================================================
+#   Missed pushes mark the monitor down. A failed ping is also
+#   pushed as status=down so a path failure is visible before the
+#   heartbeat expires.
+#
+#   Recommended Kuma Push monitor for a 1-minute job: Heartbeat
+#   Interval 90 seconds, Retries 1. A heartbeat equal to the job
+#   interval races the scheduler and shows pending beats. Paste
+#   the push URL Kuma displays. The probe strips any existing
+#   query and sends status once. A duplicated ?status= is recorded
+#   as down.
+#
+#   Installs curl and iputils-ping if missing. Needs an Uptime
+#   Kuma Push monitor and its push URL, outbound ICMP to the check
+#   host and HTTPS to the Kuma server.
+#
+# Changelog:
+#   1.3 - House style: standard header, DarkCyan bars with a Cyan
+#         title, [+]/[*]/[!]/[x] messages. The wizard no longer
+#         ends the script when you type an answer. Uninstall
+#         questions take y or yes
+#   1.2 - ICMP RTT push (status/msg/ping). Runtime config. Log and
+#         last result. Query string stripped so status is not
+#         duplicated
+#   1.1 - Wizard accepts the full Kuma push URL as shown in the UI
+#   1.0 - Initial Ubuntu installer (interactive wizard, cron or
+#         systemd)
+# ==============================================================
+
 set -euo pipefail
 
-VERSION="1.2"
+# ---- CONFIG --------------------------------------------------
+SCRIPT_VERSION="1.3"
 PROBE_BIN="/usr/local/bin/kuma-push.sh"
 CRON_TAG="# kuma-push"
 SERVICE_NAME="kuma-push"
@@ -65,17 +77,32 @@ PUSH_MAX=15
 # A 1-minute job is not exact. Kuma's heartbeat must be longer or the beat
 # shows pending. 90 seconds, retries 1, matches a 1-minute interval.
 KUMA_HEARTBEAT_SEC=90
+# --------------------------------------------------------------
 
-RED='\033[0;31m';  GREEN='\033[0;32m';  YELLOW='\033[1;33m'
-BLUE='\033[0;34m'; CYAN='\033[0;36m';  BOLD='\033[1m';  NC='\033[0m'
+# ---- Output --------------------------------------------------
+RESET=$'\033[0m'; BOLD=$'\033[1m'; DIM=$'\033[2m'
+CYAN=$'\033[0;96m'; GREEN=$'\033[0;32m'; YELLOW=$'\033[1;33m'; RED=$'\033[0;31m'
+DARKCYAN=$'\033[38;5;32m'   # fixed color; some themes make cyan and bright cyan identical
 
-info()   { echo -e "${CYAN}[INFO]${NC}  $*"; }
-ok()     { echo -e "${GREEN}[ OK ]${NC}  $*"; }
-warn()   { echo -e "${YELLOW}[WARN]${NC}  $*"; }
-error()  { echo -e "${RED}[ERR ]${NC}  $*" >&2; }
-header() { echo -e "\n${BOLD}${BLUE}── $* ──────────────────────────────────────${NC}"; }
-die()    { error "$*"; exit 1; }
+ok()   { echo "${GREEN}[+]${RESET} $*"; }
+info() { echo "${CYAN}[*]${RESET} $*"; }
+warn() { echo "${YELLOW}[!]${RESET} $*"; }
+err()  { echo "${RED}[x]${RESET} $*" >&2; }
+die()  { err "$*"; exit 1; }
 
+rule() { echo "${DARKCYAN}------------------------------------------------------------${RESET}"; }
+section() {
+  local BAR="============================================================"
+  echo
+  echo "${DARKCYAN}${BAR}${RESET}"
+  echo "${CYAN}$1${RESET}"
+  echo "${DARKCYAN}${BAR}${RESET}"
+}
+
+# Heading for a step or a block of output
+header() { echo; echo "${CYAN}$*${RESET}"; rule; }
+
+# ---- Helpers -------------------------------------------------
 require_root() {
     [[ $EUID -eq 0 ]] || die "Run as root:  sudo $0 ${1:-}"
 }
@@ -103,24 +130,26 @@ load_config() {
 
 prompt_value() {
     local label="$1" default="${2-}"
-    local ps="  ${label}"
-    [[ -n "$default" ]] && ps+=" [${CYAN}${default}${NC}]"
+    local ps="${label}"
+    [[ -n "$default" ]] && ps+=" [${CYAN}${default}${RESET}]"
     echo -en "${ps}: "
     read -r REPLY || REPLY=""
-    [[ -z "$REPLY" ]] && REPLY="$default"
+    # An if, not &&: a false last test makes the function fail, and set -e
+    # then ends the script
+    if [[ -z "$REPLY" ]]; then REPLY="$default"; fi
 }
 
 prompt_choice() {
     local label="$1" default="$3"
     local -a choices=($2)
-    local i=1 ps="  ${label} ("
+    local i=1 ps="${label} ("
     for c in "${choices[@]}"; do ps+="${i}) ${c}  "; i=$((i+1)); done
-    echo -en "${ps}) [${CYAN}${default}${NC}]: "
+    echo -en "${ps}) [${CYAN}${default}${RESET}]: "
     read -r REPLY || REPLY=""
     if [[ "$REPLY" =~ ^[0-9]+$ ]] && [ "$REPLY" -ge 1 ] && [ "$REPLY" -le "${#choices[@]}" ]; then
         REPLY="${choices[$((REPLY-1))]}"
     fi
-    [[ -z "$REPLY" ]] && REPLY="$default"
+    if [[ -z "$REPLY" ]]; then REPLY="$default"; fi
 }
 
 ensure_deps() {
@@ -133,29 +162,30 @@ ensure_deps() {
         ok "ping  ($(ping -V 2>&1 | head -1))"
         return
     fi
-    warn "missing: ${missing[*]} — installing"
-    apt-get update -qq || warn "apt-get update failed — trying anyway"
+    warn "missing: ${missing[*]} - installing"
+    apt-get update -qq || warn "apt-get update failed - trying anyway"
     apt-get install -y "${missing[@]}" || die "Failed to install: ${missing[*]}"
     ok "dependencies installed"
 }
 
+# ---- Files ---------------------------------------------------
 write_config() {
     header "Writing configuration"
     mkdir -p "$CONFIG_DIR" "$STATE_DIR" || die "Cannot create config directories"
     chmod 750 "$CONFIG_DIR" "$STATE_DIR"
     cat > "$CONFIG_FILE" <<CONF
-# =============================================================================
-#  Uptime Kuma push — Configuration
+# ==============================================================
+#  Uptime Kuma push - Configuration
 #  Re-run:  sudo $0 --config
 #  Do not put spaces around =.
-# =============================================================================
+# ==============================================================
 CHECK_HOST='${CHECK_HOST}'
 PUSH_URL='${PUSH_URL}'
 KUMA_INTERVAL='${KUMA_INTERVAL}'
 KUMA_SCHEDULER='${KUMA_SCHEDULER}'
 CONF
     chmod 640 "$CONFIG_FILE"
-    ok "Config written → ${CONFIG_FILE}"
+    ok "Config written -> ${CONFIG_FILE}"
 }
 
 write_probe() {
@@ -218,9 +248,10 @@ else
 fi
 EOF
     chmod 755 "$PROBE_BIN"
-    ok "Probe → ${PROBE_BIN}"
+    ok "Probe -> ${PROBE_BIN}"
 }
 
+# ---- Scheduler -----------------------------------------------
 remove_cron() {
     local tmp
     tmp="$(mktemp)"
@@ -236,7 +267,7 @@ cron_expr() {
     elif [[ $((60 % m)) -eq 0 ]]; then
         echo "*/$m * * * *"
     else
-        warn "cron cannot do every ${m}m cleanly — using every minute"
+        warn "cron cannot do every ${m}m cleanly - using every minute"
         echo "* * * * *"
     fi
 }
@@ -309,17 +340,17 @@ recommended_heartbeat() {
     echo "$sec"
 }
 
+# ---- Wizard --------------------------------------------------
 prompt_config() {
     header "Configuration wizard"
     local def_url="${PUSH_URL:-}"
     local def_host="${CHECK_HOST:-$DEFAULT_CHECK}"
     local def_int="${KUMA_INTERVAL:-$DEFAULT_INTERVAL}"
     local def_sched="${KUMA_SCHEDULER:-$DEFAULT_SCHEDULER}"
+    echo "Press Enter to accept [defaults]."
     echo
-    echo -e "  ${YELLOW}Press ENTER to accept [defaults].${NC}"
-    echo
-    echo    "  Paste the Push URL from Uptime Kuma. Any ?status= query is stripped."
-    echo    "  Example: https://kuma.example.com/api/push/YOURTOKEN?status=up&msg=OK&ping="
+    echo "Paste the Push URL from Uptime Kuma. Any ?status= query is stripped."
+    echo "Example: https://kuma.example.com/api/push/YOURTOKEN?status=up&msg=OK&ping="
     echo
     prompt_value "Kuma push URL" "$def_url"; PUSH_URL="$REPLY"
     valid_url "$PUSH_URL" || die "Push URL must start with http:// or https://"
@@ -344,26 +375,23 @@ print_last() {
     IFS=$'\t' read -r when state msg ms < "$LAST_FILE" || true
     case "${state:-}" in
         up) ok "$when  $state  $msg  ${ms}ms" ;;
-        *)  error "$when  ${state:-unknown}  ${msg:-}  ${ms:-}ms" ;;
+        *)  err "$when  ${state:-unknown}  ${msg:-}  ${ms:-}ms" ;;
     esac
 }
 
+# ---- Commands ------------------------------------------------
 cmd_install() {
     require_root --install
-    echo
-    echo -e "${BOLD}${BLUE}╔══════════════════════════════════════════════╗${NC}"
-    echo -e "${BOLD}${BLUE}║   Uptime Kuma push — Installer  v${VERSION}          ║${NC}"
-    echo -e "${BOLD}${BLUE}╚══════════════════════════════════════════════╝${NC}"
-    echo
+    section "KUMA PUSH INSTALLER V${SCRIPT_VERSION}"
     ensure_deps
     if [[ -f "$CONFIG_FILE" ]]; then
-        info "Config exists — skipping wizard.  Use  sudo $0 --config  to reconfigure."
+        info "Config exists - skipping wizard.  Use  sudo $0 --config  to reconfigure."
         load_config || die "Could not read $CONFIG_FILE"
     else
         echo
-        echo "  Create one Push monitor in Kuma first."
-        echo "  For a 1-minute job: Heartbeat Interval ${KUMA_HEARTBEAT_SEC} seconds, Retries 1."
-        echo "  A heartbeat equal to the job interval shows pending beats."
+        echo "Create one Push monitor in Kuma first."
+        echo "For a 1-minute job: Heartbeat Interval ${KUMA_HEARTBEAT_SEC} seconds, Retries 1."
+        echo "A heartbeat equal to the job interval shows pending beats."
         prompt_config
     fi
     write_probe
@@ -371,13 +399,13 @@ cmd_install() {
     local beat
     beat="$(recommended_heartbeat)"
     echo
-    echo -e "${GREEN}${BOLD}Installation complete!${NC}"
-    echo -e "  Probe   : ${CYAN}${PROBE_BIN}${NC}"
-    echo -e "  Config  : ${CYAN}${CONFIG_FILE}${NC}"
-    echo -e "  Log     : ${CYAN}${LOG_FILE}${NC}"
-    echo -e "  Kuma    : heartbeat ${beat}s, retries 1"
-    echo -e "  Test    : ${CYAN}sudo $0 --test${NC}"
-    echo -e "  Status  : ${CYAN}sudo $0 --status${NC}"
+    ok "Installation complete"
+    echo "Probe   : ${CYAN}${PROBE_BIN}${RESET}"
+    echo "Config  : ${CYAN}${CONFIG_FILE}${RESET}"
+    echo "Log     : ${CYAN}${LOG_FILE}${RESET}"
+    echo "Kuma    : heartbeat ${beat}s, retries 1"
+    echo "Test    : ${CYAN}sudo $0 --test${RESET}"
+    echo "Status  : ${CYAN}sudo $0 --status${RESET}"
     echo
 }
 
@@ -394,11 +422,11 @@ cmd_status() {
     header "Configuration: ${CONFIG_FILE}"
     if [[ -f "$CONFIG_FILE" ]]; then
         load_config
-        echo -e "  Check     = ${CYAN}${CHECK_HOST}${NC}"
-        echo -e "  Push      = ${CYAN}${PUSH_URL%%\?*}${NC}"
-        echo -e "  Interval  = ${CYAN}${KUMA_INTERVAL}m${NC}"
-        echo -e "  Scheduler = ${CYAN}${KUMA_SCHEDULER}${NC}"
-        echo -e "  Kuma      = heartbeat $(recommended_heartbeat)s, retries 1"
+        echo "Check     = ${CYAN}${CHECK_HOST}${RESET}"
+        echo "Push      = ${CYAN}${PUSH_URL%%\?*}${RESET}"
+        echo "Interval  = ${CYAN}${KUMA_INTERVAL}m${RESET}"
+        echo "Scheduler = ${CYAN}${KUMA_SCHEDULER}${RESET}"
+        echo "Kuma      = heartbeat $(recommended_heartbeat)s, retries 1"
     else
         warn "Config not found. Run: sudo $0 --install"
     fi
@@ -438,9 +466,9 @@ cmd_test() {
     header "Sending a test push"
     [[ -x "$PROBE_BIN" ]] || die "Probe missing. Run: sudo $0 --install"
     if "$PROBE_BIN"; then
-        ok "Push delivered — check Uptime Kuma for status and ping"
+        ok "Push delivered - check Uptime Kuma for status and ping"
     else
-        die "Push failed — see $LOG_FILE and check URL, token, ICMP, and outbound HTTPS"
+        die "Push failed - see $LOG_FILE and check URL, token, ICMP, and outbound HTTPS"
     fi
     print_last
 }
@@ -465,13 +493,13 @@ cmd_restart() {
 cmd_uninstall() {
     require_root --uninstall
     warn "This removes the probe, cron entry, systemd units, and optionally the config."
-    read -rp "Are you sure? (yes/no): " confirm
-    [[ "$confirm" == "yes" ]] || { info "Aborted."; exit 0; }
+    read -rp "Are you sure? [y/N]: " confirm
+    [[ "$confirm" =~ ^[Yy]([Ee][Ss])?$ ]] || { info "Aborted."; exit 0; }
     remove_cron
     remove_systemd_units
     rm -f "$PROBE_BIN"
-    read -rp "Also delete config, last result, and log? (yes/no): " del_cfg
-    if [[ "$del_cfg" == "yes" ]]; then
+    read -rp "Also delete config, last result, and log? [y/N]: " del_cfg
+    if [[ "$del_cfg" =~ ^[Yy]([Ee][Ss])?$ ]]; then
         rm -f "$CONFIG_FILE" "$LAST_FILE" "$LOG_FILE"
         rmdir --ignore-fail-on-non-empty "$CONFIG_DIR" "$STATE_DIR" 2>/dev/null || true
         ok "Config and state deleted."
@@ -482,30 +510,29 @@ cmd_uninstall() {
 }
 
 cmd_help() {
-    echo
-    echo -e "${BOLD}Uptime Kuma push — installer & manager  v${VERSION}${NC}"
-    echo
+    section "KUMA PUSH V${SCRIPT_VERSION}"
     echo "Pings ${DEFAULT_CHECK} once and pushes status, msg, and the ICMP RTT"
     echo "to one Uptime Kuma Push monitor."
     echo
-    echo -e "${CYAN}Usage:${NC}"
-    echo    "  sudo $0                       First-time install"
-    echo    "  sudo $0 --install             Same as above"
-    echo    "  sudo $0 --config              Re-run configuration wizard"
-    echo    "  sudo $0 --status              Show config, scheduler, and last result"
-    echo    "  sudo $0 --logs                Show the recent probe log"
-    echo    "  sudo $0 --test                Send one push now"
-    echo    "  sudo $0 --start               Enable/start systemd timer"
-    echo    "  sudo $0 --stop                Stop systemd timer"
-    echo    "  sudo $0 --restart             Restart systemd timer"
-    echo    "  sudo $0 --uninstall           Remove everything"
-    echo    "       $0 --help                Show this help"
+    echo "${BOLD}Usage:${RESET}"
+    echo "  sudo $0                       First-time install"
+    echo "  sudo $0 --install             Same as above"
+    echo "  sudo $0 --config              Re-run configuration wizard"
+    echo "  sudo $0 --status              Show config, scheduler, and last result"
+    echo "  sudo $0 --logs                Show the recent probe log"
+    echo "  sudo $0 --test                Send one push now"
+    echo "  sudo $0 --start               Enable/start systemd timer"
+    echo "  sudo $0 --stop                Stop systemd timer"
+    echo "  sudo $0 --restart             Restart systemd timer"
+    echo "  sudo $0 --uninstall           Remove everything"
+    echo "       $0 --help                Show this help"
     echo
     echo "Set the Push monitor Heartbeat Interval longer than the job interval"
     echo "(90 seconds, retries 1, for a 1-minute job)."
     echo
 }
 
+# ---- Main ----------------------------------------------------
 case "${1:-}" in
     ""|--install)  cmd_install   ;;
     --config)      cmd_config    ;;
@@ -517,6 +544,6 @@ case "${1:-}" in
     --restart)     cmd_restart   ;;
     --uninstall)   cmd_uninstall ;;
     --help|-h)     cmd_help      ;;
-    --version)     echo "kuma-push.sh v${VERSION}"; exit 0 ;;
-    *)  error "Unknown option: ${1}"; cmd_help; exit 1 ;;
+    --version)     echo "kuma-push.sh v${SCRIPT_VERSION}"; exit 0 ;;
+    *)  err "Unknown option: ${1}"; cmd_help; exit 1 ;;
 esac

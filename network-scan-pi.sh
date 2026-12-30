@@ -1,44 +1,97 @@
 #!/usr/bin/env bash
-# netscan — Network device discovery for Raspberry Pi / Linux
+# ==============================================================
+# network-scan-pi.sh - Network scanner (Raspberry Pi / Linux)
+# Edge Integrated - Edge Tools
+#
+# Usage:
+#   ./network-scan-pi.sh
+#   ./network-scan-pi.sh -n 10.1.0.0/24
+#   ./network-scan-pi.sh -i eth0 -t 2 -v
+#
+# Options (all optional):
+#   -i, --interface  Network interface (default: auto-detect)
+#   -n, --network    Subnet to scan, e.g. 10.1.0.0/24
+#   -t, --timeout    Ping timeout in seconds (default 1)
+#   -v, --verbose    Show per-OUI vendor lookup progress
+#   -h, --help       Print usage and exit
+#
+# Notes:
+#   Discovers every device on the local subnet: ICMP ping sweep,
+#   ARP cache, reverse DNS, OUI vendor lookup, /dev/tcp port scan,
+#   mDNS, SSDP, and HTTP title scraping. Mac and Windows versions:
+#   network-scan.sh, network-scan.ps1.
+#
+#   Installs curl, python3 and avahi-utils (for mDNS) with apt-get
+#   if they are missing.
+#
+#   Vendor names come from macvendors.com, which is rate-limited,
+#   so the script waits 1.5s between uncached lookups. Only the
+#   3-byte OUI prefix is sent. Results are cached in
+#   ~/.cache/netscan/ - delete to force fresh lookups.
+#
+#   Device identity (mDNS/SSDP/HTTP title) is cached by MAC
+#   address in ~/.cache/netscan/devices/ and survives IP changes
+#   between runs.
+#
+# Changelog:
+#   1.0 - First numbered version. House-style header, title,
+#         colors and messages. From the Mac version: only the OUI
+#         prefix is sent to macvendors.com, each prefix is looked
+#         up once, -n 10.1.0.5/24 scans the whole subnet, devices
+#         without a MAC keep their name, and rows without a MAC
+#         line up
+# ==============================================================
 
-# ── Colors ────────────────────────────────────────────────────────────────────
-RESET=$'\033[0m'
-BOLD=$'\033[1m'
-DIM=$'\033[2m'
-CYAN=$'\033[0;36m'
-GREEN=$'\033[0;32m'
-YELLOW=$'\033[1;33m'
-PURPLE=$'\033[0;35m'
-RED=$'\033[0;31m'
-BLUE=$'\033[0;34m'
-DIVIDER="━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+# ---- CONFIG --------------------------------------------------
+SCRIPT_VERSION="1.0"
+SCAN_PORTS=(21 22 80 443 8080 8443)
+TIMEOUT=1           # default ping timeout per host (seconds)
+# --------------------------------------------------------------
 
+# Set by the command-line options
 INTERFACE=""
-TIMEOUT=1
 VERBOSE=false
 MANUAL_SUBNET=""
 
-SCAN_PORTS=(21 22 80 443 8080 8443)
+# ---- Output --------------------------------------------------
+RESET=$'\033[0m'; BOLD=$'\033[1m'; DIM=$'\033[2m'
+CYAN=$'\033[0;96m'; GREEN=$'\033[0;32m'; YELLOW=$'\033[1;33m'; RED=$'\033[0;31m'
+PURPLE=$'\033[0;35m'
+DARKCYAN=$'\033[38;5;32m'   # fixed color; some themes make cyan and bright cyan identical
 
-usage() {
+ok()   { echo -e "${GREEN}[+]${RESET} $*"; }
+info() { echo "${CYAN}[*]${RESET} $*"; }
+warn() { echo "${YELLOW}[!]${RESET} $*"; }
+err()  { echo "${RED}[x]${RESET} $*" >&2; }
+die()  { err "$*"; exit 1; }
+
+rule() { echo "${DARKCYAN}------------------------------------------------------------${RESET}"; }
+section() {
+  local BAR="============================================================"
   echo
-  echo -e "  ${BOLD}${CYAN}NETWORK SCANNER${RESET}"
-  echo -e "${CYAN}${DIVIDER}${RESET}"
-  echo -e "  ${BOLD}Usage:${RESET}  netscan ${CYAN}[-i|--interface IFACE]${RESET} ${YELLOW}[-n|--network CIDR]${RESET} ${PURPLE}[-t|--timeout SEC]${RESET} ${DIM}[-v] [-h]${RESET}"
+  echo "${DARKCYAN}${BAR}${RESET}"
+  echo "${CYAN}$1${RESET}"
+  echo "${DARKCYAN}${BAR}${RESET}"
+}
+
+# ---- Usage and options ---------------------------------------
+usage() {
+  section "NETWORK SCANNER V${SCRIPT_VERSION}"
+  echo -e "${BOLD}Usage:${RESET}  netscan ${CYAN}[-i|--interface IFACE]${RESET} ${YELLOW}[-n|--network CIDR]${RESET} ${PURPLE}[-t|--timeout SEC]${RESET} ${DIM}[-v] [-h]${RESET}"
   echo
   echo -e "  ${CYAN}-i, --interface IFACE${RESET}   Network interface ${DIM}(default: auto-detect)${RESET}"
   echo -e "  ${YELLOW}-n, --network CIDR${RESET}      Subnet to scan ${DIM}(e.g. 10.1.0.0/24)${RESET}"
   echo -e "  ${PURPLE}-t, --timeout SEC${RESET}       Ping timeout in seconds ${DIM}(default: 1)${RESET}"
   echo -e "  ${DIM}-v, --verbose${RESET}           Show verbose vendor lookup progress${RESET}"
   echo -e "  ${DIM}-h, --help${RESET}              Show this help message"
-  echo -e "${CYAN}${DIVIDER}${RESET}"
+  rule
   echo
   exit 0
 }
 
 validate_cidr() {
   if ! [[ "$1" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}/([0-9]|[1-2][0-9]|3[0-2])$ ]]; then
-    echo -e "  ${RED}Error:${RESET} Invalid CIDR format '${1}'. Use e.g. 10.1.0.0/24" >&2; exit 1
+    die "Invalid CIDR format '${1}'. Use e.g. 10.1.0.0/24"
   fi
 }
 
@@ -46,64 +99,64 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     -h|--help)          usage ;;
     -v|--verbose)       VERBOSE=true ;;
-    -i|--interface)     [[ -z "$2" ]] && { echo -e "  ${RED}Error:${RESET} $1 requires an argument." >&2; exit 1; }
+    -i|--interface)     [[ -z "$2" ]] && die "$1 requires an argument."
                         INTERFACE="$2"; shift ;;
     -i=*|--interface=*) INTERFACE="${1#*=}" ;;
-    -n|--network)       [[ -z "$2" ]] && { echo -e "  ${RED}Error:${RESET} $1 requires an argument." >&2; exit 1; }
+    -n|--network)       [[ -z "$2" ]] && die "$1 requires an argument."
                         validate_cidr "$2"; MANUAL_SUBNET="$2"; shift ;;
     -n=*|--network=*)   VAL="${1#*=}"; validate_cidr "$VAL"; MANUAL_SUBNET="$VAL" ;;
-    -t|--timeout)       [[ -z "$2" ]] && { echo -e "  ${RED}Error:${RESET} $1 requires an argument." >&2; exit 1; }
+    -t|--timeout)       [[ -z "$2" ]] && die "$1 requires an argument."
                         TIMEOUT="$2"; shift ;;
     -t=*|--timeout=*)   TIMEOUT="${1#*=}" ;;
-    *)                  echo -e "  ${RED}Error:${RESET} Unknown option $1" >&2; exit 1 ;;
+    *)                  die "Unknown option $1" ;;
   esac
   shift
 done
 
 if ! [[ "$TIMEOUT" =~ ^[1-9][0-9]*$ ]]; then
-  echo -e "  ${RED}Error:${RESET} Timeout must be a positive integer." >&2; exit 1
+  die "Timeout must be a positive integer."
 fi
 
-# ── Dependency auto-installer ─────────────────────────────────────────────────
+# ---- Dependency auto-installer -------------------------------
 # Installs missing packages via apt-get; uses sudo if not already root.
 apt_install() {
   local PKG="$1" REASON="$2"
-  echo -e "  ${YELLOW}Installing ${PKG}${REASON:+ (${REASON})}…${RESET}"
+  info "Installing ${PKG}${REASON:+ (${REASON})}..."
   if [[ $EUID -eq 0 ]]; then
     apt-get install -y "$PKG" &>/dev/null
   elif command -v sudo &>/dev/null; then
     sudo apt-get install -y "$PKG" &>/dev/null
   else
-    echo -e "  ${RED}Error:${RESET} Cannot install ${PKG} — run as root or install sudo." >&2
+    err "Cannot install ${PKG} - run as root or install sudo."
     return 1
   fi
   if dpkg -l "$PKG" 2>/dev/null | grep -q '^ii'; then
-    echo -e "  ${GREEN}✓ ${PKG} installed.${RESET}"
+    ok "${PKG} installed."
     return 0
   else
-    echo -e "  ${RED}Error:${RESET} Failed to install ${PKG}." >&2
+    err "Failed to install ${PKG}."
     return 1
   fi
 }
 
-# curl — required for OUI vendor lookups
+# curl - required for OUI vendor lookups
 if ! command -v curl &>/dev/null; then
   apt_install curl "required for OUI vendor lookups" || exit 1
 fi
 
-# python3 — required for mDNS, SSDP, HTTP title parsing
+# python3 - required for mDNS, SSDP, HTTP title parsing
 if ! command -v python3 &>/dev/null; then
   apt_install python3 "required for mDNS/SSDP/HTTP parsing" || exit 1
 fi
 
-# avahi-utils — optional, enables mDNS device identification
+# avahi-utils - optional, enables mDNS device identification
 if ! command -v avahi-browse &>/dev/null; then
-  echo -e "  ${DIM}avahi-utils not found — attempting install for mDNS support…${RESET}"
+  info "avahi-utils not found, installing it for mDNS support..."
   apt_install avahi-utils "mDNS device identification" \
-    || echo -e "  ${DIM}mDNS discovery will be skipped.${RESET}"
+    || warn "mDNS discovery will be skipped."
 fi
 
-# ── OUI vendor lookup ─────────────────────────────────────────────────────────
+# ---- OUI vendor lookup ---------------------------------------
 oui_lookup() {
   local MAC="$1" OUTFILE="$2" OUI
   OUI=$(echo "$MAC" | tr '[:lower:]' '[:upper:]' | tr -d ':' | cut -c1-6)
@@ -116,9 +169,10 @@ oui_lookup() {
     cat "$CACHE_FILE" > "$OUTFILE"; return
   fi
 
-  # Hit the API — only cache on success, never cache misses
+  # Hit the API - only cache on success, never cache misses
   local RESULT
-  RESULT=$(curl -sf --max-time 4 "https://api.macvendors.com/${MAC}" 2>/dev/null || echo "")
+  # Only the vendor prefix is sent, never the full MAC
+  RESULT=$(curl -sf --max-time 4 "https://api.macvendors.com/${OUI:0:2}:${OUI:2:2}:${OUI:4:2}" 2>/dev/null || echo "")
   if [[ -n "$RESULT" && "$RESULT" != *"Not Found"* && "$RESULT" != *"Too Many"* && "$RESULT" != *"errors"* ]]; then
     printf "%.22s" "$RESULT" | tee "$CACHE_FILE" > "$OUTFILE"
   else
@@ -126,7 +180,7 @@ oui_lookup() {
   fi
 }
 
-# ── Port scanner (pure bash /dev/tcp) ─────────────────────────────────────────
+# ---- Port scanner (pure bash /dev/tcp) -----------------------
 scan_ports() {
   local IP="$1" OUTFILE="$2"
   local OPEN=()
@@ -136,7 +190,8 @@ scan_ports() {
   echo "${OPEN[*]}" > "$OUTFILE"
 }
 
-# ── mDNS device info via avahi-browse (Linux/Raspberry Pi) ───────────────────
+# ---- mDNS device info ----------------------------------------
+# Via avahi-browse.
 query_mdns() {
   local OUTDIR="$1"
   # Check if avahi-browse is available
@@ -196,7 +251,8 @@ PYEOF
   rm -f "$MDNS_TMP" "$MDNS_PY"
 }
 
-# ── SSDP discovery — only use UPnP XML friendlyName, skip SERVER header ───────
+# ---- SSDP discovery ------------------------------------------
+# Only use UPnP XML friendlyName, skip SERVER header.
 query_ssdp() {
   local OUTDIR="$1"
   python3 -c "
@@ -282,7 +338,7 @@ def fetch_upnp(ip, url):
                     deduped.append(p); seen.append(p.lower())
             label = ' '.join(deduped).strip()
             # Clean up stray leading/trailing punctuation and whitespace
-            label = re.sub(r'^[\s\-–—()]+|[\s\-–—()]+$', '', label).strip()
+            label = re.sub(r'^[\s\-\u2013\u2014()]+|[\s\-\u2013\u2014()]+$', '', label).strip()
 
             if label:
                 path = os.path.join('${OUTDIR}', 'ssdp_' + ip)
@@ -295,7 +351,7 @@ for t in threads: t.join()
 " 2>/dev/null
 }
 
-# ── HTTP title scrape ─────────────────────────────────────────────────────────
+# ---- HTTP title scrape ---------------------------------------
 scrape_title() {
   local IP="$1" PORTS_FILE="$2" OUTFILE="$3"
   local PORTS_FOR_IP=""
@@ -312,7 +368,7 @@ scrape_title() {
       | python3 -c "
 import sys, re
 raw = sys.stdin.read()
-# Check HTTP status — skip 4xx/5xx
+# Check HTTP status - skip 4xx/5xx
 sm = re.search(r'__STATUS__:(\d+)', raw)
 if sm and sm.group(1).startswith(('4','5')): sys.exit(0)
 html = raw[:raw.rfind('__STATUS__')]
@@ -357,12 +413,10 @@ if m:
   [[ -n "$TITLE" ]] && echo "$TITLE" > "$OUTFILE"
 }
 
-# ── Header ────────────────────────────────────────────────────────────────────
-echo
-echo -e "  ${BOLD}${CYAN}NETWORK SCANNER${RESET}"
-echo -e "${CYAN}${DIVIDER}${RESET}"
+# ---- Header --------------------------------------------------
+section "NETWORK SCANNER V${SCRIPT_VERSION}"
 
-# ── Interface detection ───────────────────────────────────────────────────────
+# ---- Interface detection -------------------------------------
 [[ -z "$INTERFACE" ]] && INTERFACE=$(ip route show default 2>/dev/null | awk '/default/ {for(i=1;i<NF;i++) if($i=="dev") {print $(i+1); exit}}' | head -1)
 
 build_candidates() {
@@ -379,14 +433,14 @@ build_candidates() {
 prompt_interface() {
   build_candidates
   if [[ ${#CANDIDATES[@]} -eq 0 ]]; then
-    echo -e "  ${RED}Error:${RESET} No active network interfaces found." >&2
-    echo -e "${CYAN}${DIVIDER}${RESET}"; echo; exit 1
+    err "No active network interfaces found."
+    rule; echo; exit 1
   fi
-  echo -e "  ${BOLD}Available interfaces:${RESET}"
-  for i in "${!CANDIDATES[@]}"; do echo -e "    ${CYAN}$((i+1))${RESET}  ${CANDIDATES[$i]}"; done
+  echo -e "${BOLD}Available interfaces:${RESET}"
+  for i in "${!CANDIDATES[@]}"; do echo -e "${CYAN}$((i+1)))${RESET} ${CANDIDATES[$i]}"; done
   echo
   while true; do
-    printf "  Select interface [1-%d]: " "${#CANDIDATES[@]}"
+    printf "Select interface [1-%d]: " "${#CANDIDATES[@]}"
     read -r CHOICE </dev/tty
     if [[ "$CHOICE" =~ ^[0-9]+$ ]] && (( CHOICE >= 1 && CHOICE <= ${#CANDIDATES[@]} )); then
       local SELECTED="${CANDIDATES[$((CHOICE-1))]}"
@@ -394,39 +448,39 @@ prompt_interface() {
       [[ "$SELECTED" == *"[VPN tunnel]"* ]] && TUNNEL_SELECTED=true
       break
     fi
-    echo -e "  ${RED}Invalid choice.${RESET} Please enter a number between 1 and ${#CANDIDATES[@]}."
+    err "Invalid choice. Please enter a number between 1 and ${#CANDIDATES[@]}."
   done
   echo
 }
 
 TUNNEL_SELECTED=false
 if [[ -z "$INTERFACE" ]]; then
-  echo -e "  ${YELLOW}Could not auto-detect an interface.${RESET}"; echo; prompt_interface
+  warn "Could not auto-detect an interface."; echo; prompt_interface
 elif [[ "$INTERFACE" =~ ^(tun|tap|ppp|ipsec) ]]; then
-  echo -e "  ${YELLOW}Default route is through a VPN tunnel (${INTERFACE}).${RESET}"; echo; prompt_interface
+  warn "Default route is through a VPN tunnel (${INTERFACE})."; echo; prompt_interface
 fi
 
 LOCAL_IP=$(ip -4 addr show "$INTERFACE" 2>/dev/null | awk '/inet / {print $2}' | cut -d/ -f1 | head -1)
 if [[ -z "$LOCAL_IP" ]]; then
-  echo -e "  ${RED}Error:${RESET} Interface ${BOLD}$INTERFACE${RESET} has no IP address." >&2
-  echo -e "${CYAN}${DIVIDER}${RESET}"; echo; exit 1
+  err "Interface ${BOLD}$INTERFACE${RESET} has no IP address."
+  rule; echo; exit 1
 fi
 
 # Grab this machine's own MAC directly from the interface (ARP won't see it)
 LOCAL_MAC=$(ip link show "$INTERFACE" 2>/dev/null | awk '/link\/ether/ {print $2}' | head -1)
 
 if $TUNNEL_SELECTED && [[ -z "$MANUAL_SUBNET" ]]; then
-  echo -e "  ${YELLOW}VPN tunnel selected — cannot auto-detect remote subnet.${RESET}"; echo
+  warn "VPN tunnel selected - cannot auto-detect remote subnet."; echo
   while true; do
-    printf "  Enter remote subnet to scan (e.g. 10.1.0.0/24): "
+    printf "Enter remote subnet to scan (e.g. 10.1.0.0/24): "
     read -r MANUAL_SUBNET </dev/tty
     [[ "$MANUAL_SUBNET" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}/([0-9]|[1-2][0-9]|3[0-2])$ ]] && break
-    echo -e "  ${RED}Invalid format.${RESET} Please use CIDR notation, e.g. 10.1.0.0/24"
+    err "Invalid format. Please use CIDR notation, e.g. 10.1.0.0/24"
   done
   echo
 fi
 
-# ── Subnet calculation ────────────────────────────────────────────────────────
+# ---- Subnet calculation --------------------------------------
 ip_to_int() { local IFS=.; read -r a b c d <<< "$1"; echo $(( (a<<24)+(b<<16)+(c<<8)+d )); }
 int_to_ip()  { echo "$(( ($1>>24)&255 )).$(( ($1>>16)&255 )).$(( ($1>>8)&255 )).$(( $1&255 ))"; }
 mask_to_prefix() {
@@ -438,7 +492,9 @@ if [[ -n "$MANUAL_SUBNET" ]]; then
   NET_ADDR="${MANUAL_SUBNET%/*}"; PREFIX="${MANUAL_SUBNET#*/}"
   MASK_BITS=0
   for (( b=0; b<PREFIX; b++ )); do (( MASK_BITS = (MASK_BITS >> 1) | (1<<31) )); done
-  MASK_INT=$MASK_BITS; NET_INT=$(ip_to_int "$NET_ADDR")
+  MASK_INT=$MASK_BITS
+  NET_INT=$(( $(ip_to_int "$NET_ADDR") & MASK_INT ))     # 10.1.0.5/24 means 10.1.0.0/24
+  NET_ADDR=$(int_to_ip "$NET_INT")
 else
   # Linux ip addr returns CIDR notation directly (e.g. 192.168.1.5/24)
   IFACE_CIDR=$(ip -4 addr show "$INTERFACE" 2>/dev/null | awk '/inet / {print $2}' | head -1)
@@ -461,17 +517,17 @@ TOTAL=${#ALL_IPS[@]}
 
 GW=$(ip route show default 2>/dev/null | awk '/default/ {for(i=1;i<NF;i++) if($i=="via") {print $(i+1); exit}}')
 
-echo -e "  ${BOLD}Interface:${RESET}  ${CYAN}${INTERFACE}${RESET}"
-echo -e "  ${BOLD}Local IP:${RESET}   ${CYAN}${LOCAL_IP}${RESET}"
-echo -e "  ${BOLD}Gateway:${RESET}    ${CYAN}${GW:-unknown}${RESET}"
-echo -e "  ${BOLD}Scanning:${RESET}   ${CYAN}${SUBNET}${RESET}"
-echo -e "  ${BOLD}Ports:${RESET}      ${CYAN}${SCAN_PORTS[*]}${RESET}"
-echo -e "  ${BOLD}Engine:${RESET}     ${CYAN}ping + ARP + /dev/tcp${RESET}"
-echo -e "  ${BOLD}Timeout:${RESET}    ${TIMEOUT}s per host"
-echo -e "${CYAN}${DIVIDER}${RESET}"
+echo -e "${BOLD}Interface:${RESET}  ${CYAN}${INTERFACE}${RESET}"
+echo -e "${BOLD}Local IP:${RESET}   ${CYAN}${LOCAL_IP}${RESET}"
+echo -e "${BOLD}Gateway:${RESET}    ${CYAN}${GW:-unknown}${RESET}"
+echo -e "${BOLD}Scanning:${RESET}   ${CYAN}${SUBNET}${RESET}"
+echo -e "${BOLD}Ports:${RESET}      ${CYAN}${SCAN_PORTS[*]}${RESET}"
+echo -e "${BOLD}Engine:${RESET}     ${CYAN}ping + ARP + /dev/tcp${RESET}"
+echo -e "${BOLD}Timeout:${RESET}    ${TIMEOUT}s per host"
+rule
 
 TMPDIR_SCAN=$(mktemp -d)
-trap 'rm -rf "$TMPDIR_SCAN"; echo -e "\n  ${YELLOW}Scan interrupted.${RESET}\n"; exit 130' INT TERM
+trap 'rm -rf "$TMPDIR_SCAN"; echo; echo; warn "Scan interrupted."; echo; exit 130' INT TERM
 
 # Pre-populate our own MAC so the vendor/OUI phases don't leave the local host blank
 if [[ -n "$LOCAL_MAC" && -n "$LOCAL_IP" ]]; then
@@ -482,9 +538,10 @@ fi
 ALIVE_IPS=()
 TOTAL_FOUND=0
 
-# ── Default path: ping + ARP + /dev/tcp + HTTP title ───────────────────────
+# ---- Scan ----------------------------------------------------
+# ping + ARP + /dev/tcp + HTTP title
 
-  echo -ne "  ${DIM}Phase 1/7 — Ping sweep:${RESET}   ${CYAN}0${RESET}/${TOTAL} probed  ${GREEN}0${RESET} alive\r"
+  echo -ne "${DIM}Phase 1/7 - Ping sweep:${RESET}   ${CYAN}0${RESET}/${TOTAL} probed  ${GREEN}0${RESET} alive\r"
   IDX=0
   for IP in "${ALL_IPS[@]}"; do
     (( IDX++ ))
@@ -494,14 +551,14 @@ TOTAL_FOUND=0
   while true; do
     DONE=$(ls "${TMPDIR_SCAN}"/*.done 2>/dev/null | wc -l | tr -d ' ')
     FOUND=$(ls "${TMPDIR_SCAN}"/*.hit  2>/dev/null | wc -l | tr -d ' ')
-    echo -ne "  ${DIM}Phase 1/7 — Ping sweep:${RESET}   ${CYAN}${DONE}${RESET}/${TOTAL} probed  ${GREEN}${FOUND}${RESET} alive\r"
+    echo -ne "${DIM}Phase 1/7 - Ping sweep:${RESET}   ${CYAN}${DONE}${RESET}/${TOTAL} probed  ${GREEN}${FOUND}${RESET} alive\r"
     [[ "$DONE" -ge "$TOTAL" ]] && break; sleep 0.2
   done
   FOUND=$(ls "${TMPDIR_SCAN}"/*.hit 2>/dev/null | wc -l | tr -d ' ')
-  echo -e "  ${DIM}Phase 1/7 — Ping sweep:${RESET}   ${CYAN}${TOTAL}${RESET}/${TOTAL} probed  ${GREEN}${FOUND}${RESET} alive ✓"
+  echo -e "${DIM}Phase 1/7 - Ping sweep:${RESET}   ${CYAN}${TOTAL}${RESET}/${TOTAL} probed  ${GREEN}${FOUND}${RESET} alive ✓"
   for hit in "${TMPDIR_SCAN}"/*.hit; do [[ -f "$hit" ]] && ALIVE_IPS+=("$(cat "$hit")"); done
 
-  echo -ne "  ${DIM}Phase 2/7 — ARP cache:${RESET}    checking…\r"
+  echo -ne "${DIM}Phase 2/7 - ARP cache:${RESET}    checking...\r"
   ARP_IPS=$(ip neigh show 2>/dev/null | awk '$NF !~ /FAILED|INCOMPLETE/ {print $1}' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$')
   ARP_NEW=0
   for IP in $ARP_IPS; do
@@ -511,12 +568,12 @@ TOTAL_FOUND=0
     (( IP_INT <= NET_INT || IP_INT >= BCAST_INT )) && continue
     [[ ! " ${ALIVE_IPS[*]} " =~ " ${IP} " ]] && { ALIVE_IPS+=("$IP"); (( ARP_NEW++ )); }
   done
-  echo -e "  ${DIM}Phase 2/7 — ARP cache:${RESET}    ${GREEN}+${ARP_NEW}${RESET} additional device(s) found ✓"
+  echo -e "${DIM}Phase 2/7 - ARP cache:${RESET}    ${GREEN}+${ARP_NEW}${RESET} additional device(s) found ✓"
 
   IFS=$'\n' ALIVE_IPS=($(printf '%s\n' "${ALIVE_IPS[@]}" | sort -t. -k1,1n -k2,2n -k3,3n -k4,4n)); unset IFS
   TOTAL_FOUND=${#ALIVE_IPS[@]}
 
-  echo -ne "  ${DIM}Phase 3/7 — Hostnames:${RESET}    resolving ${TOTAL_FOUND} host(s)…\r"
+  echo -ne "${DIM}Phase 3/7 - Hostnames:${RESET}    resolving ${TOTAL_FOUND} host(s)...\r"
   for IP in "${ALIVE_IPS[@]}"; do
     ( NAME=$(getent hosts "$IP" 2>/dev/null | awk '{print $2}' | head -1)
       [[ -z "$NAME" ]] && NAME=$(python3 -c "
@@ -525,9 +582,9 @@ try: socket.setdefaulttimeout(2); print(socket.gethostbyaddr('$IP')[0])
 except: sys.exit(1)" 2>/dev/null || true)
       echo "${NAME}" > "${TMPDIR_SCAN}/host_${IP}" ) &
   done; wait
-  echo -e "  ${DIM}Phase 3/7 — Hostnames:${RESET}    done ✓                              "
+  echo -e "${DIM}Phase 3/7 - Hostnames:${RESET}    done ✓                              "
 
-  echo -ne "  ${DIM}Phase 4/7 — Vendors:${RESET}      looking up OUI prefixes…\r"
+  echo -ne "${DIM}Phase 4/7 - Vendors:${RESET}      looking up OUI prefixes...\r"
   SEEN_OUIS=()
   for IP in "${ALIVE_IPS[@]}"; do
     [[ "${IP##*.}" == "255" ]] && continue
@@ -538,7 +595,7 @@ except: sys.exit(1)" 2>/dev/null || true)
     OUI=$(echo "$MAC" | tr '[:lower:]' '[:upper:]' | tr -d ':' | cut -c1-6)
     printf '%s\n%s\n' "$OUI" "$MAC" > "${TMPDIR_SCAN}/mac_${IP}"
     DUPE=false
-    for s in "${SEEN_OUIS[@]}"; do [[ "$s" == "$OUI" ]] && DUPE=true && break; done
+    for s in "${SEEN_OUIS[@]}"; do [[ "${s%%:*}" == "$OUI" ]] && DUPE=true && break; done
     $DUPE || SEEN_OUIS+=("$OUI:$MAC")
   done
 
@@ -548,28 +605,28 @@ except: sys.exit(1)" 2>/dev/null || true)
     (( FORCE_IDX++ ))
     OUI_CACHE="${HOME}/.cache/netscan/oui_${FOUI}"
     if [[ -f "$OUI_CACHE" && -s "$OUI_CACHE" ]]; then
-      # Already cached — copy to scan dir, no API call
+      # Already cached - copy to scan dir, no API call
       if $VERBOSE; then
-        echo -e "  ${DIM}Phase 4/7 — Vendors:${RESET}      ${CYAN}${FORCE_IDX}${RESET}/${FORCE_TOTAL} ${DIM}${FOUI} cached${RESET}          "
+        echo -e "${DIM}Phase 4/7 - Vendors:${RESET}      ${CYAN}${FORCE_IDX}${RESET}/${FORCE_TOTAL} ${DIM}${FOUI} cached${RESET}          "
       else
-        echo -ne "  ${DIM}Phase 4/7 — Vendors:${RESET}      ${CYAN}${FORCE_IDX}${RESET}/${FORCE_TOTAL} vendors…               \r"
+        echo -ne "${DIM}Phase 4/7 - Vendors:${RESET}      ${CYAN}${FORCE_IDX}${RESET}/${FORCE_TOTAL} vendors...               \r"
       fi
       cp "$OUI_CACHE" "${TMPDIR_SCAN}/oui_${FOUI}"
     else
-      # Uncached or empty — hit the API
+      # Uncached or empty - hit the API
       if $VERBOSE; then
-        echo -e "  ${DIM}Phase 4/7 — Vendors:${RESET}      ${CYAN}${FORCE_IDX}${RESET}/${FORCE_TOTAL} ${YELLOW}${FOUI} looking up…${RESET}     "
+        echo -e "${DIM}Phase 4/7 - Vendors:${RESET}      ${CYAN}${FORCE_IDX}${RESET}/${FORCE_TOTAL} ${YELLOW}${FOUI} looking up...${RESET}     "
       else
-        echo -ne "  ${DIM}Phase 4/7 — Vendors:${RESET}      ${CYAN}${FORCE_IDX}${RESET}/${FORCE_TOTAL} looking up…            \r"
+        echo -ne "${DIM}Phase 4/7 - Vendors:${RESET}      ${CYAN}${FORCE_IDX}${RESET}/${FORCE_TOTAL} looking up...            \r"
       fi
       oui_lookup "$FMAC" "${TMPDIR_SCAN}/oui_${FOUI}"
       sleep 1.5
     fi
   done
-  echo -e "  ${DIM}Phase 4/7 — Vendors:${RESET}      ${#SEEN_OUIS[@]} unique OUI(s) resolved ✓        "
+  echo -e "${DIM}Phase 4/7 - Vendors:${RESET}      ${#SEEN_OUIS[@]} unique OUI(s) resolved ✓        "
 
   # Phase 5: port scan + mDNS + SSDP all in parallel (all are time-bounded)
-  echo -ne "  ${DIM}Phase 5/7 — Port scan + mDNS + SSDP:${RESET}  running…\r"
+  echo -ne "${DIM}Phase 5/7 - Port scan + mDNS + SSDP:${RESET}  running...\r"
   for IP in "${ALIVE_IPS[@]}"; do
     [[ "${IP##*.}" == "255" ]] && continue
     ( scan_ports "$IP" "${TMPDIR_SCAN}/ports_${IP}" ) &
@@ -580,22 +637,22 @@ except: sys.exit(1)" 2>/dev/null || true)
   HOSTS_WITH_PORTS=$(grep -rl '[0-9]' "${TMPDIR_SCAN}"/ports_* 2>/dev/null | wc -l | tr -d ' ')
   MDNS_COUNT=$(ls "${TMPDIR_SCAN}"/mdns_* 2>/dev/null | wc -l | tr -d ' ')
   SSDP_COUNT=$(ls "${TMPDIR_SCAN}"/ssdp_* 2>/dev/null | wc -l | tr -d ' ')
-  echo -e "  ${DIM}Phase 5/7 — Port scan + mDNS + SSDP:${RESET}  done ✓  (${HOSTS_WITH_PORTS} ports · ${MDNS_COUNT} mDNS · ${SSDP_COUNT} SSDP)"
+  echo -e "${DIM}Phase 5/7 - Port scan + mDNS + SSDP:${RESET}  done ✓  (${HOSTS_WITH_PORTS} ports · ${MDNS_COUNT} mDNS · ${SSDP_COUNT} SSDP)"
 
   # Phase 6: HTTP title scrape
-  echo -ne "  ${DIM}Phase 6/7 — HTTP titles:${RESET}   scraping web interfaces…\r"
+  echo -ne "${DIM}Phase 6/7 - HTTP titles:${RESET}   scraping web interfaces...\r"
   for IP in "${ALIVE_IPS[@]}"; do
     ( scrape_title "$IP" "${TMPDIR_SCAN}/ports_${IP}" "${TMPDIR_SCAN}/httptitle_${IP}" ) &
   done; wait
   HTTP_COUNT=$(ls "${TMPDIR_SCAN}"/httptitle_* 2>/dev/null | wc -l | tr -d ' ')
-  echo -e "  ${DIM}Phase 6/7 — HTTP titles:${RESET}   done ✓  (${HTTP_COUNT} title(s) found)              "
+  echo -e "${DIM}Phase 6/7 - HTTP titles:${RESET}   done ✓  (${HTTP_COUNT} title(s) found)              "
 
-  # Phase 7: Merge device identity — priority: mDNS > SSDP > HTTP title
+  # Phase 7: Merge device identity - priority: mDNS > SSDP > HTTP title
   # Results are persisted to ~/.cache/netscan/devices/ keyed by MAC address
   # (not IP) so cache is valid across different networks using the same subnet.
   DEVICE_CACHE_DIR="$HOME/.cache/netscan/devices"
   mkdir -p "$DEVICE_CACHE_DIR"
-  echo -ne "  ${DIM}Phase 7/7 — Device identity:${RESET}  merging…\r"
+  echo -ne "${DIM}Phase 7/7 - Device identity:${RESET}  merging...\r"
   for IP in "${ALIVE_IPS[@]}"; do
     WINNER=""
     if [[ -f "${TMPDIR_SCAN}/mdns_${IP}" ]]; then
@@ -605,12 +662,16 @@ except: sys.exit(1)" 2>/dev/null || true)
     elif [[ -f "${TMPDIR_SCAN}/httptitle_${IP}" ]]; then
       WINNER=$(cat "${TMPDIR_SCAN}/httptitle_${IP}")
     fi
-    # Key cache by MAC, not IP — IPs change between networks
+    # Key cache by MAC, not IP - IPs change between networks
     DEV_MAC=""
     [[ -f "${TMPDIR_SCAN}/mac_${IP}" ]] && DEV_MAC=$(sed -n '2p' "${TMPDIR_SCAN}/mac_${IP}" | tr ':' '-')
-    [[ -z "$DEV_MAC" || "$DEV_MAC" == "-" ]] && continue  # no MAC = tunnel/remote host, skip cache
+    if [[ -z "$DEV_MAC" || "$DEV_MAC" == "-" ]]; then
+      # No MAC = tunnel/remote host: show this scan's result, skip the cache
+      [[ -n "$WINNER" ]] && echo "$WINNER" > "${TMPDIR_SCAN}/device_${IP}"
+      continue
+    fi
     CACHE_FILE="${DEVICE_CACHE_DIR}/device_${DEV_MAC}"
-    # Compare with cached value — only overwrite if new result is longer/better
+    # Compare with cached value - only overwrite if new result is longer/better
     CACHED_DEVICE=""
     [[ -f "$CACHE_FILE" ]] && CACHED_DEVICE=$(cat "$CACHE_FILE")
     if [[ -n "$WINNER" ]]; then
@@ -619,27 +680,27 @@ except: sys.exit(1)" 2>/dev/null || true)
         echo "$WINNER" > "$CACHE_FILE"
         echo "$WINNER" > "${TMPDIR_SCAN}/device_${IP}"
       else
-        # Cached value is better — use it but don't overwrite cache
+        # Cached value is better - use it but don't overwrite cache
         echo "$CACHED_DEVICE" > "${TMPDIR_SCAN}/device_${IP}"
       fi
     elif [[ -n "$CACHED_DEVICE" ]]; then
-      # Nothing found this scan — fall back to last known identity
+      # Nothing found this scan - fall back to last known identity
       echo "$CACHED_DEVICE" > "${TMPDIR_SCAN}/device_${IP}"
     fi
   done
   DEVICE_COUNT=$(ls "${TMPDIR_SCAN}"/device_* 2>/dev/null | wc -l | tr -d ' ')
-  echo -e "  ${DIM}Phase 7/7 — Device identity:${RESET}  done ✓  (${DEVICE_COUNT} device(s) identified)        "
+  echo -e "${DIM}Phase 7/7 - Device identity:${RESET}  done ✓  (${DEVICE_COUNT} device(s) identified)        "
 
-# ── Results table ─────────────────────────────────────────────────────────────
+# ---- Results table -------------------------------------------
 echo
-echo -e "${CYAN}${DIVIDER}${RESET}"
+rule
 
 if [[ $TOTAL_FOUND -eq 0 ]]; then
-  echo -e "  ${YELLOW}No devices found on ${SUBNET}.${RESET}"
-  echo -e "${CYAN}${DIVIDER}${RESET}"; echo; rm -rf "$TMPDIR_SCAN"; exit 0
+  warn "No devices found on ${SUBNET}."
+  rule; echo; rm -rf "$TMPDIR_SCAN"; exit 0
 fi
 
-printf "${GREEN}  ${RESET}${BOLD}${BLUE}%-16s${RESET}  ${BOLD}${PURPLE}%-19s${RESET}  ${BOLD}${YELLOW}%-18s${RESET}  ${BOLD}%-20s${RESET}  ${BOLD}%-22s${RESET}  ${BOLD}%s${RESET}\n" \
+printf "${GREEN}  ${RESET}${BOLD}${CYAN}%-16s${RESET}  ${BOLD}${PURPLE}%-17s${RESET}  ${BOLD}${YELLOW}%-18s${RESET}  ${BOLD}%-20s${RESET}  ${BOLD}%-22s${RESET}  ${BOLD}%s${RESET}\n" \
     "IP ADDRESS" "MAC ADDRESS" "VENDOR" "HOSTNAME" "OPEN PORTS" "DEVICE"
 echo
 
@@ -667,12 +728,12 @@ for IP in "${ALIVE_IPS[@]}"; do
   [[ "$IP" == "$LOCAL_IP" ]] && PREFIX="${RED}▶ ${RESET}" || PREFIX="  "
 
   IP_PAD=$(printf   "%-16s" "$IP")
-  MAC_PAD=$(printf  "%-19s" "${MAC:-—}")
+  MAC_PAD=$(printf  "%-17s" "${MAC:--}")
   VND_PAD=$(printf  "%-18s" "${VENDOR:0:18}")
   HOST_PAD=$(printf "%-20s" "${HOSTNAME:0:20}")
   PORT_PAD=$(printf "%-16s" "$PORTS")
 
-  C_IP="${BLUE}${IP_PAD}${RESET}"
+  C_IP="${CYAN}${IP_PAD}${RESET}"
   C_MAC="${PURPLE}${MAC_PAD}${RESET}"
   [[ -n "$VENDOR"   ]] && C_VND="${YELLOW}${VND_PAD}${RESET}" || C_VND="${DIM}${VND_PAD}${RESET}"
   [[ -n "$HOSTNAME" ]] && C_HOST="${HOST_PAD}"                 || C_HOST="${DIM}${HOST_PAD}${RESET}"
@@ -694,15 +755,15 @@ done
 
 echo
 echo
-echo -e "  ${GREEN}✓ Scan complete — ${BOLD}${TOTAL_FOUND}${RESET}${GREEN} device(s) on ${SUBNET}${RESET}"
+ok "${GREEN}Scan complete: ${TOTAL_FOUND} device(s) on ${SUBNET}${RESET}"
 
 if $VERBOSE; then
   echo
-  echo -e "  ${DIM}Methods: ICMP ping sweep · ARP/neighbour cache · reverse DNS · OUI table + macvendors.com · /dev/tcp · HTTP title scrape${RESET}"
-  echo -e "  ${DIM}Ports scanned: ${SCAN_PORTS[*]}${RESET}"
+  echo -e "${DIM}Methods: ICMP ping sweep · ARP/neighbour cache · reverse DNS · macvendors.com (OUI only) · /dev/tcp · HTTP title scrape${RESET}"
+  echo -e "${DIM}Ports scanned: ${SCAN_PORTS[*]}${RESET}"
 fi
 
-echo -e "${CYAN}${DIVIDER}${RESET}"
+rule
 echo
 
 rm -rf "$TMPDIR_SCAN"

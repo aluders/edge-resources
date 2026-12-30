@@ -1,73 +1,95 @@
 #!/usr/bin/env bash
-# =============================================================================
-#  kuma.sh  —  Kuma Script  v2.5
-# =============================================================================
-#  All-in-one manager for Uptime Kuma. Detects Docker, Compose, or PM2,
-#  or installs a fresh Docker instance on a new VM. Config and backups
-#  live next to this script.
+# ==============================================================
+# kuma-setup.sh - Uptime Kuma install, backup and update manager
+# Edge Integrated - Edge Tools
 #
-#  Usage:
-#    sudo ./kuma.sh --install             Fresh Docker install (prompts for v1 or v2)
-#    sudo ./kuma.sh --status              Show install, app version, ports, backups
-#    sudo ./kuma.sh --start               Start Uptime Kuma
-#    sudo ./kuma.sh --stop                Stop Uptime Kuma
-#    sudo ./kuma.sh --restart             Restart Uptime Kuma
-#         ./kuma.sh --logs                Follow container / PM2 logs
-#    sudo ./kuma.sh --backup              Consistent backup (brief stop)
-#    sudo ./kuma.sh --backup-hot          Live backup (service stays up)
-#         ./kuma.sh --list-backups        List backup archives
-#    sudo ./kuma.sh --restore <file>      Restore a .tar.gz data backup
-#    sudo ./kuma.sh --prune-backups       Delete archives older than KEEP days
-#    sudo ./kuma.sh --update              Same-major update (v1 stays v1, skip if current)
-#    sudo ./kuma.sh --update-to-v2        Backup, then migrate image :1 → :2
-#    sudo ./kuma.sh --detect              Print detected paths / image
-#    sudo ./kuma.sh --config              Write / re-write ./kuma.conf
-#    sudo ./kuma.sh --cron-install        Daily backup cron (03:15)
-#    sudo ./kuma.sh --cron-remove         Remove the cron job
-#         ./kuma.sh --reset-password-help Official password-reset hints
-#         ./kuma.sh --help                Show this help
+# Usage:
+#   sudo ./kuma-setup.sh <option>
+#   sudo ./kuma-setup.sh --install
+#   sudo ./kuma-setup.sh --backup
 #
-#  Files (beside this script):
-#    ./kuma.sh            This manager
-#    ./kuma.conf          Written by --config / --install
-#    ./kuma-backups/      Data-volume archives
+# Options:
+#   --install              Fresh Docker install (prompts for v1 or
+#                          v2)
+#   --status               Show install, app version, ports,
+#                          backups
+#   --start                Start Uptime Kuma
+#   --stop                 Stop Uptime Kuma
+#   --restart              Restart Uptime Kuma
+#   --logs                 Follow container / PM2 logs (no sudo)
+#   --backup               Consistent backup (brief stop)
+#   --backup-hot           Live backup (service stays up)
+#   --list-backups         List backup archives (no sudo)
+#   --restore <file>       Restore a .tar.gz data backup
+#   --prune-backups        Delete archives older than KEEP days
+#   --update               Same-major update (v1 stays v1, skip if
+#                          current)
+#   --update-to-v2         Backup, then migrate image :1 -> :2
+#   --detect               Print detected paths / image
+#   --config               Write / re-write ./kuma.conf
+#   --cron-install         Daily backup cron (03:15)
+#   --cron-remove          Remove the cron job
+#   --reset-password-help  Official password-reset hints
+#   --help                 Show help
 #
-#  --install defaults:
-#    Line             2          (louislam/uptime-kuma:2)
-#    Host port        3001
-#    Container name   uptime-kuma
-#    Volume name      uptime-kuma
-#    Restart policy   always
-# =============================================================================
-#  Version history:
-#    2.5  — --install for a fresh VM (Docker + official container)
-#    2.4  — Config file lives next to the script (kuma.conf)
-#    2.3  — Ignore stale /var/backups path; backups stay beside the script
-#    2.2  — Backups default next to the script (e.g. /root/kuma-backups)
-#    2.1  — --update compares digests; skip recreate if already current
-#    2.0  — Flag-style CLI, v1/v2 awareness, prompted major upgrades
-#    1.1  — Auto-detect Docker volume + compose/PM2
-#    1.0  — Initial release
-# =============================================================================
-#  Dependencies:
-#    - docker          Required for the Docker install path (this host)
-#    - alpine image    Pulled on first backup to pack named volumes
-#    - pm2 / npm / git Only if using a native (non-Docker) install
+# Notes:
+#   All-in-one manager for Uptime Kuma. Detects Docker, Compose,
+#   or PM2, or installs a fresh Docker instance on a new VM.
 #
-#  Data that is backed up:
-#    Everything under /app/data  (kuma.db, uploads, screenshots)
-#    In-app JSON export is deprecated; the data directory is the real backup.
-# =============================================================================
-#  NOTE — v1 vs v2:
-#    :latest and :1 are the v1 line.  :2 is a different major and runs a
-#    one-time database migration on first start.  --update never crosses
-#    majors.  --update-to-v2 does, after a backup and an explicit YES.
-#    Wiki: https://github.com/louislam/uptime-kuma/wiki/Migration-From-v1-To-v2
-# =============================================================================
+#   Files beside this script:
+#
+#     kuma.conf          Written by --config / --install
+#     kuma-backups/      Data-volume archives
+#
+#   --install defaults:
+#
+#     Line             2 (louislam/uptime-kuma:2)
+#     Host port        3001
+#     Container name   uptime-kuma
+#     Volume name      uptime-kuma
+#     Restart policy   always
+#
+#   Needs docker for the Docker install path. The alpine image is
+#   pulled on first backup to pack named volumes. pm2, npm and git
+#   are only used for a native (non-Docker) install.
+#
+#   A backup holds everything under /app/data (kuma.db, uploads,
+#   screenshots). In-app JSON export is deprecated; the data
+#   directory is the real backup.
+#
+#   v1 vs v2: :latest and :1 are the v1 line. :2 is a different
+#   major and runs a one-time database migration on first start.
+#   --update never crosses majors. --update-to-v2 does, after a
+#   backup and an explicit YES.
+#
+#     https://github.com/louislam/uptime-kuma/wiki/Migration-From-v1-To-v2
+#
+# Changelog:
+#   2.6 - House style: standard header, DarkCyan bars with a Cyan
+#         title, [+]/[*]/[!]/[x] messages. --install no longer
+#         ends when you type an answer. A failed backup starts
+#         Kuma again instead of leaving it stopped. --restore
+#         can't delete the archive it is restoring, and checks
+#         that it is readable before wiping data. Compose installs
+#         work after --config. --cron-install creates the log
+#         folder. --update refuses an image it can't identify
+#   2.5 - --install for a fresh VM (Docker + official container)
+#   2.4 - Config file lives next to the script (kuma.conf)
+#   2.3 - Ignore stale /var/backups path; backups stay beside the
+#         script
+#   2.2 - Backups default next to the script (e.g.
+#         /root/kuma-backups)
+#   2.1 - --update compares digests; skip recreate if already
+#         current
+#   2.0 - Flag-style CLI, v1/v2 awareness, prompted major upgrades
+#   1.1 - Auto-detect Docker volume + compose/PM2
+#   1.0 - Initial release
+# ==============================================================
 
 set -euo pipefail
 
-VERSION="2.5"
+# ---- CONFIG --------------------------------------------------
+SCRIPT_VERSION="2.6"
 SCRIPT_NAME="$(basename "$0")"
 SCRIPT_PATH="$(readlink -f "$0" 2>/dev/null || echo "$0")"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -99,17 +121,32 @@ DATA_SRC=""
 DATA_HOST_PATH=""
 RUNNING_IMAGE=""
 RUNNING_MAJOR=""              # 1 | 2 | unknown
+# --------------------------------------------------------------
 
-RED='\033[0;31m';  GREEN='\033[0;32m';  YELLOW='\033[1;33m'
-BLUE='\033[0;34m'; CYAN='\033[0;36m';   BOLD='\033[1m';  NC='\033[0m'
+# ---- Output --------------------------------------------------
+RESET=$'\033[0m'; BOLD=$'\033[1m'; DIM=$'\033[2m'
+CYAN=$'\033[0;96m'; GREEN=$'\033[0;32m'; YELLOW=$'\033[1;33m'; RED=$'\033[0;31m'
+DARKCYAN=$'\033[38;5;32m'   # fixed color; some themes make cyan and bright cyan identical
 
-info()   { echo -e "${CYAN}[INFO]${NC}  $*"; }
-ok()     { echo -e "${GREEN}[ OK ]${NC}  $*"; }
-warn()   { echo -e "${YELLOW}[WARN]${NC}  $*"; }
-error()  { echo -e "${RED}[ERR ]${NC}  $*" >&2; }
-header() { echo -e "\n${BOLD}${BLUE}── $* ──────────────────────────────────────${NC}"; }
-die()    { error "$*"; exit 1; }
+ok()   { echo "${GREEN}[+]${RESET} $*"; }
+info() { echo "${CYAN}[*]${RESET} $*"; }
+warn() { echo "${YELLOW}[!]${RESET} $*"; }
+err()  { echo "${RED}[x]${RESET} $*" >&2; }
+die()  { err "$*"; exit 1; }
 
+rule() { echo "${DARKCYAN}------------------------------------------------------------${RESET}"; }
+section() {
+  local BAR="============================================================"
+  echo
+  echo "${DARKCYAN}${BAR}${RESET}"
+  echo "${CYAN}$1${RESET}"
+  echo "${DARKCYAN}${BAR}${RESET}"
+}
+
+# Heading for a step or a block of output
+header() { echo; echo "${CYAN}$*${RESET}"; rule; }
+
+# ---- Helpers -------------------------------------------------
 require_root() {
     [[ $EUID -eq 0 ]] || die "Run as root:  sudo $0 ${1:-}"
 }
@@ -119,14 +156,12 @@ have() { command -v "$1" >/dev/null 2>&1; }
 confirm_yes() {
     local prompt="${1:-Type YES to continue}"
     local reply
-    echo -en "  ${YELLOW}${prompt}:${NC} "
+    echo -en "${YELLOW}${prompt}:${RESET} "
     read -r reply || reply=""
     [[ "$reply" == "YES" ]]
 }
 
-# =============================================================================
-#  CONFIG
-# =============================================================================
+# ---- Config --------------------------------------------------
 load_config() {
     [[ -f "$CONFIG_FILE" ]] || return 0
     # shellcheck disable=SC1090
@@ -138,10 +173,10 @@ load_config() {
 write_config_file() {
     header "Writing configuration"
     cat > "$CONFIG_FILE" <<CONF
-# =============================================================================
-#  Uptime Kuma — kuma.sh configuration
+# ==============================================================
+#  Uptime Kuma - kuma-setup.sh configuration
 #  Edit this file then re-run:  sudo ${SCRIPT_NAME} --status
-# =============================================================================
+# ==============================================================
 FORCE_MODE="${MODE}"
 KUMA_CONTAINER="${KUMA_CONTAINER}"
 KUMA_IMAGE="${KUMA_IMAGE}"
@@ -156,12 +191,10 @@ BACKUP_PREFIX="${BACKUP_PREFIX}"
 DOCKER_RESTART_POLICY="${DOCKER_RESTART_POLICY}"
 CONF
     chmod 644 "$CONFIG_FILE"
-    ok "Config written → ${CONFIG_FILE}"
+    ok "Config written -> ${CONFIG_FILE}"
 }
 
-# =============================================================================
-#  DETECTION
-# =============================================================================
+# ---- Detection -----------------------------------------------
 compose_bin() {
     if have docker && docker compose version >/dev/null 2>&1; then
         COMPOSE_CMD=(docker compose)
@@ -214,7 +247,7 @@ image_major() {
         *:2|:2-*|*/uptime-kuma:2*) echo 2 ;;
         *:1|:1-*|*:latest|*/uptime-kuma:1*|*/uptime-kuma:latest) echo 1 ;;
         *)
-            # bare name with no tag → Docker default latest = v1
+            # bare name with no tag -> Docker default latest = v1
             if [[ "$img" == *":"* ]]; then
                 echo unknown
             else
@@ -242,6 +275,9 @@ detect_running_image() {
 detect_mode() {
     if [[ -n "$FORCE_MODE" ]]; then
         MODE="$FORCE_MODE"
+        if [[ "$MODE" == "compose" ]]; then
+            compose_bin || die "Docker Compose is not installed"
+        fi
         detect_running_image
         return
     fi
@@ -365,16 +401,16 @@ container_image_id() {
     docker inspect -f '{{.Image}}' "$KUMA_CONTAINER" 2>/dev/null || true
 }
 
-# =============================================================================
-#  FRESH INSTALL
-# =============================================================================
+# ---- Fresh install -------------------------------------------
 prompt_value() {
     local label="$1" default="$2"
-    local ps="  ${label}"
-    [[ -n "$default" ]] && ps+=" [${CYAN}${default}${NC}]"
+    local ps="${label}"
+    [[ -n "$default" ]] && ps+=" [${CYAN}${default}${RESET}]"
     echo -en "${ps}: "
     read -r REPLY || REPLY=""
-    [[ -z "$REPLY" ]] && REPLY="$default"
+    # An if, not &&: a false last test makes the function fail, and set -e
+    # then ends the script
+    if [[ -z "$REPLY" ]]; then REPLY="$default"; fi
 }
 
 ensure_docker() {
@@ -384,7 +420,7 @@ ensure_docker() {
         return 0
     fi
     if have docker; then
-        info "Docker binary present but daemon not running — starting it"
+        info "Docker binary present but daemon not running - starting it"
         systemctl enable --now docker 2>/dev/null || service docker start 2>/dev/null || true
         docker info >/dev/null 2>&1 && { ok "Docker daemon is up"; return 0; }
     fi
@@ -405,11 +441,7 @@ cmd_install() {
     require_root --install
     detect_mode
 
-    echo
-    echo -e "${BOLD}${BLUE}╔══════════════════════════════════════════════╗${NC}"
-    echo -e "${BOLD}${BLUE}║   Kuma Script — fresh install                ║${NC}"
-    echo -e "${BOLD}${BLUE}╚══════════════════════════════════════════════╝${NC}"
-    echo
+    section "KUMA SETUP: FRESH INSTALL V${SCRIPT_VERSION}"
 
     if [[ -n "$MODE" ]] && docker inspect "$KUMA_CONTAINER" >/dev/null 2>&1; then
         warn "Container '${KUMA_CONTAINER}' already exists."
@@ -420,8 +452,8 @@ cmd_install() {
     ensure_docker
 
     header "Install options"
-    echo -e "  Fresh installs should use ${BOLD}v2${NC} (${CYAN}louislam/uptime-kuma:2${NC})."
-    echo -e "  Use v1 only if you need to match an existing v1 backup."
+    echo "Fresh installs should use ${BOLD}v2${RESET} (${CYAN}louislam/uptime-kuma:2${RESET})."
+    echo "Use v1 only if you need to match an existing v1 backup."
     echo
     prompt_value "Line  (1 or 2)" "2"
     local line="$REPLY"
@@ -440,10 +472,10 @@ cmd_install() {
     DOCKER_RESTART_POLICY="$REPLY"
 
     echo
-    echo "  Image     : ${KUMA_IMAGE}"
-    echo "  Port      : ${KUMA_PORT} → 3001"
-    echo "  Volume    : ${KUMA_VOLUME}:/app/data"
-    echo "  Container : ${KUMA_CONTAINER}"
+    echo "Image     : ${KUMA_IMAGE}"
+    echo "Port      : ${KUMA_PORT} -> 3001"
+    echo "Volume    : ${KUMA_VOLUME}:/app/data"
+    echo "Container : ${KUMA_CONTAINER}"
     echo
     confirm_yes "Type YES to pull and start" || die "Aborted"
 
@@ -466,18 +498,16 @@ cmd_install() {
 
     echo
     ok "Uptime Kuma is running"
-    echo -e "  UI      : ${CYAN}http://$(hostname -I 2>/dev/null | awk '{print $1}'):${KUMA_PORT}${NC}"
-    echo -e "  Local   : ${CYAN}http://127.0.0.1:${KUMA_PORT}${NC}"
-    echo -e "  Config  : ${CONFIG_FILE}"
-    echo -e "  Status  : ${CYAN}$0 --status${NC}"
-    echo -e "  Logs    : ${CYAN}$0 --logs${NC}"
+    echo "UI      : ${CYAN}http://$(hostname -I 2>/dev/null | awk '{print $1}'):${KUMA_PORT}${RESET}"
+    echo "Local   : ${CYAN}http://127.0.0.1:${KUMA_PORT}${RESET}"
+    echo "Config  : ${CONFIG_FILE}"
+    echo "Status  : ${CYAN}$0 --status${RESET}"
+    echo "Logs    : ${CYAN}$0 --logs${RESET}"
     echo
     info "Complete setup in the browser (create the admin user)."
 }
 
-# =============================================================================
-#  LIFECYCLE
-# =============================================================================
+# ---- Lifecycle -----------------------------------------------
 cmd_start() {
     require_root --start
     require_mode
@@ -486,7 +516,7 @@ cmd_start() {
             if docker inspect "$KUMA_CONTAINER" >/dev/null 2>&1; then
                 docker start "$KUMA_CONTAINER" >/dev/null
             else
-                warn "Container '${KUMA_CONTAINER}' does not exist — creating it"
+                warn "Container '${KUMA_CONTAINER}' does not exist - creating it"
                 docker run -d --restart="$DOCKER_RESTART_POLICY" \
                     -p "${KUMA_PORT}:3001" \
                     -v "${KUMA_VOLUME}:/app/data" \
@@ -543,19 +573,16 @@ cmd_logs() {
     esac
 }
 
-# =============================================================================
-#  STATUS / DETECT
-# =============================================================================
+# ---- Status / detect -----------------------------------------
 cmd_status() {
     detect_mode
-    echo
-    header "Kuma Script  v${VERSION}"
-    echo -e "  Host        : $(hostname)  ($(date '+%F %T %Z'))"
-    echo -e "  Mode        : ${MODE:-none}"
+    section "KUMA SETUP V${SCRIPT_VERSION}"
+    echo "Host        : $(hostname)  ($(date '+%F %T %Z'))"
+    echo "Mode        : ${MODE:-none}"
     if have docker; then
-        echo -e "  Docker      : $(docker --version 2>/dev/null | head -1)"
+        echo "Docker      : $(docker --version 2>/dev/null | head -1)"
     fi
-    echo -e "  Config      : ${CONFIG_FILE}$([[ -f $CONFIG_FILE ]] && echo "  (present)" || echo "  (not written yet)")"
+    echo "Config      : ${CONFIG_FILE}$([[ -f $CONFIG_FILE ]] && echo "  (present)" || echo "  (not written yet)")"
 
     if [[ "$MODE" == "docker" || "$MODE" == "compose" ]]; then
         if docker inspect "$KUMA_CONTAINER" >/dev/null 2>&1; then
@@ -564,23 +591,23 @@ cmd_status() {
             state="$(docker inspect -f '{{.State.Status}}{{if .State.Health}}  health={{.State.Health.Status}}{{end}}' "$KUMA_CONTAINER")"
             ports="$(docker port "$KUMA_CONTAINER" 2>/dev/null || true)"
             resolve_data_source
-            echo -e "  Container   : ${KUMA_CONTAINER}"
-            echo -e "  Image       : ${image}"
-            echo -e "  App version : $(app_version)"
-            echo -e "  Line        : ${BOLD}v${RUNNING_MAJOR}${NC}"
-            echo -e "  State       : ${state}"
-            echo -e "  Ports       : ${ports:-none}"
-            echo -e "  Data        : ${DATA_KIND}  ${DATA_SRC}"
-            [[ -n "${DATA_HOST_PATH:-}" ]] && echo -e "  Data path   : ${DATA_HOST_PATH}"
-            [[ "$MODE" == "compose" ]] && echo -e "  Compose dir : ${KUMA_COMPOSE_DIR}"
+            echo "Container   : ${KUMA_CONTAINER}"
+            echo "Image       : ${image}"
+            echo "App version : $(app_version)"
+            echo "Line        : ${BOLD}v${RUNNING_MAJOR}${RESET}"
+            echo "State       : ${state}"
+            echo "Ports       : ${ports:-none}"
+            echo "Data        : ${DATA_KIND}  ${DATA_SRC}"
+            [[ -n "${DATA_HOST_PATH:-}" ]] && echo "Data path   : ${DATA_HOST_PATH}"
+            [[ "$MODE" == "compose" ]] && echo "Compose dir : ${KUMA_COMPOSE_DIR}"
             echo
             docker ps --filter "name=^${KUMA_CONTAINER}$" --format 'table {{.ID}}\t{{.Status}}\t{{.Ports}}'
         else
             warn "Container '${KUMA_CONTAINER}' not found"
         fi
     elif [[ "$MODE" == "pm2" ]]; then
-        echo -e "  Native dir  : ${KUMA_NATIVE_DIR:-unknown}"
-        echo -e "  PM2 name    : ${KUMA_PM2_NAME}"
+        echo "Native dir  : ${KUMA_NATIVE_DIR:-unknown}"
+        echo "PM2 name    : ${KUMA_PM2_NAME}"
         pm2 describe "$KUMA_PM2_NAME" || warn "PM2 process not found"
     else
         warn "Nothing detected. Run: sudo $0 --detect"
@@ -591,10 +618,10 @@ cmd_status() {
         local count size
         count="$(find "$BACKUP_DIR" -maxdepth 1 -type f -name "${BACKUP_PREFIX}-*.tar.gz" | wc -l | tr -d ' ')"
         size="$(du -sh "$BACKUP_DIR" | awk '{print $1}')"
-        echo -e "  Archives    : ${count}   (${size})"
+        echo "Archives    : ${count}   (${size})"
         ls -1ht "$BACKUP_DIR"/${BACKUP_PREFIX}-*.tar.gz | head -5 | sed 's/^/  /'
     else
-        echo "  (none yet — run: sudo $0 --backup)"
+        echo "  (none yet - run: sudo $0 --backup)"
     fi
 
     if [[ "$RUNNING_MAJOR" == "1" ]]; then
@@ -613,18 +640,18 @@ cmd_detect() {
     detect_mode
     resolve_data_source 2>/dev/null || true
     header "Detection"
-    echo "  mode           = ${MODE:-none}"
-    echo "  container      = ${KUMA_CONTAINER}"
-    echo "  running_image  = ${RUNNING_IMAGE:-}"
-    echo "  running_major  = ${RUNNING_MAJOR}"
-    echo "  pinned_image   = ${KUMA_IMAGE}"
-    echo "  compose_dir    = ${KUMA_COMPOSE_DIR}"
-    echo "  native_dir     = ${KUMA_NATIVE_DIR}"
-    echo "  data_kind      = ${DATA_KIND}"
-    echo "  data_src       = ${DATA_SRC}"
-    echo "  data_host      = ${DATA_HOST_PATH}"
-    echo "  backup_dir     = ${BACKUP_DIR}"
-    echo "  config         = ${CONFIG_FILE}"
+    echo "mode           = ${MODE:-none}"
+    echo "container      = ${KUMA_CONTAINER}"
+    echo "running_image  = ${RUNNING_IMAGE:-}"
+    echo "running_major  = ${RUNNING_MAJOR}"
+    echo "pinned_image   = ${KUMA_IMAGE}"
+    echo "compose_dir    = ${KUMA_COMPOSE_DIR}"
+    echo "native_dir     = ${KUMA_NATIVE_DIR}"
+    echo "data_kind      = ${DATA_KIND}"
+    echo "data_src       = ${DATA_SRC}"
+    echo "data_host      = ${DATA_HOST_PATH}"
+    echo "backup_dir     = ${BACKUP_DIR}"
+    echo "config         = ${CONFIG_FILE}"
 }
 
 cmd_config() {
@@ -636,13 +663,11 @@ cmd_config() {
     LOG_FILE="${BACKUP_DIR}/backup.log"
     write_config_file
     info "Pinned image is ${KUMA_IMAGE} (v${RUNNING_MAJOR})"
-    info "Config  → ${CONFIG_FILE}"
-    info "Backups → ${BACKUP_DIR}"
+    info "Config  -> ${CONFIG_FILE}"
+    info "Backups -> ${BACKUP_DIR}"
 }
 
-# =============================================================================
-#  BACKUP / RESTORE
-# =============================================================================
+# ---- Backup / restore ----------------------------------------
 ensure_backup_dir() { mkdir -p "$BACKUP_DIR"; }
 
 archive_name() {
@@ -660,8 +685,12 @@ backup_from_volume() {
 
 backup_from_path() {
     local dest="$1" src="$2"
-    [[ -d "$src" ]] || die "Data path does not exist: $src"
-    tar -czf "$dest" -C "$src" .
+    [[ -d "$src" ]] || { err "Data path does not exist: $src"; return 1; }
+    local rc=0
+    tar -czf "$dest" -C "$src" . || rc=$?
+    # 1 = files changed while being read, normal for a hot backup
+    [[ $rc -eq 1 ]] && warn "Some files changed while they were being archived"
+    [[ $rc -le 1 ]]
 }
 
 sqlite_hot_checkpoint() {
@@ -670,16 +699,18 @@ sqlite_hot_checkpoint() {
             if docker exec "$KUMA_CONTAINER" sqlite3 /app/data/kuma.db ".backup '/app/data/kuma.db.bak'"; then
                 ok "SQLite hot copy written inside container (kuma.db.bak)"
             else
-                warn "sqlite3 .backup failed — archive may be slightly inconsistent"
+                warn "sqlite3 .backup failed - archive may be slightly inconsistent"
             fi
         else
-            warn "sqlite3 not in the image — hot backup is a live tar of /app/data"
+            warn "sqlite3 not in the image - hot backup is a live tar of /app/data"
         fi
     fi
 }
 
+# _do_backup HOT [keep]   HOT=1 leaves the service up. "keep" skips deleting
+# old archives. Returns 1 if the archive could not be written.
 _do_backup() {
-    local hot="${1:-0}"
+    local hot="${1:-0}" prune="${2:-prune}" failed=0
     require_mode
     resolve_data_source
     ensure_backup_dir
@@ -701,11 +732,11 @@ _do_backup() {
         fi
     fi
 
-    info "Archiving ${DATA_KIND}:${DATA_SRC} → ${dest}"
+    info "Archiving ${DATA_KIND}:${DATA_SRC} -> ${dest}"
     case "$DATA_KIND" in
-        volume)        backup_from_volume "$dest" ;;
-        bind|native)   backup_from_path "$dest" "$DATA_HOST_PATH" ;;
-        *) die "Unknown data source" ;;
+        volume)        backup_from_volume "$dest" || failed=1 ;;
+        bind|native)   backup_from_path "$dest" "$DATA_HOST_PATH" || failed=1 ;;
+        *)             err "Unknown data source"; failed=1 ;;
     esac
 
     if [[ "$hot" != "1" && $was_running -eq 1 ]]; then
@@ -716,10 +747,19 @@ _do_backup() {
         esac
     fi
 
+    # Checked after the restart above, so a failed backup never leaves Kuma down
+    if [[ $failed -eq 1 ]]; then
+        rm -f "$dest"
+        err "Backup failed. No archive was kept."
+        return 1
+    fi
+
     local bytes
     bytes="$(du -h "$dest" | awk '{print $1}')"
     ok "Backup written: ${dest}  (${bytes})"
-    find "$BACKUP_DIR" -maxdepth 1 -type f -name "${BACKUP_PREFIX}-*.tar.gz" -mtime "+${BACKUP_KEEP}" -delete 2>/dev/null || true
+    if [[ "$prune" == "prune" ]]; then
+        find "$BACKUP_DIR" -maxdepth 1 -type f -name "${BACKUP_PREFIX}-*.tar.gz" -mtime "+${BACKUP_KEEP}" -delete 2>/dev/null || true
+    fi
 }
 
 cmd_backup() {
@@ -761,12 +801,19 @@ cmd_restore() {
 
     header "Restore"
     warn "This STOPS Uptime Kuma and OVERWRITES the data volume."
-    echo "  Archive : ${file}"
-    echo "  Target  : ${DATA_KIND}:${DATA_SRC}"
+    echo "Archive : ${file}"
+    echo "Target  : ${DATA_KIND}:${DATA_SRC}"
     confirm_yes "Type YES to restore" || die "Aborted"
 
+    # Check before anything is deleted
+    tar -tzf "$file" >/dev/null 2>&1 || die "Not a readable .tar.gz archive: ${file}"
+
+    # "keep": the archive being restored may itself be older than BACKUP_KEEP days
     info "Taking a safety snapshot of current data first..."
-    _do_backup 0 || true
+    if ! _do_backup 0 keep; then
+        warn "The safety snapshot failed. Restoring now cannot be undone."
+        confirm_yes "Type YES to restore anyway" || die "Aborted"
+    fi
 
     if service_running; then
         case "$MODE" in
@@ -800,9 +847,7 @@ cmd_restore() {
     ok "Restore complete.  Check with:  sudo $0 --status   and   $0 --logs"
 }
 
-# =============================================================================
-#  UPDATE  (same major vs migrate to v2)
-# =============================================================================
+# ---- Update --------------------------------------------------
 recreate_docker_container() {
     local image="$1"
     local port sock=""
@@ -811,9 +856,9 @@ recreate_docker_container() {
     container_has_sock && sock="-v /var/run/docker.sock:/var/run/docker.sock"
 
     info "Recreating ${KUMA_CONTAINER}"
-    info "  image  ${image}"
-    info "  port   ${port}"
-    info "  data   ${DATA_SRC}"
+    info "image  ${image}"
+    info "port   ${port}"
+    info "data   ${DATA_SRC}"
 
     docker stop "$KUMA_CONTAINER" >/dev/null || true
     docker rm   "$KUMA_CONTAINER" >/dev/null || true
@@ -841,22 +886,23 @@ cmd_update() {
     target="$(same_major_target)"
     running_ver="$(app_version)"
 
-    header "Update  (same major — v${RUNNING_MAJOR})"
-    echo "  Running image : ${RUNNING_IMAGE:-unknown}"
-    echo "  App version   : ${running_ver}"
-    echo "  Target image  : ${target}"
+    header "Update  (same major - v${RUNNING_MAJOR})"
+    echo "Running image : ${RUNNING_IMAGE:-unknown}"
+    echo "App version   : ${running_ver}"
+    echo "Target image  : ${target}"
     echo
     info "This will NOT cross from v1 to v2."
     info "For a major upgrade use:  sudo $0 --update-to-v2"
 
     case "$MODE" in
         docker)
+            [[ "$RUNNING_MAJOR" != "unknown" ]] || die "Can't tell if '${RUNNING_IMAGE:-the running image}' is v1 or v2, so it won't be updated automatically."
             before="$(container_image_id)"
             info "Checking Hub for a newer ${target}..."
             docker pull "$target"
             after="$(image_id "$target")"
-            echo "  Container ID  : ${before}"
-            echo "  Registry ID   : ${after}"
+            echo "Container ID  : ${before}"
+            echo "Registry ID   : ${after}"
             if [[ -n "$before" && -n "$after" && "$before" == "$after" ]]; then
                 ok "Already on the current ${target} image (app ${running_ver}). Nothing to do."
                 return 0
@@ -869,7 +915,7 @@ cmd_update() {
             recreate_docker_container "$target"
             KUMA_IMAGE="$target"
             write_config_file
-            ok "Updated ${running_ver} → $(app_version).  Watch:  $0 --logs"
+            ok "Updated ${running_ver} -> $(app_version).  Watch:  $0 --logs"
             ;;
         compose)
             info "docker compose pull"
@@ -895,7 +941,7 @@ cmd_update() {
                         exit 0
                     fi
                 else
-                    warn "Detached HEAD (pinned tag) — not moving automatically"
+                    warn "Detached HEAD (pinned tag) - not moving automatically"
                     exit 0
                 fi
                 npm install --omit=dev --no-audit
@@ -914,8 +960,8 @@ cmd_update_to_v2() {
     local target="louislam/uptime-kuma:2"
 
     header "Migrate to Uptime Kuma v2"
-    echo "  Running image : ${RUNNING_IMAGE:-unknown}   (detected v${RUNNING_MAJOR})"
-    echo "  Target image  : ${target}"
+    echo "Running image : ${RUNNING_IMAGE:-unknown}   (detected v${RUNNING_MAJOR})"
+    echo "Target image  : ${target}"
     echo
     warn "v2 runs a one-time database migration on first start."
     warn "Do not stop / kill the container while that migration is running."
@@ -925,7 +971,7 @@ cmd_update_to_v2() {
         info "Already on v2. Use --update to pull the latest :2 instead."
         exit 0
     fi
-    confirm_yes "Type YES to backup and migrate v1 → v2" || die "Aborted"
+    confirm_yes "Type YES to backup and migrate v1 -> v2" || die "Aborted"
 
     info "Pre-migration backup..."
     _do_backup 0
@@ -951,12 +997,11 @@ cmd_update_to_v2() {
     echo "    $0 --logs"
 }
 
-# =============================================================================
-#  CRON
-# =============================================================================
+# ---- Cron ----------------------------------------------------
 cmd_cron_install() {
     require_root --cron-install
     local spec="${1:-15 3 * * *}"
+    ensure_backup_dir     # cron cannot start the job if the log folder is missing
     cat > "$CRON_FILE" <<EOF
 # Uptime Kuma data backup
 SHELL=/bin/bash
@@ -965,7 +1010,7 @@ ${spec} root ${SCRIPT_PATH} --backup >>${LOG_FILE} 2>&1
 EOF
     chmod 644 "$CRON_FILE"
     ok "Installed ${CRON_FILE}  (${spec})"
-    info "Logs → ${LOG_FILE}"
+    info "Logs -> ${LOG_FILE}"
 }
 
 cmd_cron_remove() {
@@ -989,45 +1034,41 @@ EOF
 }
 
 cmd_help() {
+    section "KUMA SETUP V${SCRIPT_VERSION}"
+    echo "${BOLD}Usage:${RESET}"
+    echo "  sudo $0 --install             Fresh Docker install on a new VM"
+    echo "  sudo $0 --status              Show install, image line, ports, backups"
+    echo "  sudo $0 --start               Start"
+    echo "  sudo $0 --stop                Stop"
+    echo "  sudo $0 --restart             Restart"
+    echo "       $0 --logs                Follow logs"
+    echo "  sudo $0 --backup              Consistent backup (brief stop)"
+    echo "  sudo $0 --backup-hot          Live backup"
+    echo "       $0 --list-backups        List archives"
+    echo "  sudo $0 --restore <file>      Restore a data archive"
+    echo "  sudo $0 --prune-backups       Drop archives older than ${BACKUP_KEEP} days"
+    echo "  sudo $0 --update              Same-major update (v1 stays v1)"
+    echo "  sudo $0 --update-to-v2        Backup + migrate :1 -> :2 (prompted)"
+    echo "  sudo $0 --detect              Print detected paths"
+    echo "  sudo $0 --config              Write ${CONFIG_FILE}"
+    echo "  sudo $0 --cron-install        Daily backup at 03:15"
+    echo "  sudo $0 --cron-remove         Remove cron"
+    echo "       $0 --reset-password-help Password reset hints"
+    echo "       $0 --help                This help"
     echo
-    echo -e "${BOLD}Kuma Script${NC}  v${VERSION}"
+    echo "${BOLD}Files:${RESET}"
+    echo "  Script   ${SCRIPT_PATH}"
+    echo "  Config   ${CONFIG_FILE}"
+    echo "  Backups  ${BACKUP_DIR}"
+    echo "  Cron     ${CRON_FILE}"
     echo
-    echo -e "${CYAN}Usage:${NC}"
-    echo    "  sudo $0 --install             Fresh Docker install on a new VM"
-    echo    "  sudo $0 --status              Show install, image line, ports, backups"
-    echo    "  sudo $0 --start               Start"
-    echo    "  sudo $0 --stop                Stop"
-    echo    "  sudo $0 --restart             Restart"
-    echo    "       $0 --logs                Follow logs"
-    echo    "  sudo $0 --backup              Consistent backup (brief stop)"
-    echo    "  sudo $0 --backup-hot          Live backup"
-    echo    "       $0 --list-backups        List archives"
-    echo    "  sudo $0 --restore <file>      Restore a data archive"
-    echo    "  sudo $0 --prune-backups       Drop archives older than ${BACKUP_KEEP} days"
-    echo    "  sudo $0 --update              Same-major update (v1 stays v1)"
-    echo    "  sudo $0 --update-to-v2        Backup + migrate :1 → :2 (prompted)"
-    echo    "  sudo $0 --detect              Print detected paths"
-    echo    "  sudo $0 --config              Write ${CONFIG_FILE}"
-    echo    "  sudo $0 --cron-install        Daily backup at 03:15"
-    echo    "  sudo $0 --cron-remove         Remove cron"
-    echo    "       $0 --reset-password-help Password reset hints"
-    echo    "       $0 --help                This help"
-    echo
-    echo -e "${CYAN}Files:${NC}"
-    echo    "  Script   ${SCRIPT_PATH}"
-    echo    "  Config   ${CONFIG_FILE}"
-    echo    "  Backups  ${BACKUP_DIR}"
-    echo    "  Cron     ${CRON_FILE}"
-    echo
-    echo -e "${CYAN}v1 vs v2:${NC}"
-    echo    "  This host was detected on louislam/uptime-kuma:1."
-    echo    "  --update never jumps majors.  --update-to-v2 does, after YES."
+    echo "${BOLD}v1 vs v2:${RESET}"
+    echo "  --status shows which line this host is on."
+    echo "  --update never jumps majors.  --update-to-v2 does, after YES."
     echo
 }
 
-# =============================================================================
-#  ENTRYPOINT
-# =============================================================================
+# ---- Main ----------------------------------------------------
 load_config
 
 case "${1:-}" in
@@ -1050,6 +1091,6 @@ case "${1:-}" in
     --cron-install)        cmd_cron_install "${2:-}" ;;
     --cron-remove)         cmd_cron_remove ;;
     --reset-password-help) cmd_reset_password_help ;;
-    --version)             echo "$VERSION" ;;
-    *) error "Unknown option: ${1}"; cmd_help; exit 1 ;;
+    --version)             echo "$SCRIPT_VERSION" ;;
+    *) err "Unknown option: ${1}"; cmd_help; exit 1 ;;
 esac
