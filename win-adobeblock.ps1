@@ -1,64 +1,76 @@
+# ==============================================================
+# adobeblock.ps1 - Adobe Genuine Service remover and blocker
+# Edge Integrated - Edge Tools
+#
+# Usage:
+#   irm adobe.vcc.net | iex
+#   & ([scriptblock]::Create((irm adobe.vcc.net))) -Mode Install
+#
+# Parameters (optional, no parameters shows the menu):
+#   -Mode   Runs one job with no prompts, for unattended / RMM use:
+#             Install   Remove + block + install SYSTEM watchdog task
+#                       (recommended)
+#             Enforce   Remove + block, one-time (also what the
+#                       watchdog runs)
+#             Status    Show what's present / blocked, change nothing
+#             Undo      Remove blocks + watchdog (does NOT reinstall
+#                       AGS)
+#
+# Notes:
+#   Force-removes Adobe Genuine Service (AGS / AdobeGCClient) and,
+#   optionally, Adobe Refresh Manager (ARM, the Acrobat/Reader
+#   updater) and blocks them from ever running again.
+#
+#   What "block" means:
+#     - Image File Execution Options debugger hijack on every AGS
+#       executable, so Windows refuses to launch them from any path,
+#       32 or 64-bit
+#     - AGS install folders replaced with empty, ACL-locked
+#       placeholders (Everyone denied write/delete, which includes
+#       SYSTEM and the CC installer)
+#     - Watchdog task re-runs Enforce at startup, at logon and
+#       daily, in case a Creative Cloud update drops it back in
+#
+#   The watchdog copy lives in
+#   %ProgramData%\EdgeTools\AdobeGenuineBlock, not %LOCALAPPDATA%:
+#   it runs as SYSTEM, so it must sit in an admin-only folder or any
+#   user could edit it and get SYSTEM code execution.
+#
+#   Set $LockFolders = $false if a CC updater ever chokes on the
+#   locked folders; IFEO alone still prevents execution.
+#
+#   $BlockRefreshManager also kills Acrobat/Reader auto-updates (ARM
+#   binaries, AdobeARMservice, "Adobe Acrobat Update Task", plus the
+#   bUpdater=0 FeatureLockDown policy). Acrobat will NOT patch
+#   itself while this is on.
+#
+# Changelog:
+#   1.3 - House style: standard header, DarkCyan bars with a Cyan
+#         title, 1) style menu in white. No change to what it does
+#   1.2 - Status reports one line per exe against the authoritative
+#         hive instead of a confusing per-bitness pair
+#   1.1 - Added Adobe Refresh Manager blocking ($BlockRefreshManager)
+#         and Acrobat/Reader bUpdater policy; service/task/ARP
+#         matching now list-driven; Undo finds IFEO blocks by marker
+#   1.0 - Initial release
+# ==============================================================
 param(
     [string]$Mode = ''
 )
 
-# ==============================================================================
-# Block-AdobeGenuine.ps1
-#
-# Force-removes Adobe Genuine Service (AGS / AdobeGCClient) and, optionally,
-# Adobe Refresh Manager (ARM, the Acrobat/Reader updater) and blocks them from
-# ever running again.
-#
-# Usage:
-#   irm adobe.vcc.net | iex                                   (interactive menu)
-#   & ([scriptblock]::Create((irm adobe.vcc.net))) -Mode Install   (unattended / RMM)
-#
-# Modes:
-#   Install  - Remove + block + install SYSTEM watchdog task (recommended)
-#   Enforce  - Remove + block, one-time (also what the watchdog runs)
-#   Status   - Show what's present / blocked, change nothing
-#   Undo     - Remove blocks + watchdog (does NOT reinstall AGS)
-#
-# What "block" means:
-#   1. Image File Execution Options debugger hijack on every AGS executable, so
-#      Windows refuses to launch them from any path, 32 or 64-bit.
-#   2. AGS install folders replaced with empty, ACL-locked placeholders
-#      (Everyone denied write/delete, which includes SYSTEM and the CC installer).
-#   3. Watchdog task re-runs Enforce at startup, at logon and daily, in case a
-#      Creative Cloud update drops it back in.
-#
-# Notes:
-#   - Watchdog copy lives in %ProgramData%\EdgeTools\AdobeGenuineBlock, not
-#     %LOCALAPPDATA%: it runs as SYSTEM, so it must sit in an admin-only folder
-#     or any user could edit it and get SYSTEM code execution.
-#   - Set $LockFolders = $false if a CC updater ever chokes on the locked
-#     folders; IFEO alone still prevents execution.
-#   - $BlockRefreshManager also kills Acrobat/Reader auto-updates (ARM binaries,
-#     AdobeARMservice, "Adobe Acrobat Update Task", plus the bUpdater=0
-#     FeatureLockDown policy). Acrobat will NOT patch itself while this is on.
-#
-# Changelog:
-#   1.2 - Status reports one line per exe against the authoritative hive instead
-#         of a confusing per-bitness pair
-#   1.1 - Added Adobe Refresh Manager blocking ($BlockRefreshManager) and
-#         Acrobat/Reader bUpdater policy; service/task/ARP matching now
-#         list-driven; Undo finds IFEO blocks by marker
-#   1.0 - Initial release
-# ==============================================================================
-
-# ---- CONFIG ------------------------------------------------------------------
-$Version     = '1.2'
-$ScriptUrl   = 'https://adobe.vcc.net'
-$TaskPath    = '\EdgeTools\'
-$TaskName    = 'Adobe Genuine Block'
-$InstallDir  = Join-Path $env:ProgramData 'EdgeTools\AdobeGenuineBlock'
-$LocalScript = Join-Path $InstallDir 'Block-AdobeGenuine.ps1'
-$LogFile     = Join-Path $InstallDir 'Block-AdobeGenuine.log'
-$LogMaxLines = 1000
-$LockFolders = $true
+# ---- CONFIG --------------------------------------------------
+$ScriptVersion       = '1.3'
+$ScriptUrl           = 'https://adobe.vcc.net'
+$TaskPath            = '\EdgeTools\'
+$TaskName            = 'Adobe Genuine Block'
+$InstallDir          = Join-Path $env:ProgramData 'EdgeTools\AdobeGenuineBlock'
+$LocalScript         = Join-Path $InstallDir 'Block-AdobeGenuine.ps1'
+$LogFile             = Join-Path $InstallDir 'Block-AdobeGenuine.log'
+$LogMaxLines         = 1000
+$LockFolders         = $true
 $BlockRefreshManager = $true
-$IfeoDebugger = 'systray.exe'
-$IfeoMarker   = 'EdgeTools-AdobeGenuineBlock'
+$IfeoDebugger        = 'systray.exe'
+$IfeoMarker          = 'EdgeTools-AdobeGenuineBlock'
 
 $BlockedExes = @(
     'AGSService.exe'
@@ -112,8 +124,9 @@ $UninstallRoots = @(
 $SID_Admins   = 'S-1-5-32-544'
 $SID_System   = 'S-1-5-18'
 $SID_Everyone = 'S-1-1-0'
-# ------------------------------------------------------------------------------
+# --------------------------------------------------------------
 
+# ---- Output --------------------------------------------------
 function Write-Status {
     param([string]$Level, [string]$Message)
     $color = switch ($Level) { '+' { 'Green' } '*' { 'Cyan' } '!' { 'Yellow' } 'x' { 'Red' } default { 'Gray' } }
@@ -121,6 +134,15 @@ function Write-Status {
     if (Test-Path -LiteralPath $InstallDir) {
         Add-Content -LiteralPath $LogFile -Value "$(Get-Date -Format 's') [$Level] $Message" -ErrorAction SilentlyContinue
     }
+}
+
+function Write-Section {
+    param([string]$Label)
+    $bar = '=' * 60
+    Write-Host ''
+    Write-Host $bar -ForegroundColor DarkCyan
+    Write-Host $Label.ToUpper() -ForegroundColor Cyan
+    Write-Host $bar -ForegroundColor DarkCyan
 }
 
 function Limit-Log {
@@ -132,6 +154,7 @@ function Limit-Log {
     }
 }
 
+# ---- Helpers -------------------------------------------------
 function Test-IsAdmin {
     $id = [Security.Principal.WindowsIdentity]::GetCurrent()
     (New-Object Security.Principal.WindowsPrincipal $id).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -144,8 +167,7 @@ function Get-PowerShellExe {
     return "$env:windir\System32\WindowsPowerShell\v1.0\powershell.exe"
 }
 
-# ---- REMOVAL -----------------------------------------------------------------
-
+# ---- Removal -------------------------------------------------
 function Stop-AgsProcesses {
     $names = $BlockedExes | ForEach-Object { [IO.Path]::GetFileNameWithoutExtension($_) }
     $procs = Get-Process -Name $names -ErrorAction SilentlyContinue
@@ -295,8 +317,7 @@ function Set-AgsFolders {
     }
 }
 
-# ---- BLOCKING ----------------------------------------------------------------
-
+# ---- Blocking ------------------------------------------------
 function Set-IfeoBlocks {
     foreach ($root in $IfeoRoots) {
         if (-not (Test-Path -LiteralPath $root)) { continue }
@@ -354,8 +375,7 @@ function Remove-UpdaterPolicy {
     }
 }
 
-# ---- WATCHDOG ----------------------------------------------------------------
-
+# ---- Watchdog ------------------------------------------------
 function Install-Watchdog {
     if (-not (Test-Path -LiteralPath $InstallDir)) {
         New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
@@ -391,7 +411,7 @@ function Install-Watchdog {
 
     try {
         Register-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath -Action $action -Trigger $triggers `
-            -Principal $principal -Settings $settings -Description "Edge Tools v$Version - keeps Adobe Genuine Service / Refresh Manager removed and blocked" `
+            -Principal $principal -Settings $settings -Description "Edge Tools v$ScriptVersion - keeps Adobe Genuine Service / Refresh Manager removed and blocked" `
             -Force -ErrorAction Stop | Out-Null
         Write-Status '+' "Watchdog task registered: $TaskPath$TaskName (startup, logon, daily 3:17am)"
     } catch {
@@ -410,8 +430,7 @@ function Remove-Watchdog {
     }
 }
 
-# ---- MODES -------------------------------------------------------------------
-
+# ---- Modes ---------------------------------------------------
 function Invoke-Enforce {
     Write-Status '*' 'Blocking AGS/ARM executables'
     Set-IfeoBlocks
@@ -501,8 +520,7 @@ function Show-Status {
     }
 }
 
-# ---- MAIN --------------------------------------------------------------------
-
+# ---- Main ----------------------------------------------------
 function Invoke-Main {
     $validModes = @('Install', 'Enforce', 'Status', 'Undo')
     if ($Mode -and $Mode -notin $validModes) {
@@ -526,16 +544,15 @@ function Invoke-Main {
     }
 
     if (-not $Mode) {
+        Write-Section "Adobe Genuine Block v$ScriptVersion"
         Write-Host ''
-        Write-Host "  Adobe Genuine Block v$Version - Edge Tools" -ForegroundColor Cyan
-        Write-Host ''
-        Write-Host '  [1] Remove + block + install watchdog (recommended)'
-        Write-Host '  [2] Remove + block, one-time'
-        Write-Host '  [3] Status'
-        Write-Host '  [4] Undo blocks + watchdog'
-        Write-Host '  [Q] Quit'
-        Write-Host ''
-        $choice = Read-Host '  Select'
+        Write-Host '1) Remove + block + install watchdog (recommended)' -ForegroundColor White
+        Write-Host '2) Remove + block, one-time' -ForegroundColor White
+        Write-Host '3) Status' -ForegroundColor White
+        Write-Host '4) Undo blocks + watchdog' -ForegroundColor White
+        Write-Host 'Q) Quit' -ForegroundColor White
+        Write-Host ('-' * 60) -ForegroundColor DarkCyan
+        $choice = Read-Host 'Select'
         $Mode = switch ($choice) { '1' { 'Install' } '2' { 'Enforce' } '3' { 'Status' } '4' { 'Undo' } default { '' } }
         if (-not $Mode) { return }
         Write-Host ''
@@ -544,20 +561,20 @@ function Invoke-Main {
     switch ($Mode) {
         'Install' {
             if (-not (Test-Path -LiteralPath $InstallDir)) { New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null }
-            Write-Status '*' "Adobe Genuine Block v$Version - Install"
+            Write-Status '*' "Adobe Genuine Block v$ScriptVersion - Install"
             Invoke-Enforce
             Write-Status '*' 'Installing watchdog'
             Install-Watchdog
         }
         'Enforce' {
-            Write-Status '*' "Adobe Genuine Block v$Version - Enforce"
+            Write-Status '*' "Adobe Genuine Block v$ScriptVersion - Enforce"
             Invoke-Enforce
         }
         'Status' {
             Show-Status
         }
         'Undo' {
-            Write-Status '*' "Adobe Genuine Block v$Version - Undo"
+            Write-Status '*' "Adobe Genuine Block v$ScriptVersion - Undo"
             Invoke-Undo
         }
     }
