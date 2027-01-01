@@ -4,7 +4,8 @@
 //
 // Notes:
 //   PowerShell gets the "win" file, curl/wget get the "mac" file,
-//   and browsers go to the file's GitHub page.
+//   and browsers go to GitHub: the "shared" file if there is one,
+//   otherwise the script for their platform.
 //
 //   If a script has a "shared" file, its {{NAME}} placeholders are
 //   filled in with the values from that file, and {{CHANGELOG}}
@@ -19,6 +20,7 @@
 //   after a push.
 //
 // Changelog:
+//   1.1 - Browsers open the shared file when there is one
 //   1.0 - First version
 // ==============================================================
 
@@ -89,9 +91,9 @@ export default {
     if (matches(winAgents)) file = script.win;
     else if (matches(macAgents)) file = script.mac;
 
-    // Browser -> GitHub page (Mac script on a Mac, Windows script otherwise)
+    // Browser -> GitHub page (shared file if there is one, otherwise by platform)
     if (!file) {
-      const page = userAgent.includes("macintosh") ? script.mac : script.win;
+      const page = script.shared || (userAgent.includes("macintosh") ? script.mac : script.win);
       return Response.redirect(gitHubUiUrl(branch, page), 302);
     }
 
