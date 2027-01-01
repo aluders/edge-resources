@@ -1,0 +1,33 @@
+# ==============================================================
+# network-scan.shared - Shared by network-scan.sh and .ps1
+# Edge Integrated - Edge Tools
+#
+# Notes:
+#   worker-edge-scripts.js puts these values and the changelog
+#   into both scripts each time netscan.vcc.net serves one. Change
+#   the version, ports or titles here, never in the scripts.
+#
+#   For every change: update both scripts if it applies to both,
+#   raise VERSION, and add one changelog entry. Start it with
+#   "Mac/Linux:" or "Windows:" if it only affects one of them.
+#
+#   PORTS is separated by spaces, SKIP_TITLES by |
+#
+#   Test on the restyle branch before publishing:
+#     curl -fsSL netscan.vcc.net/dev | bash
+#     irm netscan.vcc.net/dev | iex
+# ==============================================================
+
+VERSION = 3.0
+PORTS = 21 22 80 443 8080 8443
+SKIP_TITLES = router|login|index|home|welcome|default|untitled|web interface|web management|management|please wait|loading|404|error|403|401|503|502|500|not found|access denied|forbidden|setup|configuration|admin
+
+[changelog]
+#   3.0 - The Mac/Linux and Windows versions now share one version
+#         number, changelog, port list and list of ignored page
+#         titles (network-scan.shared)
+#         Windows: -Ports chooses the ports to scan. Randomized
+#         phone addresses are labeled Private MAC. Devices without
+#         a MAC (across a VPN) get a name in the DEVICE column.
+#         -Network with a small range no longer scans the whole
+#         subnet. Ranges over /16 or without hosts are refused

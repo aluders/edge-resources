@@ -6,6 +6,7 @@
 #   irm netscan.vcc.net | iex
 #   & ([scriptblock]::Create((irm netscan.vcc.net))) -Network 10.1.0.0/24
 #   & ([scriptblock]::Create((irm netscan.vcc.net))) -Timeout 500 -Verbose
+#   & ([scriptblock]::Create((irm netscan.vcc.net))) -Ports '+3389'
 #   & ([scriptblock]::Create((irm netscan.vcc.net))) -Limited
 #   & ([scriptblock]::Create((irm netscan.vcc.net))) -Help
 #
@@ -13,9 +14,11 @@
 #   -Interface  Use this adapter instead of auto-detect (must
 #               match Get-NetAdapter InterfaceAlias)
 #   -Network    Scan this subnet instead of the local interface's,
-#               e.g. 10.1.0.0/24. Still works without admin
+#               e.g. 10.1.0.0/24 (/16 max). Works without admin
 #   -Timeout    ICMP ping timeout per host in milliseconds
 #               (default 1000)
+#   -Ports      Ports to scan, e.g. '3389 5900', or '+3389' to add
+#               to the defaults. Keep the quotes
 #   -Verbose    Extra progress for vendor lookups and a method
 #               summary in the footer
 #   -Limited    Skip the SendARP pass. MACs come only from the
@@ -37,6 +40,14 @@
 #   vs. curl/bash). Mac source:
 #   https://github.com/aluders/edge-resources/blob/main/network-scan.sh
 #
+#   The version, default ports and ignored page titles are in
+#   network-scan.shared; netscan.vcc.net fills them in. This file
+#   does not run on its own.
+#
+#   Every MAC is looked up. If nothing is found and the address is
+#   locally administered (randomized phone/tablet MACs), it is
+#   labeled Private MAC.
+#
 #   Admin elevation is OPTIONAL. Ping, TCP scan, mDNS, SSDP, HTTP
 #   titles, arp -a, SendARP, and LOCALAPPDATA caches all work as a
 #   standard user. Elevation can improve MAC coverage when the
@@ -57,6 +68,9 @@
 #   on first run, then instant from cache on every subsequent run.
 #
 # Changelog:
+# {{CHANGELOG}}
+#
+#   Before 3.0 this version had its own numbers:
 #   2.2 - Only the first half of each MAC (the manufacturer prefix) is
 #         sent to macvendors.com, same as the Mac version
 #   2.1 - House style: standard header, DarkCyan bars with a Cyan
@@ -105,13 +119,21 @@ $RunFromFile = [bool]$MyInvocation.MyCommand.Path
 $Outcome     = @{ Ok = $true }
 
 # ---- CONFIG --------------------------------------------------
-$ScriptVersion  = '2.2'
-$ScanPorts      = @(21, 22, 80, 443, 8080, 8443)
+$ScriptVersion  = '{{VERSION}}'       # these three come from network-scan.shared
+$DefaultPorts   = '{{PORTS}}'
+$SkipTitles     = '{{SKIP_TITLES}}'
 $DefaultTimeout = 1000        # Ping timeout per host (ms)
 $ApiDelayMs     = 1500        # Wait between uncached vendor API calls
 $CacheDir       = "$env:LOCALAPPDATA\EdgeTools\netscan\oui"
 $DevCacheDir    = "$env:LOCALAPPDATA\EdgeTools\netscan\devices"
 # --------------------------------------------------------------
+
+if ($ScriptVersion -like '{{*') {
+    Write-Host '[x] Run this from netscan.vcc.net, which fills in its settings:' -ForegroundColor Red
+    Write-Host '    irm netscan.vcc.net | iex' -ForegroundColor Cyan
+    if ($RunFromFile) { exit 1 }
+    return
+}
 
 # File-scope param() is illegal under Invoke-Expression (irm | iex /
 # Invoke-EdgeTool). Keep all parameters on the function below and bind
@@ -121,6 +143,7 @@ param(
     [string]$Interface = "",
     [string]$Network   = "",
     [int]   $Timeout   = $DefaultTimeout,
+    [string]$Ports     = "",
     [switch]$Verbose,
     [switch]$Limited,
     [switch]$Help
@@ -189,11 +212,12 @@ $UseSendARP = (-not $Limited)   # SendARP itself is user-mode; Limited skips the
 if ($Help) {
     Write-Section "Network Scanner v$ScriptVersion"
     wh "Usage:  " White -n; wh ".\netscan.ps1 " Cyan -n
-    wh "[-Interface NIC] [-Network CIDR] " Yellow -n; wh "[-Timeout MS] [-Verbose] [-Limited] [-Help]" DarkGray
+    wh "[-Interface NIC] [-Network CIDR] " Yellow -n; wh "[-Timeout MS] [-Ports LIST] [-Verbose] [-Limited] [-Help]" DarkGray
     Write-Host ""
     wh "  -Interface  " Cyan    -n; wh "Adapter name  " White -n; wh "(default: auto-detect)" DarkGray
-    wh "  -Network    " Yellow  -n; wh "Subnet CIDR   " White -n; wh "(e.g. 10.1.0.0/24)" DarkGray
+    wh "  -Network    " Yellow  -n; wh "Subnet CIDR   " White -n; wh "(e.g. 10.1.0.0/24, /16 max)" DarkGray
     wh "  -Timeout    " Magenta -n; wh "Ping timeout  " White -n; wh "(ms, default: 1000)" DarkGray
+    wh "  -Ports      " Green   -n; wh "Ports to scan " White -n; wh "('3389 5900', or '+3389' to add to the defaults)" DarkGray
     wh "  -Verbose    " DarkGray -n; wh "Show verbose lookup progress" DarkGray
     wh "  -Limited    " DarkGray -n; wh "Skip SendARP; MACs from cache + ping only" DarkGray
     wh "  -Help       " DarkGray -n; wh "Show this help message" DarkGray
@@ -208,6 +232,19 @@ function Test-CIDR ([string]$c) { $c -match '^\d{1,3}(\.\d{1,3}){3}/([0-9]|[12]\
 if ($Network -ne "" -and -not (Test-CIDR $Network)) {
     Write-Status 'fail' "Invalid CIDR '$Network'. Use e.g. 10.1.0.0/24"; return
 }
+
+# ---- Ports ---------------------------------------------------
+$portText = if ($Ports -eq "") { $DefaultPorts }
+            elseif ($Ports.StartsWith('+')) { "$DefaultPorts $Ports" }
+            else { $Ports }
+$ScanPorts = @()
+foreach ($p in ($portText -split '[\s,+]+' | Where-Object { $_ })) {
+    if ($p -notmatch '^\d{1,5}$' -or [int]$p -lt 1 -or [int]$p -gt 65535) {
+        Write-Status 'fail' "Invalid port '$p'. Use numbers from 1 to 65535."; return
+    }
+    if ($ScanPorts -notcontains [int]$p) { $ScanPorts += [int]$p }
+}
+if ($ScanPorts.Count -eq 0) { Write-Status 'fail' 'No valid ports given.'; return }
 
 # ---- IP math -------------------------------------------------
 function ip2int ([string]$ip) {
@@ -226,10 +263,6 @@ function prefix2mask ([int]$p) {
 if (-not (Test-Path $CacheDir)) { New-Item -ItemType Directory -Path $CacheDir -Force | Out-Null }
 function Get-Vendor ([string]$MAC) {
     $oui = ($MAC.ToUpper() -replace '[:\-]','').Substring(0,6)
-    # Locally administered (randomized) MAC - bit 1 of first octet is set.
-    # No vendor lookup possible for privacy MACs - leave blank.
-    $firstByte = [Convert]::ToInt32($oui.Substring(0,2), 16)
-    if ($firstByte -band 0x02) { return "" }
     $cf = Join-Path $CacheDir "oui_$oui"
     # 1. Persistent disk cache - only trust non-empty results.
     #    Empty or missing = try the API again. No point keeping failures forever.
@@ -249,6 +282,9 @@ function Get-Vendor ([string]$MAC) {
             return $v
         }
     } catch {}
+    # Nothing found and locally administered (bit 1 of the first octet):
+    # a randomized phone/tablet address. Not cached.
+    if ([Convert]::ToInt32($oui.Substring(0,2), 16) -band 0x02) { return "Private MAC" }
     return ""
 }
 
@@ -387,14 +423,17 @@ function Test-VirtualAlias ([string]$alias) {
 
 if ($Network -ne "") {
     $parts=$Network -split '/'; $NetAddr=$parts[0]; $Prefix=[int]$parts[1]
-    $MaskInt=prefix2mask $Prefix; $NetInt=ip2int $NetAddr
+    $MaskInt=prefix2mask $Prefix
+    $NetInt=(ip2int $NetAddr) -band $MaskInt; $NetAddr=int2ip $NetInt   # 10.1.0.5/24 -> 10.1.0.0
     foreach ($nic in (Get-IPv4Candidates)) {
         $ni=ip2int $nic.IP; $nm=prefix2mask $nic.Prefix
-        if (($ni -band $nm) -eq ($NetInt -band $MaskInt)) {
-            $LocalIP=$nic.IP; $LocalIface=$nic.Alias; $MaskInt=$nm; $Prefix=$nic.Prefix; break
+        # This PC is on that network if either range contains the other. Only
+        # the adapter is taken from it; the range stays as it was asked for.
+        if (($NetInt -band $nm) -eq ($ni -band $nm) -or ($ni -band $MaskInt) -eq $NetInt) {
+            $LocalIP=$nic.IP; $LocalIface=$nic.Alias; break
         }
     }
-    if ($LocalIP -eq "") { $LocalIP="unknown" }
+    if ($LocalIP -eq "") { $LocalIP="unknown"; $LocalIface="unknown" }
 } else {
     $all = @(Get-IPv4Candidates)
     if ($Interface) {
@@ -433,7 +472,9 @@ if ($Network -ne "") {
         return
     }
     $LocalIP=$best.IP; $LocalIface=$best.Alias
-    $Prefix=$best.Prefix; $MaskInt=prefix2mask $Prefix
+    $Prefix=$best.Prefix
+    if ($Prefix -eq 32) { $Prefix=24 }   # point-to-point adapter: assume /24
+    $MaskInt=prefix2mask $Prefix
     $NetInt=(ip2int $LocalIP) -band $MaskInt; $NetAddr=int2ip $NetInt
     if ($gwMatch) {
         $Gateway = $gwMatch
@@ -446,6 +487,10 @@ if ($Network -ne "") {
 $NetInt   = ip2int $NetAddr
 $BcastInt = $NetInt -bor ((-bnot $MaskInt) -band 0xFFFFFFFFL)
 $Subnet   = "$NetAddr/$Prefix"
+if ($Prefix -lt 16) {
+    Write-Status 'fail' "$Subnet is too large to sweep (/16 maximum). Use -Network with a smaller range."; return
+}
+if ($Prefix -ge 31) { Write-Status 'fail' "$Subnet has no host addresses to scan."; return }
 $AllIPs   = @(); for ($h=$NetInt+1; $h -lt $BcastInt; $h++) { $AllIPs += int2ip $h }
 $Total    = $AllIPs.Count
 
@@ -732,9 +777,8 @@ foreach ($kv in $seenOUIs.GetEnumerator()) {
         phase "Phase 4/7 - Vendors:" ("      " + [char]0x1b+"[36m${ouiIdx}"+[char]0x1b+"[0m/${ouiTotal} vendors...                 `r")
     }
     $v = Get-Vendor $kv.Value; $vendorMap[$kv.Key]=$v
-    # No sleep for randomized MACs or cached results - only rate-limit real API calls
-    $isRandomized = ([Convert]::ToInt32($kv.Key.Substring(0,2), 16) -band 0x02) -ne 0
-    if (-not $isCached -and -not $isRandomized) { Start-Sleep -Milliseconds $ApiDelayMs }
+    # No sleep for cached results - only rate-limit real API calls
+    if (-not $isCached) { Start-Sleep -Milliseconds $ApiDelayMs }
 }
 phaseln "Phase 4/7 - Vendors:" "      ${ouiTotal} unique OUI(s) resolved $SYM_OK              "
 
@@ -774,10 +818,7 @@ phaseln "Phase 5/7 - Port scan + mDNS + SSDP:" ("  done $SYM_OK  (${portsWithDat
 # Parallel
 phase "Phase 6/7 - HTTP titles:" "   scraping web interfaces...`r"
 $HttpScript = {
-    param([string]$ip,[string]$ports)
-    $skip='router','login','index','home','welcome','default','untitled','web interface',
-          'web management','management','please wait','loading','404','error','403','401',
-          '503','502','500','not found','access denied','forbidden','setup','configuration','admin'
+    param([string]$ip,[string]$ports,[string]$skip)
     foreach ($cp in @(@{s="http";p=80},@{s="https";p=443},@{s="http";p=8080},@{s="https";p=8443})) {
         if ($ports -notmatch "(^| )$($cp.p)( |`$)") { continue }
         try {
@@ -795,7 +836,7 @@ $HttpScript = {
             $r=Invoke-WebRequest @iwr
             if ($r.StatusCode -lt 400 -and $r.Content -match '<title[^>]*>([^<]{2,80})</title>') {
                 $t=($Matches[1].Trim() -replace '\s+',' ')
-                if ($t.Length -gt 3 -and -not ($skip | Where-Object { $t -match "(?i)$_" })) {
+                if ($t.Length -gt 3 -and $t -notmatch "(?i)($skip)") {
                     return $t.Substring(0,[Math]::Min(40,$t.Length))
                 }
             }
@@ -833,7 +874,7 @@ $HttpH=[System.Collections.Generic.List[hashtable]]::new()
 foreach ($ip in $AliveIPs) {
     $ps=[PowerShell]::Create(); $ps.RunspacePool=$Pool4
     $ipPorts = if ($portMap.ContainsKey($ip)) { $portMap[$ip] } else { "" }
-    $ps.AddScript($HttpScript).AddArgument($ip).AddArgument($ipPorts) | Out-Null
+    $ps.AddScript($HttpScript).AddArgument($ip).AddArgument($ipPorts).AddArgument($SkipTitles) | Out-Null
     $HttpH.Add(@{PS=$ps;AR=$ps.BeginInvoke();IP=$ip})
 }
 $titleMap=@{}
@@ -856,7 +897,11 @@ foreach ($ip in $AliveIPs) {
     if ($mdnsMap.ContainsKey($ip))      { $winner=$mdnsMap[$ip] }
     elseif ($ssdpMap.ContainsKey($ip))  { $winner=$ssdpMap[$ip] }
     elseif ($titleMap.ContainsKey($ip)) { $winner=$titleMap[$ip] }
-    if (-not $macMap.ContainsKey($ip)) { continue }
+    if (-not $macMap.ContainsKey($ip)) {
+        # No MAC (VPN or routed host): show this scan's result, skip the cache
+        if ($winner -ne "") { $deviceMap[$ip]=$winner }
+        continue
+    }
     $macKey=$macMap[$ip] -replace ':','-'
     $cf=Join-Path $DevCacheDir "device_$macKey"
     $cached=if (Test-Path $cf) { (Get-Content $cf -Raw).Trim() } else { "" }
@@ -870,6 +915,8 @@ phaseln "Phase 7/7 - Device identity:" "  done $SYM_OK  (${devCount} device(s) i
 
 # ---- Results table -------------------------------------------
 Write-Host ""; divider
+$portCol = 16
+foreach ($v in $portMap.Values) { if ($v.Length + 1 -gt $portCol) { $portCol = $v.Length + 1 } }
 # Column headers - match bash layout
 Write-Host -NoNewline "  "
 Write-Host -NoNewline ("{0,-15}" -f "IP ADDRESS") -ForegroundColor Cyan
@@ -880,7 +927,7 @@ Write-Host -NoNewline ("{0,-16}" -f "VENDOR")     -ForegroundColor Yellow
 Write-Host -NoNewline "  "
 Write-Host -NoNewline ("{0,-18}" -f "HOSTNAME")   -ForegroundColor White
 Write-Host -NoNewline "  "
-Write-Host -NoNewline ("{0,-16}" -f "OPEN PORTS") -ForegroundColor White
+Write-Host -NoNewline "OPEN PORTS".PadRight($portCol) -ForegroundColor White
 Write-Host -NoNewline "  "
 Write-Host            "DEVICE"                      -ForegroundColor White
 Write-Host ""
@@ -903,7 +950,7 @@ foreach ($ip in $AliveIPs) {
     Write-Host -NoNewline "  "
     # Vendor - yellow or dim
     $vs = if ($vendor) { $vendor.Substring(0,[Math]::Min(16,$vendor.Length)) } else { "" }
-    Write-Host -NoNewline ("{0,-16}" -f $vs) -ForegroundColor $(if ($vendor) { "Yellow" } else { "DarkGray" })
+    Write-Host -NoNewline ("{0,-16}" -f $vs) -ForegroundColor $(if ($vendor -and $vendor -ne "Private MAC") { "Yellow" } else { "DarkGray" })
     Write-Host -NoNewline "  "
     # Hostname - white or dim
     $hs = if ($hn) { $hn.Substring(0,[Math]::Min(18,$hn.Length)) } else { "" }
@@ -917,9 +964,9 @@ foreach ($ip in $AliveIPs) {
             Write-Host -NoNewline " "
             $visible += $pn.Length + 1
         }
-        $pad = 16 - $visible; if ($pad -gt 0) { Write-Host -NoNewline (" " * $pad) }
+        $pad = $portCol - $visible; if ($pad -gt 0) { Write-Host -NoNewline (" " * $pad) }
     } else {
-        Write-Host -NoNewline ("{0,-16}" -f "")
+        Write-Host -NoNewline (" " * $portCol)
     }
     Write-Host -NoNewline "  "
     # Device name - dim (DarkGray)
@@ -954,9 +1001,11 @@ function Convert-NetScanArgs {
             '^-Interface:(.+)$' { $p.Interface = $Matches[1]; continue }
             '^-Network:(.+)$'   { $p.Network   = $Matches[1]; continue }
             '^-Timeout:(.+)$'   { $p.Timeout   = [int]$Matches[1]; continue }
-            '^-Interface$'      { if ($i+1 -lt $List.Count) { $p.Interface = [string]$List[++$i] }; continue }
-            '^-Network$'        { if ($i+1 -lt $List.Count) { $p.Network   = [string]$List[++$i] }; continue }
-            '^-Timeout$'        { if ($i+1 -lt $List.Count) { $p.Timeout   = [int]$List[++$i] }; continue }
+            '^-Ports:(.+)$'     { $p.Ports     = $Matches[1]; continue }
+            '^-Interface:?$'      { if ($i+1 -lt $List.Count) { $p.Interface = [string]$List[++$i] }; continue }
+            '^-Network:?$'        { if ($i+1 -lt $List.Count) { $p.Network   = [string]$List[++$i] }; continue }
+            '^-Timeout:?$'        { if ($i+1 -lt $List.Count) { $p.Timeout   = [int]$List[++$i] }; continue }
+            '^-Ports:?$'          { if ($i+1 -lt $List.Count) { $p.Ports     = [string]$List[++$i] }; continue }
             '^-Verbose$'        { $p.Verbose = $true; continue }
             '^-Limited$'        { $p.Limited = $true; continue }
             '^-Help$'           { $p.Help    = $true; continue }

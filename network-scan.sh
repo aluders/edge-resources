@@ -30,6 +30,10 @@
 #   PowerShell irm). Windows source:
 #   https://github.com/aluders/edge-resources/blob/main/network-scan.ps1
 #
+#   The version, default ports and ignored page titles are in
+#   network-scan.shared; netscan.vcc.net fills them in. This file
+#   does not run on its own.
+#
 #   mDNS, SSDP and HTTP-title detection need a working python3.
 #   Without it, those phases are skipped, not failed.
 #
@@ -61,6 +65,9 @@
 #   on first run, then instant from cache on every subsequent run.
 #
 # Changelog:
+# {{CHANGELOG}}
+#
+#   Before 3.0 this version had its own numbers:
 #   2.1 - Runs on Linux too (Raspberry Pi OS, Debian, Ubuntu) and
 #         replaces network-scan-pi.sh. The system is detected at
 #         the start; macOS uses the same commands as before
@@ -112,8 +119,8 @@
 # ==============================================================
 
 # ---- CONFIG --------------------------------------------------
-SCRIPT_VERSION="2.1"
-SCAN_PORTS=(21 22 80 443 8080 8443)
+SCRIPT_VERSION="{{VERSION}}"       # these two come from network-scan.shared
+SCAN_PORTS=({{PORTS}})
 TIMEOUT=1           # default ping timeout per host (seconds)
 PING_BATCH=256      # hosts pinged at once
 MAXJ=128            # max concurrent background jobs per batch
@@ -122,6 +129,12 @@ PORT_COL=22         # width of the OPEN PORTS column
 CACHE_DIR="$HOME/.cache/netscan"
 DEVICE_CACHE_DIR="$CACHE_DIR/devices"
 # --------------------------------------------------------------
+
+if [[ "$SCRIPT_VERSION" == "{{"* ]]; then
+  echo "[x] Run this from netscan.vcc.net, which fills in its settings:" >&2
+  echo "    curl -fsSL netscan.vcc.net | bash" >&2
+  exit 1
+fi
 
 # Set by the command-line options
 INTERFACE=""
@@ -588,10 +601,7 @@ html = raw[:raw.rfind('__STATUS__')]
 m = re.search(r'<title[^>]*>([^<]{2,80})</title>', html, re.IGNORECASE)
 if m:
     t = re.sub(r'\s+', ' ', m.group(1)).strip()
-    skip = ['router', 'login', 'index', 'home', 'welcome', 'default', 'untitled',
-            'web interface', 'web management', 'management', 'please wait', 'loading',
-            '404', 'error', '403', '401', '503', '502', '500', 'not found',
-            'access denied', 'forbidden', 'setup', 'configuration', 'admin']
+    skip = '{{SKIP_TITLES}}'.split('|')
     if t and not any(s in t.lower() for s in skip):
         print(t[:50])
 TITLE_PYEOF
